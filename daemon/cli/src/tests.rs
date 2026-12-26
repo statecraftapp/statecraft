@@ -357,12 +357,6 @@
         assert!(warn.contains("try again the next time"), "{warn}");
     }
 
-    /// `sync` takes a positional folder AND has a `status` subcommand, so the
-    /// two spellings must not shadow each other. Pinned because the disambiguation
-    /// is entirely in clap attributes (`args_conflicts_with_subcommands` +
-    /// `subcommand_negates_reqs`) — nothing in the code below would fail if
-    /// someone dropped them, it would just silently start reading `status` as a
-    /// folder name and try to sync into a directory called "status".
     #[test]
     fn journey_import_takes_a_folder_instead_of_a_repo() {
         let cli = Cli::try_parse_from([
@@ -1664,45 +1658,34 @@
         ));
     }
 
-    // Issue #248, registry row A2. `auth status` read the `expired` marker on
-    // its own and told the user to re-authenticate — while, three lines above,
-    // reporting a token valid for 23 hours and a refresh token present, and
-    // while the CLI demonstrably worked. Wrong advice, on exactly the machines
-    // the #248 fix exists to rescue, recommending the one action it exists to
-    // avoid. The rule this pins is that the marker is terminal only when
-    // there's nothing left to refresh with.
+    // The `expired` marker is terminal only when no refresh token is present.
     #[test]
     fn a_stale_expired_marker_never_demands_a_login() {
-        // The A2 case: poisoned flag, live refresh token. Must not say `login`.
+        // Expired flag with a live refresh token: surface the flag for diagnostics,
+        // but do not tell the user to run `statecraft login`.
         let line = expired_marker_line(true, true).expect("the flag is still reported");
         assert!(
             !line.contains("statecraft login"),
             "a recoverable session must not be told to re-authenticate: {line}",
         );
-        // Still surfaced, though — `auth status` is a diagnostic verb, and
-        // silently hiding the flag would make a poisoned file undiagnosable.
         assert!(line.contains("Marked expired"));
 
-        // Genuinely terminal: nothing to refresh with, so the advice is right.
+        // Terminal: no refresh token left.
         assert_eq!(
             expired_marker_line(true, false),
             Some("  Marked expired yes — run `statecraft login`"),
         );
 
-        // No marker, no line, either way.
         assert_eq!(expired_marker_line(false, true), None);
         assert_eq!(expired_marker_line(false, false), None);
     }
 
-    // Issue #207. The repo-path assumption lived in eleven places and the whole
-    // risk was half-fixing it, so the Rust copy gets the same assertions the TS
-    // one does (`scripts/check-repo-guards.ts`).
+    // Mirrors the repo-path assertions in `scripts/check-repo-guards.ts`.
     #[test]
     fn github_repos_stay_strictly_two_segments() {
         assert!(validate_repo_spec("vercel/next.js", None).is_ok());
         assert!(validate_repo_spec("acme/web-ui", None).is_ok());
-        // The point of keeping GitHub strict: this path is unaddressable by the
-        // GitHub API, so accepting it here would fail much later as a 404.
+        // GitHub repos have two segments; deeper paths would 404 against the API.
         assert!(validate_repo_spec("group/subgroup/project", None).is_err());
         assert!(validate_repo_spec("acme", None).is_err());
         assert!(validate_repo_spec("acme/", None).is_err());
@@ -1766,11 +1749,7 @@
         assert_eq!(format_age_ms(72.0 * 60.0 * 60_000.0), "3 days ago");
     }
 
-    /// `components:` is a sequence of maps keyed by `label`. This shipped
-    /// reading it as a mapping, which parses fine and returns nothing, so
-    /// `component list` reported "declares no components" for every real
-    /// design system and `component edit`'s unknown-name guard — which is
-    /// skipped when the list is empty — never ran at all.
+    /// `components:` is a sequence of maps keyed by `label`, not a mapping.
     #[test]
     fn declared_components_reads_the_sequence_schema() {
         let yaml = r#"

@@ -94,9 +94,7 @@ const indexRoute = createRoute({
 function WorkspaceLayout() {
   const { workspaceId } = useParams({ strict: false }) as { workspaceId?: string };
   const wsId = (workspaceId as Id<'workspaces'> | undefined) ?? null;
-  // Access gate: getMyRole returns null when the workspace is deleted or the
-  // caller isn't a member. Short-circuit to a friendly page so the child
-  // routes' membership-requiring queries never fire.
+  // getMyRole returns null for deleted workspaces or non-members; short-circuit before child queries run.
   const role = useQuery(api.workspaces.getMyRole, wsId ? { workspaceId: wsId } : 'skip');
   if (!wsId) return <Outlet />;
   if (role === undefined) {
@@ -107,11 +105,8 @@ function WorkspaceLayout() {
 }
 
 function WorkspaceLayoutAuthed({ workspaceId }: { workspaceId: Id<'workspaces'> }) {
-  // Resolve this workspace's custom design systems into the shared
-  // DesignSystemContext. Mounted here (rather than in AppShell) so project
-  // routes (which render <App /> directly without AppShell) still get
-  // customs resolved on cold load. Runs only after the access gate passes,
-  // so the query never fires for non-members.
+  // Sync custom design systems here (rather than AppShell) so project routes without AppShell
+  // still load them on cold start. Runs after the workspace access gate passes.
   useSyncWorkspaceDesignSystems(workspaceId);
   return <Outlet />;
 }
@@ -131,7 +126,7 @@ const workspaceIndexRoute = createRoute({
 const workspaceMembersRoute = createRoute({
   getParentRoute: () => workspaceRoute,
   path: 'members',
-  // Local mode has one user and nobody to invite, so the page has nothing to show.
+  // Local mode has a single user, so there is no members page.
   beforeLoad: ({ params }) => {
     if (runtimeConfig().localMode) {
       throw redirect({ to: '/w/$workspaceId', params: { workspaceId: params.workspaceId } });
@@ -158,10 +153,6 @@ const workspaceDesignSystemDetailRoute = createRoute({
   component: DesignSystemDetailRoute,
 });
 
-// The YAML editor is a page of its own rather than a branch inside the list
-// route. The breadcrumb then reads `Design systems / <name> / Edit YAML`, the
-// browser Back button exits the editor, and the URL survives a reload or a
-// paste.
 const workspaceDesignSystemYamlRoute = createRoute({
   getParentRoute: () => workspaceRoute,
   path: 'design-systems/$dsId/yaml',
@@ -180,18 +171,8 @@ const projectRoute = createRoute({
   component: ProjectGate,
 });
 
-// `?source` carries step one of the import flow. The source is chosen in the
-// menu on the button that opens this page, so the form arrives knowing what it
-// configures (see `components/git/ImportSourceMenu.tsx`).
-//
-// `validateSearch` is used rather than an untyped search bag. It guarantees the
-// param survives a client-side navigate, and it resolves an unrecognised value
-// (a hand-edited URL, a stale bookmark from before a source was renamed) to
-// `undefined`, which the route renders as the picker rather than as a broken
-// form.
-//
-// `?server` asks for the import that runs on the server, on a machine where the
-// user's coding agent would otherwise handle a repository source.
+// `?source` selects the import source (dropped to undefined if unrecognized so the route shows the picker).
+// `?server` forces a server-side import on machines that would otherwise use a local coding agent.
 const validateImportSearch = (
   search: Record<string, unknown>,
 ): { source?: ImportSource; server?: true } => ({
@@ -199,11 +180,8 @@ const validateImportSearch = (
   server: search.server === true || search.server === 'true' ? true : undefined,
 });
 
-// First use. Full-screen and outside the app IA (no AppShell), so a user who
-// has no design system yet is not handed the chrome of a product that cannot
-// render anything for them. The step lives in the search params so the GitHub
-// App install round-trip, which echoes `pathname + search` back through
-// `/account/github-installed`, returns to the exact screen they left.
+// Onboarding route rendered outside AppShell. Search params preserve the current step
+// across the GitHub App install redirect (/account/github-installed).
 const startSearch = (
   search: Record<string, unknown>,
 ): {
@@ -292,16 +270,12 @@ const traceRunRoute = createRoute({
   component: TraceRunRoute,
 });
 
-// Component editing (issue #164) — the inline run's page.
 const componentImportRoute = createRoute({
   getParentRoute: () => workspaceRoute,
   path: 'component-import/$runId',
   component: ComponentImportRoute,
 });
 
-// The preview build's run page (issue #164). It gets one for the same reason
-// every other agent run does: it uses model tokens, takes minutes, and can fail
-// in ways only a transcript explains.
 const previewBuildRoute = createRoute({
   getParentRoute: () => workspaceRoute,
   path: 'preview-build/$runId',
@@ -336,9 +310,7 @@ const inviteRoute = createRoute({
   component: InviteRoute,
 });
 
-// The reusable team join link. Sits beside `inviteRoute` rather than under
-// `workspaceRoute`, so it skips the `getMyRole` membership gate. The visitor
-// is not a member yet.
+// Reusable team join link; sits outside workspaceRoute so non-members bypass the getMyRole gate.
 const joinRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: 'join/$token',

@@ -12,9 +12,8 @@ use super::*;
 use crate::cli::*;
 use crate::{friendly_auth_error, wait};
 
-/// JSON body for a freshly-created project. Mirrors what the editor writes
-/// when the user creates a project from the Home screen — one empty
-/// `Initial State` frame, no transitions, no snapshots.
+/// JSON body for a freshly-created project (one empty `Initial State` frame,
+/// matching the editor's Home screen creation).
 pub(crate) fn empty_project_body() -> String {
     let state_id = format!(
         "state-{}",
@@ -58,13 +57,8 @@ pub(crate) async fn cmd_project_create(
     };
     let (ws, ds) = resolve_workspace_and_design_system(&client, workspace_ref, design_system_ref).await?;
 
-    // Framework resolution: an explicit --framework flag wins, otherwise
-    // inherit from the DS. The DS's framework field is server-defaulted to
-    // "react" for pre-Vue rows, which covers the legacy case. If --framework
-    // conflicts with the DS, error before the round-trip. The server's
-    // `projects:create` mutation enforces the same rule (cross-framework binds
-    // are not allowed, by design), but failing here gives a clearer error
-    // and saves the trip.
+    // Inherit framework from the design system unless --framework is passed;
+    // reject mismatches locally before calling `projects:create`.
     let ds_framework = ds.framework.as_deref().unwrap_or("react");
     if let Some(requested) = framework_override {
         if requested != ds_framework {
@@ -92,13 +86,8 @@ pub(crate) async fn cmd_project_create(
         )
         .await?;
 
-    // Seed `project.json` immediately if a sync folder is configured. Without
-    // this the daemon's reconcile loop is the only path that populates the
-    // file, which measured a 3-15 minute lag between CLI exit and a usable
-    // `project.json` on disk. The daemon's later reconcile sees the same fields
-    // and is a no-op. Best-effort: a failure here is logged but does not fail
-    // the CLI, since the project is on the server and only the local mirror is
-    // missing until the daemon catches up.
+    // Best-effort: seed `project.json` in the sync folder immediately so local
+    // tools don't have to wait for the daemon's next reconcile pass.
     if let Some(sync_root) = statecraft_sync_core::settings::load_sync_folder() {
         let seeded =
             link_new_project(&client, &sync_root, &ws.id, &ws.slug, &created.id, &created.slug)
@@ -1167,26 +1156,13 @@ pub(crate) fn project_check_stored_text(
     }
 }
 
-/// Render every state of a project against its design system's locally built
-/// bundle and report the ones that throw. Also show the errors stored on the
-/// server, which is what `project errors` shows.
+/// Render every state in a project's sync folder against its design system's
+/// local bundle in Node, and also display stored server errors.
 ///
-/// Reads the project's states off the sync folder, finds the design system's
-/// locally built bundle, and renders each state through the same harness the
-/// import agents use. Reports per state.
-///
-/// Deliberately on demand rather than on a loop. The audience is agents: a
-/// person editing a state has the canvas open and can see the frame, so the
-/// gap this closes is only ever an agent's. Running it on every save would
-/// spawn a process per cycle to answer a question nobody asked.
-///
-/// Exit codes, matching the `ProjectCmd::Check` help: 0 = every state
-/// rendered, 1 = at least one did not, 2 = the states could not be rendered,
-/// 3 = project not found. Stored errors never change the exit code: a browser
-/// error stays stored until a browser renders the state again, so it can be
-/// older than the code just rendered. Every non-zero path emits the
-/// documented `--json` shape, because a consumer that gets a bare anyhow
-/// message for one class of failure and JSON for another has to parse both.
+/// Exit codes (matching `ProjectCmd::Check`): 0 = all states rendered,
+/// 1 = render error, 2 = check unavailable, 3 = project not found.
+/// Stored server errors do not affect the exit code because they may predate
+/// the current local files. All non-zero paths emit JSON when `--json` is set.
 pub(crate) async fn cmd_project_check(project_ref: &str, json: bool) -> Result<()> {
     use statecraft_sync_core::render_check::{self, Outcome, StateToCheck};
 
@@ -1212,10 +1188,8 @@ pub(crate) async fn cmd_project_check(project_ref: &str, json: bool) -> Result<(
     };
     let stored_json = stored_errors_json(stored.as_deref(), stored_labels.as_deref());
 
-    // Every failure below reports through this, so a `--json` consumer gets
-    // the same shape whatever went wrong. An `anyhow` bail here would exit 1
-    // — which this command defines as "a state did not render" — and print no
-    // JSON at all.
+    // Route setup/precondition failures here so `--json` always emits a structured
+    // record and exits 2 (avoiding exit 1, which means a state render failed).
     let unavailable = |reason: String| -> ! {
         if json {
             println!(
@@ -1249,12 +1223,8 @@ pub(crate) async fn cmd_project_check(project_ref: &str, json: bool) -> Result<(
         ))
     };
 
-    // `read_states_on_disk` answers `Ok(vec![])` for an unreadable `_order.json`,
-    // which is the right answer for the `_status.md` writer and exactly the
-    // wrong one here: an empty slice short-circuits to `ok: true`, so a project
-    // folder that never finished materialising would report "0 state(s)
-    // rendered" and exit 0. The order file is the list of states, so without
-    // it there is no question to answer, and that is `unavailable`, not a pass.
+    // Require `_order.json` before calling `read_states_on_disk`, which returns
+    // `Ok(vec![])` when missing; an empty list would otherwise report `ok: true`.
     let order_path = project_folder.join("states").join("_order.json");
     if !order_path.exists() {
         unavailable(format!(
@@ -1277,8 +1247,6 @@ pub(crate) async fn cmd_project_check(project_ref: &str, json: bool) -> Result<(
     let ds_slug =
         match resolve_project_design_system_slug(&client, &project, &project_folder).await {
             Ok(slug) => slug,
-            // "which design system?" is a precondition of the check, not a
-            // verdict on a state, so it is `unavailable` like the rest.
             Err(err) => unavailable(format!("{err:#}")),
         };
     let bundle = match render_check::bundle_source::locate(&project.workspace_id, &ds_slug) {
@@ -1314,8 +1282,6 @@ pub(crate) async fn cmd_project_check(project_ref: &str, json: bool) -> Result<(
             project_check_record(project_ref, &project.id, &bundle.slug, &report, stored_json.clone())
         );
     } else {
-        // A bundle that will not load fans one cause out to every state, so it
-        // is said once at the top rather than repeated per row.
         if let Some(fatal) = &report.fatal {
             eprintln!("\nThe design system's bundle could not be loaded, so no state was rendered.");
             eprintln!("  {}", fatal.message);
@@ -1359,11 +1325,7 @@ pub(crate) async fn cmd_project_check(project_ref: &str, json: bool) -> Result<(
     }
 }
 
-/// The design system a project is bound to, by slug.
-///
-/// `project.json` carries the id, and the slug is what the local registry and
-/// the build scratch are keyed on, so this is one lookup rather than a stored
-/// mapping.
+/// Resolve a project's `designSystemId` from `project.json` to its slug.
 pub(crate) async fn resolve_project_design_system_slug(
     client: &BackendHttpClient,
     project: &statecraft_sync_core::backend_client::ProjectSummary,
@@ -1460,7 +1422,6 @@ pub(crate) async fn project_resync(project_ref: &str, json: bool, project_id: &m
 
     let pass = engine.sync_files().await;
     let failed = engine.send_failures() > 0;
-    // Stop the engine before returning, so the process can end.
     engine.stop().await;
     pass.context("writing the project's files")?;
     if failed {

@@ -40,21 +40,11 @@ const SCOPE_KIND = v.union(v.literal('host'), v.literal('repo'));
 
 export type GitProvider = 'gitlab' | 'generic';
 
-// Key separation is preferred, but fall back down the same chain
-// `integrations.ts` uses so the feature works before a dedicated secret is
-// provisioned. Every deployment already has AGENT_KEY_ENC_SECRET.
-// -----------------------------------------------------------------------------
-// Host + path validation. Runs at save time here and again at use time in
-// `lib/gitCredential.ts`: a host that was public when it was saved can point
-// somewhere private by the time a run clones it.
-// -----------------------------------------------------------------------------
+// Host and path validation (re-checked at use time in `lib/gitCredential.ts` in case DNS changes).
 
 function requireSafeHost(rawHost: string): string {
-  // A stored credential is a token, which an SSH address cannot carry. Over
-  // http it goes only to a private address. This string check refuses an http
-  // host that is a public IP address. A name such as `http://git.corp:3000`
-  // passes, because the worker sends every request that carries the token and
-  // refuses the host unless all its addresses are private.
+  // Reject SSH (cannot carry tokens) and public HTTP IPs; private HTTP hostnames
+  // are verified on the worker after DNS resolution.
   const ssrf = checkGitHostForSsrf(rawHost, { ...gitHostOptions(process.env), allowSsh: false });
   const check = ssrf.ok ? checkGitHostTokenTransport(rawHost) : ssrf;
   if (!check.ok) {
@@ -96,9 +86,7 @@ function requireRepoPath(raw: string, field: string): string {
 
 interface VerifiedCredential {
   provider: GitProvider;
-  // The subset of CredentialScheme a stored connection can use.
-  // 'x-access-token' is excluded: that is the GitHub App path, which stores
-  // nothing.
+  // Stored schemes only ('x-access-token' is used by GitHub App and never stored).
   authScheme: StoredAuthScheme;
   label: string;
   externalUserId?: string;
@@ -115,9 +103,7 @@ async function verifyCredential(
     repoPath: string;
   },
 ): Promise<VerifiedCredential & { grantedScope: 'read' | 'write'; grantedPermissions?: string[] }> {
-  // The scheme follows from the provider, and decides the clone URL's userinfo
-  // user, so it has to be settled before the probe, which must authenticate
-  // identically.
+  // Derive auth scheme from provider before probing so probe and clone match.
   const tokenUsername = args.tokenUsername?.trim() || undefined;
   const authScheme: StoredAuthScheme =
     args.provider === 'gitlab' ? 'oauth2' : tokenUsername ? 'basic' : 'bearer';
@@ -148,49 +134,35 @@ async function verifyCredential(
     });
   }
 
-  // A host that answers GitLab's `/user` is a GitLab, which unlocks merge
-  // requests. The reverse does not hold: a silent `/user` is the expected
-  // shape of a well-scoped fine-grained token.
+  // Upgrade `generic` to `gitlab` if `/user` responded; never downgrade (fine-grained tokens may omit `/user`).
   const identity = check.identity;
   const provider: GitProvider = identity ? 'gitlab' : args.provider;
   const introspected = provider === 'gitlab' ? check.grant : null;
 
   return {
     provider,
-    // Whatever the provider turns out to be, the scheme stays the one the probe
-    // just succeeded with. It is what was proved to work.
     authScheme,
     label: identity?.label ?? args.host,
     externalUserId: identity?.externalUserId,
     externalUsername: identity?.externalUsername,
-    // Unknown means 'write'. An over-granted token still fails visibly at the
-    // API with `forbidden_needs_write`, while a wrongly-inferred 'read' blocks
-    // a working token with nothing the user can do about it.
+    // Default unknown scope to 'write' so working tokens aren't blocked; over-granted tokens fail at API time.
     grantedScope: introspected?.scope ?? 'write',
     grantedPermissions: introspected?.permissions.length ? introspected.permissions : undefined,
   };
 }
 
-// -----------------------------------------------------------------------------
-// User-facing: connect / disconnect / list
-// -----------------------------------------------------------------------------
+// User-facing actions, mutations, and queries
 
 export const addPatConnection = action({
   args: {
     host: v.string(),
     token: v.string(),
-    // What kind of host this is, per the user, not inferred from what the
-    // token happens to be allowed to read. See the verification block above.
     provider: PROVIDER,
-    // Only for hosts that want a real username in the credential (Bitbucket app
-    // passwords, some Gitea configs). Omit and we use a token-as-password form.
+    // Optional username for hosts requiring basic auth (e.g. Bitbucket app passwords).
     tokenUsername: v.optional(v.string()),
-    // 'host' — the credential covers every repo on this host.
-    // 'repo' — it covers exactly `repoPath` (a project/deploy token).
+    // 'host' covers all repos on the host; 'repo' covers only `repoPath`.
     scopeKind: SCOPE_KIND,
-    // Required on every host, GitLab included. It is the repository the
-    // credential is proven against; an unproven credential should not be
-    // stored.
+    // Repository used to verify the credential before storing.
     repoPath: v.string(),
     label: v.optional(v.string()),
   },
@@ -253,8 +225,7 @@ export const deleteConnection = mutation({
   },
 });
 
-// Never returns ciphertext, iv, or the token. Same contract as
-// `integrations.listConnections`.
+// Never returns ciphertext, iv, or token.
 export const listConnections = query({
   args: {},
   handler: async (
@@ -280,9 +251,7 @@ export const listConnections = query({
       .query('gitConnections')
       .withIndex('by_user', (q) => q.eq('userId', userId))
       .collect();
-    // A GitHub token is not a git host: it backs `repoSource.kind: 'github'`
-    // and has its own query (`getGithubTokenConnection`). Every consumer of
-    // this list offers its rows as `kind: 'git'` sources.
+    // Exclude GitHub tokens (queried separately via `getGithubTokenConnection`).
     return rows.filter(isGitHostConnection).map((r) => ({
       id: r._id,
       provider: r.provider,
@@ -325,8 +294,7 @@ export const _upsert = internalMutation({
   },
   handler: async (ctx, args): Promise<Id<'gitConnections'>> => {
     const now = Date.now();
-    // One credential per (user, host, repoPath): reconnecting replaces in
-    // place so runs holding a `connectionId` keep resolving.
+    // One credential per (user, host, repoPath) so reconnecting preserves `connectionId`.
     const existing = (
       await ctx.db
         .query('gitConnections')
@@ -348,7 +316,6 @@ export const _upsert = internalMutation({
       externalUsername: args.externalUsername,
       scopeKind: args.scopeKind,
       repoPath: args.repoPath,
-      // A successful reconnect clears the flag and any stale OAuth material.
       requiresReconnect: false,
       refreshCiphertext: undefined,
       refreshIv: undefined,
@@ -376,11 +343,7 @@ export const _markRequiresReconnect = internalMutation({
   },
 });
 
-// -----------------------------------------------------------------------------
-// Resolution for a run. Session-authed callers use `_findForUser`; the worker
-// never touches this module directly, it asks its run table's
-// `getRepoCredentialForRun`, which goes through `lib/gitCredential.ts`.
-// -----------------------------------------------------------------------------
+// Credential lookup (workers resolve via `lib/gitCredential.ts`)
 
 export const _findForUser = internalQuery({
   args: {
@@ -390,8 +353,7 @@ export const _findForUser = internalQuery({
     connectionId: v.optional(v.id('gitConnections')),
   },
   handler: async (ctx, args): Promise<Doc<'gitConnections'> | null> => {
-    // An explicit id wins: a run pins the credential it was created with so
-    // that adding or removing another connection mid-flight can't re-point it.
+    // Explicit connectionId takes precedence so mid-flight changes don't retarget a run.
     if (args.connectionId) {
       const pinned = await ctx.db.get(args.connectionId);
       if (pinned && pinned.userId === args.userId && isGitHostConnection(pinned)) return pinned;
@@ -404,8 +366,7 @@ export const _findForUser = internalQuery({
         .collect()
     ).filter(isGitHostConnection);
     if (rows.length === 0) return null;
-    // A credential scoped to exactly this repo is more specific than a
-    // host-wide one, so prefer it.
+    // Prefer an exact repo-scoped connection over a host-wide one.
     const exact = args.repoPath
       ? rows.find((r) => r.scopeKind === 'repo' && r.repoPath === args.repoPath)
       : undefined;
@@ -430,8 +391,7 @@ export const _decryptForConnection = internalQuery({
 
 const GITLAB_READ_SCOPES = 'read_api read_repository';
 const GITLAB_WRITE_SCOPES = 'api';
-// Refresh this far before the real expiry, so a long-running clone can't have
-// its token die underneath it. Mirrors githubApp's TOKEN_EXPIRY_SAFETY_MS.
+// Refresh 5 minutes before expiry to avoid mid-clone expiration.
 const TOKEN_EXPIRY_SAFETY_MS = 5 * 60 * 1000;
 const REFRESH_LEASE_MS = 30_000;
 
@@ -453,9 +413,7 @@ function gitlabOAuthConfig(): { clientId: string; clientSecret: string; siteUrl:
   return { clientId, clientSecret, siteUrl };
 }
 
-// Which GitLab connect routes this server offers. `oauth` is false when no
-// GitLab OAuth app is configured; an access token always works. `host` is the
-// GitLab that sign-in covers, in the stored form, such as `gitlab.com`.
+// Whether GitLab OAuth is configured on this deployment and its target host.
 export const getGitlabConnectOptions = query({
   args: {},
   returns: v.object({ oauth: v.boolean(), host: v.string() }),
@@ -473,8 +431,7 @@ export function gitlabRedirectUri(siteUrl: string): string {
 export const startGitlabConnect = action({
   args: {
     redirectTo: v.string(),
-    // 'write' asks for `api` and is only ever requested from an explicit
-    // "allow merge requests" affordance, never as part of first connect.
+    // 'write' requests `api` scope (opt-in for merge requests).
     scope: v.optional(v.union(v.literal('read'), v.literal('write'))),
   },
   returns: v.string(),
@@ -520,10 +477,7 @@ async function resolveGrantedScopes(
     if (typeof scope === 'string') return scope.split(/\s+/).filter(Boolean);
     return [];
   } catch {
-    // Fail closed: an unreadable scope means we store `read`, which under-
-    // grants. The user sees "reconnect for merge requests", which is
-    // recoverable, rather than a token that passes the write gate and 403s
-    // mid-run.
+    // Fail closed to `read` if scope introspection fails.
     return [];
   }
 }
@@ -598,10 +552,7 @@ export const _upsertOAuthConnection = internalMutation({
       accessTokenExpiresAt: args.accessTokenExpiresAt,
       refreshLeaseUntil: undefined,
       grantedScope: args.grantedScope,
-      // OAuth grants have no fine-grained permissions to record: GitLab never
-      // shipped them for OAuth, only for personal access tokens. Cleared rather
-      // than left, so re-authorizing over a previous PAT connection can't leave
-      // that PAT's permission list gating an OAuth token.
+      // Clear PAT fine-grained permissions when overwriting with an OAuth grant.
       grantedPermissions: undefined,
       externalUserId: args.externalUserId,
       externalUsername: args.externalUsername,
@@ -622,15 +573,12 @@ export const _upsertOAuthConnection = internalMutation({
   },
 });
 
-// -- Refresh: claim, then spend --------------------------------------------
+// OAuth token refresh (lease-coordinated)
 
 /**
- * Decide what a caller needing a live access token should do, and, if it is to
- * refresh, hand it the lease.
- *
- * The lease has to be taken here. Reconciling after the network call is too
- * late: by then both callers have spent the same rotating refresh token and
- * GitLab has invalidated one of them.
+ * Decide whether to reuse, wait, reconnect, or refresh an access token.
+ * Acquires the refresh lease before the network call so concurrent callers
+ * do not spend the same rotating refresh token.
  */
 export const _claimRefresh = internalMutation({
   args: { id: v.id('gitConnections') },
@@ -649,13 +597,10 @@ export const _claimRefresh = internalMutation({
     if (!row) return { action: 'reconnect' as const };
     if (row.requiresReconnect) return { action: 'reconnect' as const };
     const now = Date.now();
-    // Still comfortably valid, nobody needs to refresh.
     if (row.accessTokenExpiresAt == null || row.accessTokenExpiresAt > now + TOKEN_EXPIRY_SAFETY_MS) {
       return { action: 'use_existing' as const };
     }
     if (!row.refreshCiphertext || !row.refreshIv) {
-      // Expired with nothing to refresh from (a PAT never has one, but a PAT
-      // never sets an expiry either, so this is a broken OAuth row).
       return { action: 'reconnect' as const };
     }
     if (row.refreshLeaseUntil != null && row.refreshLeaseUntil > now) {
@@ -686,12 +631,7 @@ export const _applyRefresh = internalMutation({
   },
 });
 
-/**
- * A refresh that failed is terminal for the connection: the rotating token was
- * either already spent or revoked, and we cannot get another without the user.
- * Flagging it turns "every run against this host mysteriously fails" into one
- * Reconnect button.
- */
+/** Mark a connection as needing reconnect after a failed refresh. */
 export const _failRefresh = internalMutation({
   args: { id: v.id('gitConnections') },
   handler: async (ctx, { id }) => {
@@ -704,11 +644,8 @@ export const _failRefresh = internalMutation({
 });
 
 /**
- * Spend a refresh token and store the rotated pair. Called only by a caller
- * holding the lease from `_claimRefresh`.
- *
- * Never throws to the caller: a failure here is a connection that needs
- * reconnecting, which is a UI state, not an exception.
+ * Spend a refresh token and store the rotated pair (caller must hold the
+ * `_claimRefresh` lease). Returns `{ ok: false }` instead of throwing on failure.
  */
 export const _refreshGitlabToken = internalAction({
   args: { id: v.id('gitConnections'), refreshToken: v.string() },
@@ -747,14 +684,8 @@ export const _refreshGitlabToken = internalAction({
 });
 
 /**
- * Finish the OAuth dance: exchange the code, read the user's identity for a
- * label, and persist. Split out of the HTTP route because `httpAction` can't
- * hold the crypto + multi-step flow cleanly, and because the route should own
- * nothing but nonce-checking and redirects.
- *
- * The granted scope is read back from GitLab's response rather than from what
- * we asked for. If GitLab narrowed it, the stored value must reflect what we
- * actually hold, or the write gate would pass on a token that then 403s.
+ * Exchange a GitLab OAuth code, fetch user identity, and store the connection.
+ * Stores the scope GitLab actually granted rather than the requested scope.
  */
 export const _completeGitlabConnect = internalAction({
   args: { userId: v.id('users'), code: v.string() },
@@ -768,12 +699,7 @@ export const _completeGitlabConnect = internalAction({
       redirect_uri: gitlabRedirectUri(siteUrl),
     });
     const accessToken = token.access_token!;
-    // Unlike the PAT path, this identity probe is required, because both OAuth
-    // tiers include `read_api`, which covers `/user`. A silent identity endpoint
-    // here means the exchange returned something we cannot use rather than a
-    // narrowly-scoped token.
-    // The operator's own GitLab (`GITLAB_URL`), as part of the OAuth sign-in,
-    // so this request stays in Backend with the code exchange.
+    // Both OAuth tiers include `read_api`, so `/user` must succeed here.
     const identity = await probeGitlabIdentity(gitlabHost(), accessToken, (url, init) => fetch(url, init));
     if (!identity) {
       throwAppError('EXTERNAL_SERVICE', {
@@ -831,15 +757,13 @@ export const listGitlabProjects = action({
     if (!connection || connection.provider !== 'gitlab') {
       return { connected: false, projects: [] };
     }
-    // The connection's own host, so a self-hosted GitLab lists its projects.
-    // Re-checked here because a host's DNS can change after it was saved.
+    // Re-check SSRF in case the saved host's DNS changed.
     const host = connection.host;
     if (!checkGitHostForSsrf(host, { ...gitHostOptions(process.env), allowSsh: false }).ok) {
       return { connected: false, projects: [] };
     }
     const token = await resolveConnectionAccessToken(ctx, connection);
     if (!token) return { connected: false, projects: [] };
-    // The worker sends the request, because it carries the token.
     const result = await runOnWorker(ctx, { kind: 'gitlabProjects', target: host, token });
     if (!result.ok) throwWorkerFailure(result, host);
     return { connected: true, projects: result.kind === 'gitlabProjects' ? result.projects : [] };
@@ -865,7 +789,6 @@ export const addGithubTokenConnection = action({
       });
     }
     const { userId } = await ctx.runQuery(internal.users.requireAuthedUser, {});
-    // The worker sends the request, because it carries the token.
     const result = await runOnWorker(ctx, { kind: 'githubUser', target: githubApiUrl(), token });
     if (!result.ok) throwWorkerFailure(result, githubHost());
     const user = result.kind === 'githubUser' ? result.user : { status: 0 };
@@ -930,8 +853,6 @@ export const _upsertGithubToken = internalMutation({
       provider: 'github' as const,
       host: githubHost(),
       label: args.label,
-      // GitHub's documented form for a token over HTTPS: the login as the
-      // username, the token as the password.
       authScheme: 'basic' as const,
       tokenUsername: args.externalUsername,
       ciphertext: args.ciphertext,
@@ -1008,7 +929,6 @@ export const listGithubTokenRepos = action({
     if (!row || row.requiresReconnect) return [];
     const token = await resolveConnectionAccessToken(ctx, row);
     if (!token) return [];
-    // The worker sends the request, because it carries the token.
     const result = await runOnWorker(ctx, { kind: 'githubRepos', target: githubApiUrl(), token });
     if (!result.ok || result.kind !== 'githubRepos') return [];
     if (result.listing.unauthorized) {

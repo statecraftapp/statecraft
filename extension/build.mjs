@@ -25,26 +25,15 @@ import { dirname, join, basename, relative, sep } from 'node:path'
 const __dirname = dirname(fileURLToPath(import.meta.url))
 const REPO_ROOT = join(__dirname, '..')
 
-// Everything the bundle needs that isn't authored in extension/src. Committed,
-// because AMO review turns on a reviewer re-running this build from a source
-// archive and diffing the result against what we uploaded (a byte of drift is a
-// rejection), so reading the CSS from the repo root is ruled out.
-//
-// The Switzer files are the exception: they are fetched from Fontshare into
-// vendor/fonts on the first build and are not committed, because the ITF Free
-// Font License does not allow the font files in a public repository. The
-// source archive sent for store review is made after that fetch, so it carries
-// them. See vendor/fonts/README.md.
-//
-// The icons stay generated (see makeIcon). They are derived from geometry in
-// this file, so they carry no such risk.
+// Vendored build inputs for reproducible AMO source-archive builds (reviewers
+// rebuild from the archive without access to the parent repo). Switzer fonts
+// are fetched into vendor/fonts on first build and omitted from git due to the
+// ITF Free Font License; the source archive includes them (see vendor/fonts/README.md).
 const VENDOR_DIR = join(__dirname, 'vendor')
 const VENDOR_STYLES = join(VENDOR_DIR, 'styles')
 const VENDOR_FONTS = join(VENDOR_DIR, 'fonts')
 
 const PKG = JSON.parse(await readFile(join(__dirname, 'package.json'), 'utf8'))
-// One source of truth for the version. It reaches the manifests and the
-// Backend-Client header from here; nothing downstream hardcodes it.
 const VERSION = PKG.version
 
 const DEFAULT_BACKEND_URL = 'http://127.0.0.1:3290'
@@ -53,8 +42,6 @@ const DEFAULT_SITE_URL = 'http://editor.localhost:6310'
 const BACKEND_URL = (process.env.STATECRAFT_BACKEND_URL ?? DEFAULT_BACKEND_URL).replace(/\/$/, '')
 const SITE_URL = (process.env.STATECRAFT_SITE_URL ?? DEFAULT_SITE_URL).replace(/\/$/, '')
 
-// Store-build guard: a release build is for one named server, so it must say
-// which. Refuse to fall back to the local-stack defaults.
 const IS_RELEASE =
   process.argv.includes('--release') || process.env.STATECRAFT_EXTENSION_RELEASE === '1'
 if (IS_RELEASE && (!process.env.STATECRAFT_BACKEND_URL || !process.env.STATECRAFT_SITE_URL)) {
@@ -69,48 +56,25 @@ const targets = arg ? [arg.split('=')[1]] : ['chrome', 'firefox']
 const WANT_ZIP = process.argv.includes('--zip')
 const WANT_SOURCE_ZIP = process.argv.includes('--source-zip')
 
-// The extension only ever talks to the one backend it was built for, so the
-// host permission names that origin rather than a wildcard. Chrome routes a
-// broad host permission into in-depth review.
-// No port in the pattern: a match pattern without one matches every port.
+// Restrict host_permissions to the configured backend origin to avoid broad-permission store review.
+// Omit the port so the match pattern covers any port.
 const BACKEND_HOST_PERMISSION = `${new URL(BACKEND_URL).protocol}//${new URL(BACKEND_URL).hostname}/*`
 
 // ---- styling inputs ---------------------------------------------------------
-// NOTE: everything the top-level await below reaches must be declared above it.
-// Module consts further down are still in the temporal dead zone by then. That
-// is the same trap crc32() documents at the foot of this file.
-//
-// The extension is styled from the token files the editor uses, inlined at
-// build time. Hand-copying the palette let the first version drift into
-// Tailwind's default indigo while the app ran on International Klein Blue.
-// With the tokens inlined, var(--accent) here resolves to whatever the app says
-// it is, and a rebrand reaches the extension for free.
-//
-// Order matters: chalk-chrome.css overrides --text-2/--text-3 from
-// chalk-tokens.css, exactly as src/ui/Root/global.css sequences them.
-//
-// Paths are relative to the repo root. When we can see the repo (i.e. a normal
-// build here, not a reviewer's build from the source archive) the root file is
-// authoritative and gets re-copied into vendor/styles on every build, so the
-// committed copy cannot drift from the app's tokens. The build itself performs
-// that sync. From the archive, vendor/styles is all there is.
+// Keep declarations reachable from the top-level awaits below above them (TDZ).
+// Order matters: chalk-chrome.css overrides --text-2/--text-3 from chalk-tokens.css.
+// Repo-root files are synced into vendor/styles on normal builds; source-archive
+// builds fall back to vendor/styles.
 const TOKEN_FILES = ['src/ui/Root/chalk-tokens.css', 'src/ui/Root/chalk-chrome.css']
 
-// Switzer + JetBrains Mono, from the same CDNs src/ui/Root/global.css links, then shipped
-// inside the bundle. A popup is on screen for a couple of seconds, so a network
-// round-trip would mean it renders in the system fallback most times it is
-// opened; the content script has it worse, since it can rely on neither the host
-// page's connectivity nor its CSP.
-//
-// JetBrains Mono is committed under vendor/fonts. Switzer is fetched below on
-// the first build (see VENDOR_DIR); later builds reuse the downloaded copy.
+// Bundle Switzer and JetBrains Mono locally so popups avoid CDN latency and the
+// content script is unaffected by host page CSPs.
 const FONT_UA =
   'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36'
 const FONTSHARE_CSS = 'https://api.fontshare.com/v2/css?f%5B%5D=switzer@400,500,600&display=swap'
 const GOOGLE_CSS = 'https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@500&display=swap'
 
-// Only the weights the extension actually uses: --fw-regular/-medium/-semibold
-// for Switzer, and --fw-medium for the mono eyebrows + the overlay's tag chip.
+// Only bundle weights used by the extension.
 const WANTED_FONTS = [
   { file: 'switzer-400.woff2', family: 'Switzer', weight: 400, css: FONTSHARE_CSS },
   { file: 'switzer-500.woff2', family: 'Switzer', weight: 500, css: FONTSHARE_CSS },
@@ -118,8 +82,6 @@ const WANTED_FONTS = [
   { file: 'jetbrains-mono-500.woff2', family: 'JetBrains Mono', weight: 500, css: GOOGLE_CSS },
 ]
 
-// Resolved once and shared by every target: the app's own design tokens and the
-// woff2 files for its typefaces. See "styling" below.
 const TOKENS_CSS = await readTokens()
 const FONTS = await ensureFonts()
 const FONT_FACE_CSS = fontFaceCss(FONTS)
@@ -133,11 +95,8 @@ for (const target of targets) {
 
 if (WANT_SOURCE_ZIP) await writeSourceZip()
 
-// AMO review requires the source when the submitted files came out of a bundler,
-// and the reviewer's pass is: unpack this, follow REVIEWERS.md, diff the result
-// against what we uploaded. So the archive has to be self-contained (hence
-// vendor/) and has to pin the toolchain (hence package-lock.json; a reviewer on
-// a different esbuild patch release produces different bytes).
+// Self-contained source archive for AMO review, including vendor/ and
+// package-lock.json to pin the esbuild version for byte-identical rebuilds.
 async function writeSourceZip() {
   const entries = []
   for (const rel of ['src', 'vendor']) {
@@ -163,9 +122,7 @@ async function writeSourceZip() {
 }
 
 // -- zip ----------------------------------------------------------------------
-// Hand-rolled for the same reason the PNG encoder below is: this file's only
-// dependency is esbuild, and shelling out to `zip` would make the build
-// platform-dependent (the release workflow runs on ubuntu, we build on macOS).
+// Pure-JS zip writer to avoid external dependencies or platform-specific `zip` binaries.
 
 async function collectFiles(dir) {
   const out = []
@@ -178,10 +135,7 @@ async function collectFiles(dir) {
   return out.sort((a, b) => (a.name < b.name ? -1 : 1))
 }
 
-// Store-format headers with deflated payloads. Timestamps are pinned to a fixed
-// date rather than "now" so the same inputs produce the same archive. A
-// reviewer diffing our upload against their rebuild should see no difference
-// that a clock introduced.
+// Write a deterministic zip archive with fixed timestamps so rebuilds are byte-identical.
 function writeZip(zipPath, entries) {
   const DOS_TIME = 0x0000 // 00:00:00
   const DOS_DATE = 0x2821 // 2020-01-01
@@ -223,8 +177,7 @@ function writeZip(zipPath, entries) {
     central.writeUInt32LE(payload.length, 20)
     central.writeUInt32LE(data.length, 24)
     central.writeUInt16LE(name.length, 28)
-    // Unix mode in the high word. `>>> 0` because `<< 16` overflows into a
-    // negative signed 32-bit int, which writeUInt32LE rejects.
+    // Unix mode in the high word; `>>> 0` converts the signed shift result to uint32.
     central.writeUInt32LE((0o100644 << 16) >>> 0, 38)
     central.writeUInt32LE(offset, 42)
     centrals.push(central, name)
@@ -263,13 +216,9 @@ async function buildTarget(target) {
       __BACKEND_URL__: JSON.stringify(BACKEND_URL),
       __SITE_URL__: JSON.stringify(SITE_URL),
       __CLIENT_HEADER__: JSON.stringify(`extension-statecraft-${VERSION}`),
-      // The content script builds its overlay inside a shadow root, so it needs
-      // the tokens as a string to inject rather than as a linked stylesheet.
+      // Inlined as a string for injection into the content script's shadow root.
       __TOKENS_CSS__: JSON.stringify(TOKENS_CSS),
-      // These are not @font-face text; the content script registers them
-      // through the FontFace API instead (see content.ts). JSON.stringify of an
-      // array of plain objects is itself a valid JS array literal, which is
-      // what a `define` substitution has to be.
+      // Passed as a JS array literal for FontFace registration in content.ts.
       __FONT_LIST__: JSON.stringify(
         FONTS.map(({ file, family, weight }) => ({ file, family, weight })),
       ),
@@ -278,35 +227,21 @@ async function buildTarget(target) {
     logLevel: 'info',
   })
 
-  // popup.html is a template rather than a static file: the token block and the
-  // @font-face rules are substituted in here so there is exactly one source for
-  // both (see readTokens/ensureFonts).
   const popupHtml = (await readFile(join(__dirname, 'src/popup.html'), 'utf8'))
     .replace('/*__TOKENS__*/', () => TOKENS_CSS)
-    // Relative to popup.html, which sits at the bundle root alongside fonts/.
     .replace('/*__FONTS__*/', () => FONT_FACE_CSS.replaceAll('__FONT_BASE__', 'fonts/'))
   if (popupHtml.includes('__TOKENS__') || popupHtml.includes('__FONTS__')) {
     throw new Error('popup.html still contains an unsubstituted style placeholder')
   }
   await writeFile(join(outdir, 'popup.html'), popupHtml)
 
-  // The manifests are templates too: version and the Backend host permission are
-  // stamped here so neither is hand-maintained in two files (see VERSION and
-  // BACKEND_HOST_PERMISSION).
   const manifest = JSON.parse(await readFile(join(__dirname, `manifest.${target}.json`), 'utf8'))
   manifest.version = VERSION
   manifest.host_permissions = [BACKEND_HOST_PERMISSION]
 
-  // `key` pins the Chrome extension ID: Chrome derives the ID from a SHA-256 of
-  // this public key, so an unpacked dev build gets the same id as the published
-  // item instead of one derived from its filesystem path. That lets a local
-  // build complete the `/auth/extension` handoff, which pins the exact id
-  // (VITE_EXTENSION_REDIRECT_IDS) and fails closed in prod.
-  //
-  // Dropped from store builds. The Web Store assigns its own key and ignores
-  // this field, but reports differ on whether an uploaded package containing it
-  // is rejected outright, and review is not the place to find out. Firefox has
-  // no equivalent: its id is pinned in the manifest.
+  // `key` pins the Chrome extension ID for unpacked dev builds so they match
+  // VITE_EXTENSION_REDIRECT_IDS during `/auth/extension`. Strip it from Chrome
+  // Web Store release builds, where the store assigns its own key.
   if (IS_RELEASE) delete manifest.key
 
   await writeFile(join(outdir, 'manifest.json'), `${JSON.stringify(manifest, null, 2)}\n`)
@@ -321,8 +256,7 @@ async function buildTarget(target) {
   console.log(`✓ ${target} → ${outdir}  (BACKEND_URL=${BACKEND_URL}, SITE_URL=${SITE_URL})`)
 
   if (WANT_ZIP) {
-    // Store uploads want the bundle's contents at the archive root rather than
-    // a wrapping folder; a nested manifest.json is rejected as "no manifest".
+    // Archive contents must sit at the zip root (no wrapping folder) for store uploads.
     const zipPath = join(__dirname, 'dist', `statecraft-trace-${target}-${VERSION}.zip`)
     await writeZip(zipPath, await collectFiles(outdir))
     console.log(`✓ ${target} → ${zipPath}`)
@@ -350,9 +284,7 @@ async function readTokens() {
       )
     }
 
-    // Drop the webfont @imports. We bundle those files locally instead (a
-    // popup that waits on a CDN would paint in the fallback stack first), and a
-    // stray @import after other rules is invalid CSS anyway.
+    // Strip remote webfont @imports; fonts are bundled locally and mid-sheet @import is invalid CSS.
     parts.push(`/* ${rel} */\n${css.replace(/^\s*@import\s+[^;]+;\s*$/gm, '')}`)
   }
   return parts.join('\n')
@@ -367,10 +299,8 @@ async function ensureFonts() {
   }
   if (missing.length === 0) return WANTED_FONTS
 
-  // Reached on a fresh checkout (Switzer is not committed) or to refresh a
-  // weight. A reviewer building from the source archive has all four.
+  // Fetch missing fonts (e.g. uncommitted Switzer on a fresh checkout).
   console.log(`· fetching ${missing.length} font file(s) into ${VENDOR_FONTS}`)
-  // One CSS fetch per stylesheet, however many weights we want from it.
   const sheets = new Map()
   for (const font of missing) {
     if (!sheets.has(font.css)) sheets.set(font.css, parseFontFaces(await fetchText(font.css)))
@@ -390,12 +320,8 @@ async function ensureFonts() {
   return WANTED_FONTS
 }
 
-// Pull (weight, woff2 url) out of a provider stylesheet. Deliberately tolerant:
-// Fontshare emits one @font-face per weight with woff2/woff/ttf fallbacks, while
-// Google splits each weight across unicode-range subsets. We keep the first
-// woff2 for a given weight, and for Google that is the subset ordered first, so
-// restrict to the `latin` block, which covers ASCII plus the ↑ ↓ · glyphs the
-// overlay hint bar uses.
+// Extract (weight, woff2 url) pairs from a provider stylesheet.
+// Restricts Google Fonts to the latin unicode-range (ASCII + ↑ ↓ ·) and takes the first woff2 per weight.
 function parseFontFaces(css) {
   const faces = []
   for (const block of css.split('@font-face').slice(1)) {
@@ -413,9 +339,7 @@ function parseFontFaces(css) {
   return faces
 }
 
-// `__FONT_BASE__` is substituted per surface: the popup resolves fonts relative
-// to the bundle root, while the content script must use an absolute
-// runtime.getURL() (its stylesheet is injected into someone else's page).
+// `__FONT_BASE__` is substituted with the target's base URL (e.g. 'fonts/' in popup.html).
 function fontFaceCss(fonts) {
   return fonts
     .map(
@@ -448,24 +372,10 @@ async function exists(path) {
 }
 
 // -- icon generation ----------------------------------------------------------
-// The real Statecraft mark, rasterized here rather than shipped as a binary.
-// This file stays dependency-free (esbuild + zlib), so there is no SVG renderer
-// to call. The geometry below is the same path as `public/favicon.svg`:
-//
+// Rasterizes the Statecraft mark from `public/favicon.svg` without an SVG dependency:
 //   M8 4.8 A3.2 3.2 0 0 0 11.2 8 H16 V16 H8 V11.2 A3.2 3.2 0 0 0 4.8 8 H0 V0 H8 Z
-//
-// on a 16×16 grid: two offset squares joined through a waist, with a pair of
-// quarter-circle cutouts (r=3.2, centred on 8,8) forming the interlock.
-//
-// The mark is the brand near-black, as the app ships it, sampled from
-// public/icon-192.png, which is #121316 on a fully transparent field (it only
-// looks white because viewers composite transparency onto white).
-//
-// That transparency becomes an explicit white field here. A toolbar icon cannot
-// adapt to the browser's theme the way an SVG favicon does, so leaving it
-// transparent would put a near-black mark on dark browser chrome and lose it.
-// Painting the white in keeps the logo's own black-on-white reading intact on
-// both light and dark chrome.
+// Uses an explicit white rounded background behind the #121316 mark so the
+// toolbar icon remains visible on dark browser chrome.
 
 // Flatten the path (lines + two quarter arcs) into a single polygon ring.
 function markPolygon() {
@@ -476,11 +386,8 @@ function markPolygon() {
       pts.push([cx + r * Math.cos(a), cy + r * Math.sin(a)])
     }
   }
-  // Both arcs have sweep-flag 0. Of the two circles that fit each pair of
-  // endpoints, that picks the one centred outside the waist, so the curves cut
-  // inward and round the inner corners. Centring them on (8,8) instead (the
-  // other solution) fits the endpoints just as well but bulges outward, which
-  // renders as a disc sitting in the middle of the mark.
+  // Both SVG arcs have sweep-flag 0, so their centers sit outside the waist to
+  // curve inward rather than bulging around (8, 8).
   pts.push([8, 4.8])
   arc(11.2, 4.8, 3.2, 180, 90) // (8,4.8) → (11.2,8)
   pts.push([16, 8], [16, 16], [8, 16], [8, 11.2])
@@ -500,24 +407,20 @@ function pointInPolygon(px, py, poly) {
 }
 
 function makeIcon(size) {
-  // Declared here rather than at module scope: the build runs in a top-level
-  // `await` above, so module consts below it are still in the temporal dead
-  // zone.
+  // Declared inside the function so top-level awaits above do not hit module TDZ.
   const MARK_PATH_VIEWBOX = 16
-  // Padding matches favicon.svg's outer viewBox (-2.67 … 21.33), so the mark
-  // keeps the same breathing room rather than bleeding to the icon's edge.
+  // Matches favicon.svg's outer viewBox (-2.67..21.33).
   const MARK_PADDING = 2.67
 
   const field = [255, 255, 255] // white
-  const mark = [18, 19, 22] // #121316 — brand near-black, as the app ships it
+  const mark = [18, 19, 22] // #121316
   const rgba = new Uint8Array(size * size * 4)
 
   const poly = markPolygon()
   const span = MARK_PATH_VIEWBOX + MARK_PADDING * 2
   const scale = size / span
-  // Rounded field corners, scaled with the icon (~18%, as the app's surfaces do).
   const radius = size * 0.18
-  const SS = 4 // supersampling per axis — these are 16–128px, so AA matters
+  const SS = 4 // 4x4 supersampling for anti-aliasing
 
   for (let y = 0; y < size; y++) {
     for (let x = 0; x < size; x++) {
@@ -599,8 +502,7 @@ function buildCrcTable() {
 }
 
 function crc32(buf) {
-  // Memoize on the (hoisted) function so it's safe to call from the top-level
-  // await above without a `let` TDZ.
+  // Memoize on the hoisted function to avoid a module-level TDZ during top-level await.
   const table = (crc32.table ??= buildCrcTable())
   let crc = 0xffffffff
   for (let i = 0; i < buf.length; i++) crc = table[(crc ^ buf[i]) & 0xff] ^ (crc >>> 8)

@@ -65,12 +65,8 @@ html, body {
     height: 100%;
     background: transparent;
     font-family: 'Inter', system-ui, -apple-system, sans-serif;
-    /* Tie color-scheme to the in-app theme (data-theme), never the OS. "light
-       dark" lets a dark-mode Mac resolve the iframe to dark, making Chrome paint
-       an OPAQUE dark canvas backdrop over the artboard surface the parent paints
-       behind the iframe (issue #35). Pinned "light" by default; dark opts in
-       below only on an explicit in-app switch. See the React builder for the
-       full note. */
+    /* Pin color-scheme to data-theme, not the OS. "light dark" lets dark-mode
+       macOS paint an opaque dark backdrop over the parent artboard in Chrome. */
     color-scheme: light;
     overflow: ${overflow};
 }
@@ -79,8 +75,7 @@ html, body {
     width: 100%;
     height: 100%;
 }
-/* Fixed, theme-independent contrast blue. See the React builder for the
-   full note — mirrored here so Vue frames match. */
+/* Fixed, theme-independent selection blue (matches React builder). */
 :root { --sc-selection: #2f81f7; }
 `.trim();
 }
@@ -143,14 +138,8 @@ export function buildVueFrameSrcdoc(
         ? buildTailwindBlock(adapter.frameTailwind)
         : '';
 
-    // Bundle config: when the design system has a JS bundle to load (any
-    // source kind that hands the iframe a URL: `local`, `npm`, `url`),
-    // we embed it as a JSON-typed `<script>` so the bootstrap module can
-    // read it and dynamically `import()` from inside the iframe. The
-    // parent skips `dynamicEsmImport` for Vue (the parent realm has no
-    // `vue` in its importmap; loading there would throw "specifier vue
-    // was not remapped"). Absent for `kind: css` / `kind: none` Vue
-    // designs, where there's no bundle to fetch.
+    // Embed bundle config as JSON so the iframe bootstrap can import() it inside
+    // the iframe realm (where the importmap pins `vue`). Absent for `css`/`none` DSes.
     const bundleConfig = adapter.vueIframeLoad
         ? `<script type="application/json" data-sc-bundle="config">${escapeCDataClose(
               JSON.stringify({
@@ -222,13 +211,9 @@ ${VUE_BOOTSTRAP_MODULE}
 </html>`;
 }
 
-// Bootstrap module. Runs once on iframe load. Imports Vue runtime, then
-// publishes `window.__sc` so the parent can call `mount(source, scope)` to
-// (re)compile and (re)mount a state's <template>.
-//
-// Kept as a string, untranspiled by Vite, so the shipped runtime is exactly
-// what executes inside the iframe, with no surprises from bundler rewrites of
-// dynamic imports or top-level await.
+// Runs once on iframe load: imports Vue and publishes `window.__sc` for
+// parent-driven template compilation and mounting. Kept as a raw string so Vite
+// does not rewrite dynamic imports or top-level await.
 const VUE_BOOTSTRAP_MODULE = `
 let createApp;
 let defineComponent;
@@ -252,26 +237,12 @@ try {
     throw importErr;
 }
 
-// Iframe-loaded bundle scope. For Vue design systems whose source kind
-// requires loading a JS module (kind: live / npm / url), the parent
-// hands us a config block via <script data-sc-bundle="config"> instead
-// of pre-loading the bundle itself. The host's importmap doesn't pin
-// 'vue', so a parent-realm import would throw "specifier vue was not
-// remapped". We dynamically import the bundle here, where the iframe's
-// importmap (above) does pin 'vue', and validate the YAML scope[] names
-// against its exports. Errors postMessage back via 'sc:vue-error' so the
-// _status.md Layer 2 stream picks them up.
-//
-// Empty for kind: css / kind: none Vue. Those still arrive with their
-// scope built parent-side (CSS-wrapper specs / native HTML), passed via
-// mount(rawScope) and merged below.
+// Scope populated by importing the DS bundle inside the iframe (where the
+// importmap pins vue). Empty for kind: css / kind: none, whose scope arrives
+// via mount(rawScope).
 const iframeScope = {};
-// installFrame is the v1.1 app-install hook, deliberately kept off
-// iframeScope: mount() registers every scope entry as a global component, and a
-// plain
-// function there would be registered as a functional component under the name
-// "installFrame". Libraries that install as a plugin rather than a wrapper
-// component (Vuetify's createVuetify, PrimeVue, vue-i18n) arrive here.
+// App-install hook (e.g. Vuetify, PrimeVue, vue-i18n). Kept off iframeScope so
+// mount() does not register it as a global functional component.
 let iframeInstallFrame = null;
 const ALIAS_RE = /^([\\w$]+)\\s+as\\s+([A-Za-z_$][\\w$]*)$/;
 // Copy the bundle's exports into iframeScope. Returns the scope names the
@@ -294,21 +265,15 @@ function applyBundle(config, bundleMod) {
             missing.push(name);
         }
     }
-    // Namespace alias: bind the entire module under this key so
-    // templates can do <NaiveUI.NButton> etc. Mirrors
-    // resolverShared.ts:buildScope namespace behaviour.
+    // Namespace alias (mirrors resolverShared.ts:buildScope).
     if (config.scopeNamespace) {
         iframeScope[config.scopeNamespace] = bundleMod;
     }
-    // frameComponent is the engineer's provider wrapper, baked
-    // into the bundle by the daemon. Picked up by mount() below
-    // exactly the way kind:css scope handles it parent-side.
+    // Engineer-authored wrapper component baked into the bundle.
     if (bundleMod.frameComponent) {
         iframeScope.frameComponent = bundleMod.frameComponent;
     }
-    // installFrame is the app-install half of the frame contract,
-    // baked into the bundle by the daemon from build.frameInstall.
-    // Called by mount() on the app instance before it mounts.
+    // App-install hook baked into the bundle from build.frameInstall.
     if (typeof bundleMod.installFrame === 'function') {
         iframeInstallFrame = bundleMod.installFrame;
     }
@@ -328,14 +293,9 @@ if (bundleConfigEl) {
     }
     if (config && config.bundleJsUrl) {
         try {
-            // Multi-asset (code-split / Web Worker) bundles must load
-            // same-origin as this iframe. A cross-origin entry makes
-            // import.meta.url cross-origin, and the browser refuses to spawn a
-            // cross-origin Worker, even a module worker, so the bundle mounts
-            // but the worker dies. Rewrite the /api/ds-assets/ URL to an
-            // origin-relative path so
-            // it loads through this origin (which proxies to Backend), making
-            // import.meta.url + the worker + chunk URLs all same-origin.
+            // Rewrite /api/ds-assets/ to this page's origin so import.meta.url,
+            // code-split chunks, and Web Workers stay same-origin (browsers
+            // block cross-origin Workers).
             let bundleUrl = config.bundleJsUrl;
             try {
                 const parsed = new URL(config.bundleJsUrl, location.href);
@@ -366,10 +326,7 @@ if (bundleConfigEl) {
         } catch (bundleErr) {
             const message = 'Failed to load design-system bundle: ' + (bundleErr && bundleErr.message || bundleErr);
             try { window.parent.postMessage({ type: 'sc:vue-error', message }, '*'); } catch {}
-            // Don't rethrow. Let mount() surface a follow-up error when
-            // it tries to register components that aren't in iframeScope,
-            // so the user gets both the load failure and the rendering
-            // attempt's diagnostics.
+            // Don't rethrow so mount() can still report missing component diagnostics.
         }
     }
 }
@@ -518,20 +475,10 @@ function materializeVueCssScope(scope) {
     return out;
 }
 
-// Extract the SFC's <template>...</template> block. Anything outside it is
-// dropped (no <script setup>, no <style>). See the file header.
-//
-// The block must be the first thing in the source, and must not be a named
-// slot. Matching "the first <template> anywhere" silently destroyed every
-// state that used a slot: for
-//
-//     <div><main><VPageHeader><template #icon><Icon/></template></VPageHeader>...
-//
-// the inner <template #icon> was taken as the SFC opener, so everything before
-// it (the div, the main, the component's own tag) was cut away and the frame
-// rendered a bare icon with no page around it. Found 2026-09-01 on a halo-dev
-// import, where it read as the agent having invented the layout; the committed
-// source was correct and the frame was eating it.
+// Extract the SFC's top-level <template>...</template> block, dropping
+// <script> and <style>. Must match at the start of the source and ignore
+// slot syntax (<template #name> / v-slot) so inner slot templates inside
+// bare markup are not mistaken for an SFC opener.
 function extractTemplate(source) {
     // Skip leading whitespace and HTML comments so a commented SFC still matches.
     const lead = /^(?:\\s|<!--[\\s\\S]*?-->)*/.exec(source)[0];
@@ -554,7 +501,7 @@ function reportError(err) {
             '*',
         );
     } catch {
-        // Parent gone or cross-origin, so there is nothing useful to do.
+        // Parent gone or cross-origin.
     }
 }
 
@@ -588,13 +535,8 @@ function resolveScope(normalizedRaw) {
     ) {
         return cachedMaterializedScope;
     }
-    // Merge: iframe-loaded bundle exports first (kind: live /
-    // npm / url Vue), then whatever the parent passed (kind: css
-    // wrapper specs, additionalModules, etc). Parent values win
-    // on collision so a workspace's additionalModules can layer
-    // over the primary bundle if explicitly declared.
-    // Materialise any css-wrapper specs into Vue components
-    // afterwards. Non-spec entries pass through unchanged.
+    // Merge iframe bundle exports with parent-provided scope (parent wins on
+    // collision so additionalModules can override), then materialize css-wrappers.
     const merged = { ...iframeScope, ...normalizedRaw };
     cachedMaterializedScope = materializeVueCssScope(merged);
     cachedScopeBundleGen = bundleGeneration;
@@ -638,16 +580,9 @@ window.__sc = {
             const normalizedRaw = rawScope || EMPTY_RAW_SCOPE;
             const scope = resolveScope(normalizedRaw);
             const userTemplate = extractTemplate(source || '').trim() || '<div></div>';
-            // Frame component support: when the bundle exports a
-            // frameComponent (set via --frame on init-local), wrap the
-            // user's template in <FrameComponent>...</FrameComponent>.
-            // Vue's <slot/> inside the frame renders the children,
-            // mirroring how React's frame uses {children}. Themed Vue
-            // libraries (e.g., Naive UI's <NConfigProvider>) need this
-            // wrapper to apply theme tokens.
-            // NOTE: this whole module is inside a template literal in
-            // buildVueFrameSrcdoc.ts; backticks in comments would close it
-            // early, so identifiers here are not backtick-quoted.
+            // Wrap user template in FrameComponent when the bundle exports one
+            // (e.g. Naive UI's NConfigProvider).
+            // NOTE: inside a template literal; avoid backticks in comments.
             const hasFrame = !!(scope && scope.frameComponent != null
                 && (typeof scope.frameComponent === 'function' || typeof scope.frameComponent === 'object'));
             const finalTemplate = hasFrame
@@ -729,22 +664,14 @@ window.__sc = {
                 finalTemplate,
                 scopeVersion,
             };
-            // Install app-level plugins before registering scope globals, so a
-            // name the YAML scope[] declares still wins over the same name the
-            // plugin registered. Vuetify installs all ~90 of its components
-            // globally; the DS's curated scope is the authority on what the
-            // palette offers, so it must be applied last.
-            // NOTE: this whole module is inside a template literal in
-            // buildVueFrameSrcdoc.ts; backticks in comments would close it
-            // early, so identifiers here are not backtick-quoted.
+            // Install app-level plugins before registering scope globals so
+            // curated YAML scope[] entries win over plugin-registered globals.
             let installing = null;
             if (typeof iframeInstallFrame === 'function') {
                 try {
                     installing = iframeInstallFrame(next);
                 } catch (installErr) {
-                    // Surface and keep going: a half-installed plugin still
-                    // renders more of the frame than a blank one, and the
-                    // error card tells the user which half failed.
+                    // Report and continue so partial mounts still render.
                     reportError(installErr);
                 }
             }
@@ -778,11 +705,8 @@ window.__sc = {
 function finishMount(next, scope, hasFrame, generation, mountMeta) {
         if (generation !== mountGeneration) return;
         try {
-            // Register every entry of scope that looks like a Vue component
-            // (plain object or function) as a global component, so templates
-            // can use them by name without per-state import boilerplate. The
-            // scope-as-setup-return path above is still kept so non-component
-            // values (refs, primitives) are also reachable from the template.
+            // Register object/function scope entries as global components so
+            // templates need no imports; setup() return still exposes non-components.
             if (scope && typeof scope === 'object') {
                 for (const name of Object.keys(scope)) {
                     const value = scope[name];
@@ -790,18 +714,12 @@ function finishMount(next, scope, hasFrame, generation, mountMeta) {
                         try {
                             next.component(name, value);
                         } catch {
-                            // Some scope entries (refs, plain data) won't be
-                            // valid component definitions. Skip them silently;
-                            // the setup-return path covers them.
+                            // Skip non-component entries (handled by setup return).
                         }
                     }
                 }
             }
-            // Also register the frame under PascalCase. Vue resolves
-            // component tag names by string-matching the registered key,
-            // so registering under both keys (frameComponent + FrameComponent)
-            // tolerates camelCase-only bundles where the wrapping template
-            // uses <FrameComponent>.
+            // Also register under PascalCase for templates using <FrameComponent>.
             if (hasFrame) {
                 try { next.component('FrameComponent', scope.frameComponent); } catch (_e) { /* already registered */ }
             }

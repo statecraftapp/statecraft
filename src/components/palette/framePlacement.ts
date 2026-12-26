@@ -1,31 +1,19 @@
 /**
- * Placement, centering and background-sampling primitives shared by every
- * preview surface that renders a design-system snippet into a fixed slot.
- *
- * Extracted verbatim from PaletteTilePreview.tsx so the live preview ghost and
- * the offscreen capture rig (paletteCaptureRig.tsx) share one implementation.
- * The two must agree: the rig's PNG is what the panel shows in place of the
- * live ghost, so any divergence in how #frame-root is measured or placed shows
- * up as a screenshot that doesn't match the component.
+ * Placement, centering, and background-sampling helpers shared by the live
+ * preview (`PaletteTilePreview.tsx`) and the offscreen capture rig
+ * (`paletteCaptureRig.tsx`) so captured PNGs match the live preview.
  */
 
-// How an oversized component is fitted into the preview slot:
-//   'clip'  — grid-center + clip overflow (the small palette tiles: a slice of
-//             a big component reads fine at 256×96, and scaling to fit would
-//             make it illegibly tiny).
-//   'scale' — lay the component out at the slot width, then transform:scale it
-//             down so its full height fits (the detail-page hero, where
-//             clipping a tall form is the bug this addresses).
+// How an oversized component fits into the preview slot:
+// - 'clip': center and clip overflow (used by small palette tiles).
+// - 'scale': lay out at natural size and transform-scale down to fit (used by detail hero).
 export type PreviewFit = 'clip' | 'scale';
 
-// Relaxes base height pins before first paint; both fits position #frame-root
-// out of flow via transform (see `placeFrameRoot`).
-//
-// Do not centre with `display:grid; place-items:center` on html/body: WebKit
-// partially paints grid root layers and drops body's `width/height:100%`.
-// Keep `height:auto` (not `max-content`): Safari measures `height:max-content`
-// as 0 through `display:contents` wrappers (e.g. ThemeProvider), stalling the
-// `!w || !h` guard below. `width:max-content` is unaffected and avoids wrapping.
+// Position #frame-root out of flow via transform (see `placeFrameRoot`).
+// Avoid `display:grid; place-items:center` on html/body (WebKit partially paints
+// grid root layers and drops body's 100% sizing). Keep `height:auto` instead of
+// `max-content` (Safari measures `height:max-content` as 0 through
+// `display:contents` wrappers like ThemeProvider, stalling the `!w || !h` guard).
 const PALETTE_CENTER_STYLE_ID = 'sc-palette-center';
 const PALETTE_FRAME_CSS =
     'html,body{height:100%!important;width:100%!important;margin:0!important;' +
@@ -34,10 +22,8 @@ const PALETTE_FRAME_CSS =
     '#frame-root{position:absolute!important;top:0!important;left:0!important;' +
     'height:auto!important;transform-origin:top left!important;}' +
     '#frame-root>*{width:auto!important;height:auto!important;}';
-// Clip mode additionally caps the component at the slot width, so something wider
-// than the tile re-flows into it (and is clipped vertically) instead of being
-// sliced down the middle. Scale mode wants the natural width, since it shrinks
-// to fit.
+// Clip mode caps width to the slot so wide components reflow instead of slicing
+// horizontally. Scale mode keeps natural width and shrinks via transform.
 const PALETTE_CLIP_CSS =
     PALETTE_FRAME_CSS +
     '#frame-root{width:max-content!important;max-width:100%!important;}';
@@ -63,20 +49,12 @@ export function injectPaletteCenterCss(doc: Document, fit: PreviewFit): void {
 }
 
 /**
- * One placement pass. Measures the component's natural size and places
- * #frame-root with a transform.
- *   scale — shrink it down so it always fits the slot (a tall form is scaled
- *           rather than clipped), and never push it off the top/left: it
- *           fits, so the offsets are clamped at 0.
- *   clip  — no scaling (k = 1); centre it and let anything oversized hang out
- *           of the slot on all four sides, which html/body's overflow:hidden
- *           then clips. Offsets go negative here, which is the centred clip.
- * #frame-root is sized to its content (width:max-content, height:auto), so
- * offsetWidth/Height give the component's natural size in both axes. They
- * ignore the transform, so re-reading after placing is stable and there is no
- * feedback loop.
+ * Measures `#frame-root` natural size and positions it with a transform.
+ * - `scale`: shrinks to fit the slot and clamps offsets at 0.
+ * - `clip`: centers at scale 1, allowing negative offsets so overflow clips evenly.
  *
- * Returns the measured natural size; 0×0 means "not painted yet".
+ * `offsetWidth`/`offsetHeight` ignore transforms, so repeated calls are stable.
+ * Returns `{ w: 0, h: 0 }` when not painted yet.
  */
 export function placeFrameRoot(
     root: HTMLElement,
@@ -98,10 +76,7 @@ export function placeFrameRoot(
 }
 
 /**
- * The design system's own frame background, read off the rendered iframe so a
- * preview matches a real state frame instead of a hard-coded white. Returns
- * null while the background is still transparent (not painted yet, or the DS
- * genuinely sets none).
+ * Reads the rendered iframe's opaque background color, or null if transparent.
  */
 export function sampleFrameBackground(doc: Document, win: Window): string | null {
     const isOpaque = (c: string) =>
@@ -118,9 +93,9 @@ export function sampleFrameBackground(doc: Document, win: Window): string | null
 }
 
 /**
- * Repeatedly places `#frame-root` until its non-zero size holds steady for
- * `settleFrames` consecutive ticks, bounded by `capFrames`. Waiting on steady
- * non-zero dimensions avoids parking late-painting design systems in the corner.
+ * Places `#frame-root` repeatedly until its non-zero size holds steady for
+ * `settleFrames` ticks (up to `capFrames`), avoiding premature placement of
+ * late-painting design systems.
  */
 export function awaitFrameSettled(args: {
     doc: Document;
@@ -131,10 +106,9 @@ export function awaitFrameSettled(args: {
     capFrames?: number;
     cancelled?: () => boolean;
     /**
-     * Frame scheduler. Defaults to `requestAnimationFrame` (for on-screen
-     * frames). An off-screen cross-origin subframe (`canvas.html?surface=capture`)
-     * has its `requestAnimationFrame` throttled to 0 fps in WebKit, so it
-     * supplies a 16ms timer scheduler instead.
+     * Frame scheduler. Defaults to `requestAnimationFrame`. Off-screen
+     * cross-origin subframes (`canvas.html?surface=capture`) have rAF throttled
+     * to 0 fps in WebKit, so they pass a 16ms timer instead.
      */
     tick?: (cb: () => void) => void;
 }): Promise<{ w: number; h: number; timedOut: boolean }> {
@@ -154,9 +128,7 @@ export function awaitFrameSettled(args: {
             resolve({ w: 0, h: 0, timedOut: false });
             return;
         }
-        // Consecutive frames the measurement has been unchanged for. Reset by
-        // any new size (first paint, font settle, a snippet swap), so the tail
-        // is counted from the last change rather than from the start.
+        // Consecutive ticks with an unchanged size; resets on any resize.
         let steady = 0;
         let lastSize = '';
         let tries = 0;
@@ -170,7 +142,7 @@ export function awaitFrameSettled(args: {
             const size = `${last.w}x${last.h}`;
             if (size === lastSize) steady++;
             else { lastSize = size; steady = 0; }
-            // A zero measurement is never "settled" — it means not painted yet.
+            // 0x0 means not painted yet.
             const settled = last.w > 0 && last.h > 0 && steady >= settleFrames;
             if (settled) { resolve({ ...last, timedOut: false }); return; }
             if (++tries >= capFrames) { resolve({ ...last, timedOut: true }); return; }

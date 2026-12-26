@@ -1,17 +1,9 @@
 import type { ReactNode } from 'react';
 import { Divider, IconTile, Row, Stack, Text } from '../../ui';
 
-// Shared row primitive for the Account → Integrations page, modelled on the
-// Profile page's "Connected accounts" list (`AccountProfileRoute`): a light list
-// of hairline-divided rows — an optional icon chip, name + subtitle on the left,
-// action on the right — rather than a stack of filled cards. One shape for
-// GitHub installs, git-host connections, connect actions, and publish
-// destinations, so actions line up in the same place everywhere.
-//
-// The chip is reserved for an *established connection* — a real, live thing gets
-// a brand mark that identifies it. A connect/add affordance passes no icon and
-// reads as the plainer row it is, which also stops a section from becoming the
-// same glyph repeated down every row.
+// Shared row primitive for Account -> Integrations, matching the hairline-divided
+// list style on the Profile page (`AccountProfileRoute`). Pass `icon` for
+// established connections and omit it for connect/add action rows.
 
 export function IntegrationChip({ children }: { children: ReactNode }) {
   return <IconTile size={34}>{children}</IconTile>;
@@ -70,8 +62,7 @@ export function IntegrationRow({
   );
 }
 
-// Monochrome brand marks, sized to sit inside a 34px chip and inherit the chip's
-// text colour (so they read the same as the Profile page's GitHub glyph).
+// Monochrome brand marks sized for a 34px IntegrationChip (inherits currentColor).
 
 export function GitHubGlyph() {
   return (
@@ -89,8 +80,7 @@ export function GitLabGlyph() {
   );
 }
 
-// A neutral "git server" mark (Lucide git-branch) for connected hosts that
-// aren't a known brand — Gitea, Bitbucket, or anything self-hosted.
+// Generic git-branch mark (Lucide) for self-hosted or other git hosts.
 export function GitServerGlyph() {
   return (
     <svg
@@ -112,8 +102,7 @@ export function GitServerGlyph() {
   );
 }
 
-// A quiet monogram chip for publish destinations (Linear, Notion) — matching the
-// Profile page's lettered chips rather than pulling in each brand's full logo.
+// Monogram chip for publish destinations (Linear, Notion).
 export function MonogramGlyph({ letter }: { letter: string }) {
   return (
     <Text size="md" weight="semibold" tone="secondary">

@@ -1,9 +1,6 @@
-// GitHub App — Backend-side glue around the pure helpers in `lib/githubApp.ts`.
-//
-// This file owns the stateful operations: caching minted installation tokens,
-// applying webhook events, and (later, in Phase 3) the install management UI's
-// query/action surface. See `backend/lib/githubApp.ts` for the network + crypto
-// primitives.
+// Stateful GitHub App operations: installation token caching, repo cache
+// updates, and webhook handling. See `backend/lib/githubApp.ts` for network
+// and crypto helpers.
 
 import { v } from '../server/runtime/values';
 import { internalAction, internalMutation, internalQuery } from './_generated/server';
@@ -19,13 +16,10 @@ import {
   GithubTokenScopeError,
 } from './lib/githubApp';
 
-// Treat tokens as expired 60s before their real expiry so we don't hand
-// out a token to a long clone that races the boundary.
+// Treat tokens as expired 60s early to avoid boundary races during long clones.
 const TOKEN_EXPIRY_SAFETY_MS = 60_000;
 
-// Cache lookup keyed by the full least-privilege identity: a token scoped to
-// repo A with write perms must never satisfy a request for repo B or a
-// read-only request. `repoId` undefined = install-wide.
+// Keyed by (installationId, repoId, permissionsKey); `repoId` undefined = install-wide.
 export const _getCachedInstallationToken = internalQuery({
   args: {
     installationId: v.number(),
@@ -71,14 +65,10 @@ export const _storeInstallationToken = internalMutation({
   },
 });
 
-// Returns a plaintext installation access token, minting and caching one if no
-// live cache entry exists. Pass `repositoryIds` and `permissions` to mint a
-// least-privilege token (issue #210 Finding 4); omit both for an install-wide
-// token (the repo-picker list call only). On a scope failure (403/422 — the
-// install lacks the requested repo/permission, e.g. write before the App was
-// escalated) returns `{ ok: false, reason: 'scope_insufficient' }` so callers
-// route to the reconnect flow instead of crashing. Always call from an action
-// context; workers reach this via `*.getGithubTokenForRun`, already actions.
+// Returns a plaintext installation access token, minting and caching one if
+// expired or absent. Pass `repositoryIds` and `permissions` for a scoped token,
+// or omit both for an install-wide token. Returns `{ ok: false, reason: 'scope_insufficient' }`
+// on 403/422 so callers can route to reconnect.
 export const getInstallationToken = internalAction({
   args: {
     installationId: v.number(),
@@ -95,8 +85,7 @@ export const getInstallationToken = internalAction({
   ): Promise<
     { ok: true; token: string } | { ok: false; reason: 'scope_insufficient' }
   > => {
-    // A token can only be scoped to a single repo in our model (each run
-    // targets one repo); >1 collapses to install-wide caching to stay simple.
+    // Only single-repo tokens are cached per repo; multi-repo collapses to install-wide.
     const repoId =
       repositoryIds && repositoryIds.length === 1 ? repositoryIds[0] : undefined;
     const permissionsKey = permissionsCacheKey(permissions);
@@ -131,11 +120,8 @@ export const getInstallationToken = internalAction({
   },
 });
 
-// Resolve a repo's numeric GitHub id from the install's cache, force-refreshing
-// once from GitHub if it's absent. Callers scope a least-privilege token to the
-// returned id (via `repository_ids`). Returns null when the repo isn't in the
-// installation at all; the caller must fail closed rather than fall back to an
-// install-wide token. See issue #210 Finding 4.
+// Resolve a repo's numeric GitHub id from the install cache (refreshing once on miss).
+// Returns null if the repo is not in the installation; callers must fail closed.
 export const _findRepoIdInCache = internalQuery({
   args: { installationId: v.number(), fullName: v.string() },
   returns: v.union(v.number(), v.null()),
@@ -159,8 +145,7 @@ export const resolveInstallationRepoId = internalAction({
       fullName,
     });
     if (cached != null) return cached;
-    // Force-refresh: a metadata:read install-wide token is enough to list repos
-    // and is always grantable (metadata is a mandatory App permission).
+    // Refresh repo cache with a metadata:read token (mandatory App permission).
     const tokenRes = await ctx.runAction(internal.githubApp.getInstallationToken, {
       installationId,
       permissions: { metadata: 'read' },
@@ -174,15 +159,8 @@ export const resolveInstallationRepoId = internalAction({
   },
 });
 
-// -----------------------------------------------------------------------------
-// Webhook handling.
-//
-// GitHub sends installation + installation_repositories events. Other event
-// types are accepted (so the webhook returns 202) but ignored. We treat the
-// payload as untrusted JSON inside a signature-verified envelope: the HTTP
-// route in `backend/http.ts` checks the signature before invoking
-// `applyWebhook`.
-// -----------------------------------------------------------------------------
+// Webhook handling (`installation` and `installation_repositories` events;
+// signature is verified in `backend/http.ts` before invoking `applyWebhook`).
 
 interface InstallationPayload {
   id: number;
@@ -220,7 +198,7 @@ async function applyInstallationEvent(ctx: MutationCtx, payload: WebhookEnvelope
     const senderId = payload.sender?.id;
     if (typeof senderId !== 'number') return;
     const userId = await findUserByGithubId(ctx, senderId);
-    if (!userId) return; // installer isn't a known Statecraft user; ignore
+    if (!userId) return;
     const accountLogin = install.account?.login;
     const accountId = install.account?.id;
     const accountType = install.account?.type === 'Organization' ? 'Organization' : 'User';
@@ -234,7 +212,6 @@ async function applyInstallationEvent(ctx: MutationCtx, payload: WebhookEnvelope
       .unique();
     const accountLoginLower = accountLogin.toLowerCase();
     if (existing) {
-      // Re-install: refresh metadata, invalidate cache.
       await ctx.db.patch(existing._id, {
         accountLogin,
         accountLoginLower,
@@ -289,7 +266,6 @@ async function applyInstallationEvent(ctx: MutationCtx, payload: WebhookEnvelope
     }
     return;
   }
-  // `new_permissions_accepted` and other actions fall through silently.
 }
 
 async function applyInstallationReposEvent(
@@ -304,7 +280,6 @@ async function applyInstallationReposEvent(
     .collect();
   const now = Date.now();
   for (const row of rows) {
-    // Invalidate cache; the next listInstallationRepos action will refresh.
     await ctx.db.patch(row._id, {
       repositoriesCache: undefined,
       repositoriesCacheUpdatedAt: undefined,
@@ -326,14 +301,10 @@ export const applyWebhook = internalMutation({
     } else if (event === 'installation_repositories') {
       await applyInstallationReposEvent(ctx, envelope);
     }
-    // Other events: accepted, ignored.
   },
 });
 
-// -----------------------------------------------------------------------------
-// Repositories-cache writes — called by users.ts:listInstallationRepos after
-// a force-refresh fetch from GitHub.
-// -----------------------------------------------------------------------------
+// Repositories-cache writes (called after force-refresh from GitHub)
 
 export const _setRepositoriesCache = internalMutation({
   args: {

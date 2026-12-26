@@ -38,15 +38,11 @@ pub(crate) static ENV_LOCAL_BACKEND_URL: std::sync::OnceLock<String> = std::sync
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    // Declare which credential file we own, before anything reads auth. The
-    // CLI keeps its own Backend Auth session in `cli-auth.json`, separate from
-    // the tray's `auth.json`, so neither can rotate a token out from under the
-    // other or destroy the other's session. See `auth.rs`.
+    // Use `cli-auth.json` instead of the tray's `auth.json` so CLI and tray
+    // sessions do not rotate tokens out from under each other.
     auth::use_store(auth::Store::Cli);
 
-    // Read the CI token once and take it out of the environment, so nothing
-    // this process spawns inherits it. `publish` runs the repository's own
-    // install and build commands, which are code the repository controls.
+    // Capture and unset secrets so child processes (e.g. repo install/build scripts) cannot inherit them.
     if let Ok(token) = std::env::var("STATECRAFT_TOKEN") {
         let _ = ENV_TOKEN.set(token);
         std::env::remove_var("STATECRAFT_TOKEN");
@@ -97,8 +93,7 @@ async fn main() -> Result<()> {
     let failure_code = exit_code_when_command_fails(&cli.command);
     match run(cli.command).await.map_err(friendly_auth_error) {
         Err(err) if failure_code.is_some() => {
-            // The same text `main` prints for an error, with the command's
-            // documented code in place of 1.
+            // Print the error and exit with the command's documented failure code.
             eprintln!("Error: {err:?}");
             std::process::exit(failure_code.unwrap_or(1));
         }
@@ -106,23 +101,13 @@ async fn main() -> Result<()> {
     }
 }
 
-/// Give this machine's CLI a session of its own, once, if the desktop app has
-/// one and we don't.
-///
-/// Runs here, at a single point before dispatch, rather than inside
-/// `signed_in_client()`, which is sync and called from about 36 places. Nothing
-/// about it is per-command.
-///
-/// Deliberately infallible. A failure leaves `cli-auth.json` absent and the
-/// command proceeds to the existing "Not signed in. Run `statecraft login`"
-/// path. Bootstrapping spares the user a second sign-in and must never be a new
-/// way for the CLI to refuse to work.
+/// Provision `cli-auth.json` from the local stack or desktop app session if
+/// not already signed in. Runs once before dispatch because `signed_in_client()`
+/// is sync. Infallible: on error, `cli-auth.json` remains absent and the
+/// command falls through to its normal unauthenticated error.
 pub(crate) async fn ensure_cli_session(command: &Cmd) {
-    // `login` is about to write a session outright and `logout` is about to
-    // remove one, so provisioning around either adds nothing. `auth status` is
-    // a diagnostic and must report the machine's state without changing it,
-    // or the first command you run to understand a problem has already altered
-    // what you were looking at.
+    // Skip commands that manage auth directly, run read-only auth diagnostics,
+    // or handle local stack / local-only credentials themselves.
     if matches!(
         command,
         Cmd::Login { .. }
@@ -130,8 +115,6 @@ pub(crate) async fn ensure_cli_session(command: &Cmd) {
             | Cmd::Auth { .. }
             | Cmd::Local { .. }
             | Cmd::Mcp { command: Some(_) }
-            // Signs in as the local user itself; borrowing the desktop app's
-            // session would be a second, unrelated credential.
             | Cmd::Sync { local: true, .. }
     ) {
         return;
@@ -173,11 +156,8 @@ pub(crate) async fn ensure_cli_session(command: &Cmd) {
         return;
     }
     match auth::provision_from(auth::Store::Tray, auth::Store::Cli).await {
-        // `auth::provision_from` already logs the success; saying it twice on
-        // stderr adds nothing.
+        // `auth::provision_from` already logs on success.
         Ok(Some(_)) => {}
-        // No desktop credential to borrow: the user has never signed in here,
-        // and the normal message says so.
         Ok(None) => {}
         Err(err) => {
             tracing::debug!("[auth] could not provision a CLI session: {err:#}");
@@ -185,18 +165,9 @@ pub(crate) async fn ensure_cli_session(command: &Cmd) {
     }
 }
 
-/// Rewrite the one error every verb can hit and none of them phrase well.
-///
-/// A session the server has destroyed surfaces as `token refresh failed: the
-/// session is no longer valid`, which reads like a bug in Statecraft rather
-/// than an instruction. Mapped here — once, at the single exit point — rather
-/// than at the ~36 `signed_in_client()` call sites.
-///
-/// Keyed on the typed [`SessionGone`] cause, not on message text. That
-/// distinction is the point: a transient refresh failure (a 5xx, a flaky
-/// network, a laptop waking up mid-command) must NOT tell the user to log in
-/// again, because the next invocation will simply succeed. Only an answer from
-/// the server saying the session is gone earns that message.
+/// Replace [`SessionGone`] errors with a user-facing re-login prompt.
+/// Matches on the typed error rather than message text so transient refresh
+/// failures (5xx, network errors) are not misreported as expired sessions.
 pub(crate) fn friendly_auth_error(err: anyhow::Error) -> anyhow::Error {
     if statecraft_sync_core::backend_client::is_session_gone(&err) {
         return anyhow::anyhow!(
@@ -239,11 +210,8 @@ async fn run(command: Cmd) -> Result<()> {
             Some(McpCmd::Install { client, json }) => cmd_mcp_install(client.as_deref(), json),
         },
         Cmd::Logout => {
-            // Clears both credential files. The CLI and the desktop app keep
-            // separate sessions so they cannot invalidate each other's tokens,
-            // but to the user this is one connection, and signing out means the
-            // machine is signed out. Clearing only one would not stick anyway,
-            // since the other would silently re-provision it.
+            // Clear both CLI and tray credential files; clearing only one would be
+            // undone when the other re-provisions it.
             auth::clear()?;
             println!("Signed out on this machine (including the desktop app).");
             Ok(())
@@ -256,7 +224,7 @@ async fn run(command: Cmd) -> Result<()> {
             Some(SyncCmd::Now) => cmd_sync_now(),
             None => cmd_sync(folder, SyncOptions { local, exit_with_parent }).await,
         },
-        // Both names land here; `import` is the pre-#247 spelling.
+        // Legacy alias for design-system add/import.
         Cmd::Import(args) => cmd_import(args).await,
         Cmd::Workspace { command } => match command {
             WorkspaceCmd::Create { name } => cmd_workspace_create(name).await,

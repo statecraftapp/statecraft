@@ -1,22 +1,10 @@
-// Trace (issue #225) rebuilds a live web page as a frame in the user's own
-// design system.
+// Trace runs (`runs` rows with `kind: 'trace'`) capture a web page (URL, pasted
+// HTML, or browser-extension digest) and rebuild it as a frame using the
+// workspace's design system.
 //
-// It is the inbound sibling of the outbound proposal/export agents and a
-// close cousin of journey-import. A trace run (a `runs` row with
-// `kind: 'trace'`) carries a capture intent
-// (a URL for server-side headless render, or pasted HTML for private pages)
-// plus a destination (mint a new project, or append a frame to an existing
-// one). The journey-worker claims the row, captures the page into a
-// computed-DOM digest plus screenshot, and runs the same extract agent
-// journey-import uses, so the page comes out re-expressed in the workspace's
-// DS components and tokens rather than a clone of the source's look, and
-// materializes live via the Y.Doc path.
-//
-// The worker-facing surface (update / appendTurn / mint / seed / append /
-// flush / listYjsIds / getYjsBytes / drainQueuedPrompts / getRunStatus /
-// getTurns) mirrors `journeyImports` argument-for-argument on purpose: the
-// worker reuses ProjectMutator and the agent loop unchanged, pointed at these
-// functions via a run-surface adapter (see services/journey-worker/src/trace).
+// Worker-facing functions mirror `journeyImports` argument-for-argument so the
+// worker reuses ProjectMutator and the extract loop via a run-surface adapter
+// (`services/journey-worker/src/trace`).
 //
 // Lifecycle:  queued → capturing → building → idle ⇄ (refinement) → done
 //                                     │
@@ -66,52 +54,39 @@ import {
 import { bundleUrlsForWorker } from './lib/bundlePeers';
 import { getLiveProject } from './lib/liveProject';
 
-// A trace run is a `runs` row with `kind: 'trace'`. This module is its public
-// facade: the editor's, the extension's and the worker's `traceRuns:*` paths
-// are unchanged, and every run id is checked to be this kind.
 const KIND = 'trace' as const;
 const runIdArg = v.id('runs');
 
-const MAX_HTML_CHARS = 2_000_000; // ~2 MB of pasted markup, generous but capped.
-// The extension-built digest is stored on the row (Backend 1 MB doc cap), so
-// keep it comfortably under that alongside the other columns. The worker
-// re-clips it to the model's budget; this is just the persistence guard.
+const MAX_HTML_CHARS = 2_000_000;
+// Keeps the row under the 1 MB document cap; the worker clips further to the model budget.
 const MAX_DIGEST_CHARS = 500_000;
 const MAX_SOURCE_URL_CHARS = 2_000;
 const MAX_NOTE_CHARS = 2_000;
 
-// -----------------------------------------------------------------------------
-// User-facing: create / cancel / refine + reads
-// -----------------------------------------------------------------------------
+// User-facing mutations and queries
 
 export const create = mutation({
   args: {
     workspaceId: v.id('workspaces'),
     capture: traceCaptureValidator,
-    // `client` kind only: when true the caller (extension) will upload a
-    // screenshot before the run starts. We defer worker dispatch and hand back
-    // an upload URL so the screenshot is attached first — see dispatchClientRun.
+    // `client` kind only: defers worker dispatch and returns an upload URL so
+    // the extension can attach a screenshot first (see dispatchClientRun).
     clientScreenshot: v.optional(v.boolean()),
     destination: v.union(
-      // Mint a new single-frame project against the chosen DS.
       v.object({ kind: v.literal('new-project'), designSystemId: v.id('designSystems') }),
-      // Append a frame to an already-open project (DS + framework inherited).
       v.object({ kind: v.literal('existing-project'), projectId: v.id('projects') }),
     ),
-    // The name of the user's coding agent, when it builds the frame in place
-    // of an Anthropic key. See `localAgentTasks.ts`.
+    // Local coding agent name when running without an Anthropic key (see `localAgentTasks.ts`).
     codingAgent: v.optional(v.string()),
   },
   handler: async (ctx, args) => {
     const member = await requireMembership(ctx, args.workspaceId, 'editor');
 
-    // -- Validate the capture intent -----------------------------------------
     if (args.capture.kind === 'url') {
       if (!args.capture.url || !args.capture.url.trim()) {
         throwAppError('VALIDATION', { resource: 'trace', hint: 'url-required' });
       }
-      // SSRF fast-fail on the literal URL. The worker re-checks the resolved
-      // address + every redirect hop at fetch time (DNS rebinding etc.).
+      // Fast-fail SSRF check; the worker re-checks resolved IPs and redirects at fetch time.
       const ssrf = checkUrlForSsrf(args.capture.url!, { allowPrivate: privateHostsAllowed(process.env) });
       if (!ssrf.ok) {
         throwAppError('VALIDATION', {
@@ -121,11 +96,7 @@ export const create = mutation({
         });
       }
     } else if (args.capture.kind === 'client') {
-      // Extension-built digest. Nothing is fetched server-side, so there is no
-      // SSRF surface here: the browser already did the capture. `sourceUrl`
-      // is stored for display only and never dereferenced, but we still keep
-      // it to http(s) so a stray `javascript:`/`data:` value cannot reach the
-      // run header as a live link.
+      // Extension capture: no server fetch, so only restrict sourceUrl to http(s) for safe display.
       const digest = args.capture.digest ?? '';
       if (!digest.trim()) {
         throwAppError('VALIDATION', { resource: 'trace', hint: 'digest-required' });
@@ -162,7 +133,7 @@ export const create = mutation({
       throwAppError('VALIDATION', { resource: 'trace', hint: 'note-too-long' });
     }
 
-    // -- Resolve the destination's DS + framework (never client-trusted) -----
+    // Resolve destination DS and framework server-side.
     let designSystemId: Id<'designSystems'> | undefined;
     let framework: 'react' | 'vue';
     if (args.destination.kind === 'new-project') {
@@ -184,20 +155,13 @@ export const create = mutation({
       framework = resolved.framework;
     }
 
-    // Normalize the stored destination: the chosen DS is persisted in the
-    // top-level `designSystemId` field, so the new-project variant carries no
-    // extra data (matches the schema's `{ kind: 'new-project' }`).
     const storedDestination =
       args.destination.kind === 'new-project'
         ? ({ kind: 'new-project' } as const)
         : ({ kind: 'existing-project', projectId: args.destination.projectId } as const);
 
     const now = Date.now();
-    // Persist only the fields valid for the chosen kind. Each kind's body was
-    // size-validated above (url / html / digest are per-kind), but the args
-    // carry all of them, so storing them verbatim would let a `{kind:'url'}`
-    // request smuggle an unvalidated ~1 MB `html`/`digest`. Normalizing to the
-    // kind keeps the caps meaningful.
+    // Strip fields belonging to other capture kinds so size checks above hold.
     const note = args.capture.note?.trim() || undefined;
     const capture =
       args.capture.kind === 'url'
@@ -210,11 +174,7 @@ export const create = mutation({
               note,
             }
           : { kind: 'html' as const, html: args.capture.html, note };
-    // Client (extension) captures that carry a screenshot defer dispatch: the
-    // caller uploads the PNG to the returned URL, then calls dispatchClientRun,
-    // so the worker never claims the row before the screenshot is attached (it
-    // feeds the model as multimodal grounding). Every other path is claimable
-    // now. The claim skips a row with no `dispatchedAt`.
+    // Defer dispatch until dispatchClientRun attaches the screenshot; worker claim skips rows without dispatchedAt.
     const deferDispatch = args.capture.kind === 'client' && !!args.clientScreenshot;
     const runId = await insertRun<typeof KIND>(ctx, {
       kind: KIND,
@@ -247,12 +207,8 @@ export const create = mutation({
   },
 });
 
-// Attach a client-uploaded screenshot (optional) and dispatch the worker. The
-// second half of the two-step `create({ clientScreenshot: true })` flow used by
-// the browser extension: the run sits `queued` but undispatched until this runs,
-// so the screenshot is in place before the worker claims it. A missing
-// `storageId` (the extension's upload failed) still dispatches, degraded and
-// without a screenshot, rather than leaving the run stuck forever.
+// Attach an optional client-uploaded screenshot and dispatch the run.
+// Missing `storageId` still dispatches without a screenshot so failed uploads don't stall the run.
 const SCREENSHOT_MAX_BYTES = 10 * 1024 * 1024;
 
 export const dispatchClientRun = mutation({
@@ -266,9 +222,6 @@ export const dispatchClientRun = mutation({
     if (row.capture.kind !== 'client') {
       throwAppError('VALIDATION', { resource: 'trace', hint: 'not-client-run' });
     }
-    // Only a still-queued, never-claimed, not-yet-dispatched run is
-    // dispatchable here. A replay after this call, or a call for a run that was
-    // claimable from create, is refused.
     if (row.status !== 'queued' || row.attemptId !== undefined || row.dispatchedAt !== undefined) {
       throwAppError('CONFLICT', { resource: 'trace', hint: 'already-dispatched' });
     }
@@ -294,10 +247,7 @@ export const dispatchClientRun = mutation({
 
 export const cancel = makeRunCancel(KIND);
 
-// Post-build refinement — mirrors journeyImports.submitRefinement. Appends a
-// user turn and flips idle→queued so the worker re-claims; the worker detects
-// refinement by observing an existing projectId + prior states and re-runs the
-// extract loop with the current project state in context.
+// Mirrors journeyImports.submitRefinement: appends a user turn and moves idle -> queued.
 export const submitRefinement = mutation({
   args: { runId: runIdArg, text: v.string() },
   handler: async (ctx, { runId, text }) => {
@@ -342,9 +292,7 @@ export const getById = query({
     const screenshotUrl = row.screenshotStorageId
       ? await ctx.storage.getUrl(row.screenshotStorageId)
       : null;
-    // Never return the raw pasted HTML / extension digest to the client: both
-    // can be large and the UI only needs the shape. Elide the body, keep the
-    // metadata (incl. the extension capture's source URL, shown in the header).
+    // Omit raw HTML/digest payloads from client reads; return only metadata.
     const capture = {
       kind: row.capture.kind,
       url: row.capture.url ?? row.capture.sourceUrl,
@@ -359,10 +307,7 @@ export const getById = query({
 export const listForWorkspace = makeRunListForWorkspace(KIND);
 export const listTurns = makeRunListTurns(KIND);
 
-// -----------------------------------------------------------------------------
-// Worker-facing (service-token authenticated). Argument shapes mirror
-// `journeyImports` so the worker reuses ProjectMutator + the agent loop.
-// -----------------------------------------------------------------------------
+// Worker-facing endpoints (service-token authenticated)
 
 export const update = mutation({
   args: {
@@ -425,16 +370,12 @@ export const update = mutation({
   },
 });
 
-// The worker reads what to capture and where to send it. Elides nothing here,
-// since the worker needs the full capture body (incl. pasted HTML).
+// Returns the full capture payload (including raw HTML/digest) for the worker.
 export const getCaptureForRun = query({
   args: { serviceToken: v.string(), runId: runIdArg },
   handler: async (ctx, { serviceToken, runId }) => {
     await peekRunToken(ctx, serviceToken, runId, 'journey:run');
     const run = await requireRunOfKind(ctx, runId, KIND);
-    // For the `client` (extension) kind the screenshot is already stored at
-    // create time; hand the worker a URL so it can fetch the bytes and feed
-    // them to the model as grounding (the url/html paths screenshot later).
     const screenshotUrl = run.screenshotStorageId
       ? await ctx.storage.getUrl(run.screenshotStorageId)
       : null;
@@ -448,9 +389,7 @@ export const getCaptureForRun = query({
   },
 });
 
-// DS projection for a run — same shape as journeyImports.getDsForRun so the
-// worker's parseDs path is identical. Null-DS (plain-HTML) runs return a
-// minimal payload the worker treats as "no scope".
+// Same shape as journeyImports.getDsForRun; null-DS runs return an empty payload.
 export const getDsForRun = query({
   args: { serviceToken: v.string(), runId: runIdArg },
   handler: async (ctx, { serviceToken, runId }) => {
@@ -470,10 +409,7 @@ export const getDsForRun = query({
     if (!ds) throwAppError('NOT_FOUND', { resource: 'design-system' });
     const { bundleJsUrl, bundleCssUrl } = await bundleUrlsForWorker(ctx.storage, ds!);
     return {
-      // Read through the body table, never `ds.yaml`: the bodies moved off the
-      // row in e68c516. This is the component allow-list the trace agent is
-      // scoped by, so an empty read produces an unscoped run rather than a
-      // cosmetic miss.
+      // Read from the body table, not `ds.yaml`; an empty read leaves the trace agent unscoped.
       yaml: (await readDesignSystemBody(ctx, ds!)).yaml,
       framework: ds!.framework ?? 'react',
       bundleExports: ds!.bundleExports ?? [],
@@ -484,10 +420,7 @@ export const getDsForRun = query({
   },
 });
 
-// -- Screenshot storage (headless-capture path) ------------------------------
-// The worker uploads the page screenshot so the run route can show a
-// side-by-side "source vs rebuilt" preview. Two steps mirroring projectImages:
-// mint an upload URL, POST the PNG to it, then attach the returned storageId.
+// Screenshot upload for headless captures
 
 export const generateScreenshotUploadUrl = mutation({
   args: { serviceToken: v.string(), runId: runIdArg },
@@ -508,7 +441,6 @@ export const attachScreenshot = mutation({
   handler: async (ctx, { serviceToken, runId, storageId, title }) => {
     await requireRunToken(ctx, serviceToken, runId, 'journey:run');
     const row = await requireRunOfKind(ctx, runId, KIND);
-    // Replace an earlier screenshot from a prior attempt (best-effort delete).
     if (row.screenshotStorageId && row.screenshotStorageId !== storageId) {
       await ctx.storage.delete(row.screenshotStorageId).catch(() => undefined);
     }
@@ -524,8 +456,6 @@ export const appendTurn = makeRunAppendTurn(KIND);
 export const getTurnsForRun = makeRunGetTurns(KIND);
 export const drainQueuedPrompts = makeRunDrainQueuedPrompts(KIND);
 export const getRunStatus = makeRunGetStatus(KIND);
-
-// -- Project + yjs materialization (mirrors journeyImports) -------------------
 
 export const mintProjectForRun = mutation({
   args: {
@@ -585,9 +515,7 @@ export const mintProjectForRun = mutation({
 export const { seedYjsForRun, appendYjsUpdate, flushProjectBody } = makeRunYjsWrites(KIND);
 export const { listYjsIdsForRun, getYjsBytesForRun } = makeRunYjsReads(KIND);
 
-// -----------------------------------------------------------------------------
-// Internal test helpers (bypass user auth for smoke tests).
-// -----------------------------------------------------------------------------
+// Internal test helpers (bypass user auth)
 
 export const _devCreateRun = internalMutation({
   args: {

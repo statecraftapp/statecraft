@@ -1,13 +1,5 @@
-// Run view for a design-system preview build (issue #164, decision 6).
-//
-// This page exists because the first real failure proved the alternative
-// untenable: a preview is the most failure-prone run in the product —
-// materialize the repo, agent writes code, install, typecheck, lint, Vite build
-// — and it was the only run family with no transcript, so a failure reached the
-// designer as one opaque line with no way to see what the agent had tried.
-//
-// Non-refinable (decision 6) is why there's no prompt box, not a reason to hide
-// what happened. Same nav contract as the other five run pages.
+// Run view for a design-system preview build.
+// Preview runs are not refinable (rebuild from current edits instead), so no prompt box is shown.
 
 import type { ReactNode } from 'react';
 import { useMutation, useQuery } from '../../server/runtime/react';
@@ -18,9 +10,7 @@ import { AppShell } from '../components/AppShell';
 import { Button, Icon, IconTile, Page, Stack, Text } from '../ui';
 import { OutboundRunView } from '../components/outbound/OutboundRunView';
 import { buildRunPhases, runStatusFromPhases } from '../components/outbound/runStepper';
-// Shared with the design system's Pending edits card, which describes the same
-// run in its own footer row. Two copies of these sentences means two answers to
-// "what do I do now".
+// Shared with the design system Pending edits card.
 import {
   PHASE_LABEL,
   describePreviewFailure,
@@ -37,14 +27,9 @@ const LABELS: Record<string, string> = {
 };
 
 /**
- * Which step of the ribbon is lit.
- *
- * Reads `currentPhase` FIRST and falls back to `status` — the inverse of
- * ExportRunRoute, and deliberately so. A preview run's `status` is coarsened to
- * a single `building` for the whole middle of the run (see `coarsenStatus` in
- * the worker's preview/processRun.ts), so a status-driven mapping would pin the
- * ribbon to one dot from clone to bundle. All the detail lives in `currentPhase`,
- * which the envelope passes through untouched.
+ * Map run state to the stepper phase key.
+ * Checks currentPhase before status because preview runs coarsen status to
+ * 'building' across the middle phases (see preview/processRun.ts).
  */
 function phaseKeyFor(status: string, currentPhase?: string): string {
   if (status === 'idle' || status === 'done') return 'ready';
@@ -88,9 +73,7 @@ export function PreviewRunRoute() {
 
   const running =
     run?.status === 'queued' || run?.status === 'building' || run?.status === 'cancel_requested';
-  // A preview exists only if a bundle was actually published — the same test
-  // `getStatusForDesignSystem` applies. A run can finish non-failed having
-  // written nothing, and that is not a built preview.
+  // A preview exists only when previewDesignSystemId was published (matches getStatusForDesignSystem).
   const finished = run?.status === 'idle' || run?.status === 'done';
   const built = finished && !!run?.previewDesignSystemId;
   const noChanges = finished && !run?.previewDesignSystemId;
@@ -134,8 +117,6 @@ export function PreviewRunRoute() {
               });
 
               const failed = run.status === 'failed';
-              // What the run produced folds into the card's status line, with
-              // the way back to the design system as its action.
               let cardStatus = runStatusFromPhases({
                 phases,
                 isLive: running,
@@ -150,13 +131,7 @@ export function PreviewRunRoute() {
               });
               let actions: ReactNode = undefined;
               if (failed) {
-                // Which STAGE broke, not just that one did. "The change didn't
-                // pass your repo's checks" and "it passed them and then
-                // wouldn't build" are different problems with different next
-                // steps, and `verify` deliberately never builds — so the second
-                // is reachable from a run the agent saw go green. The reason
-                // itself goes in the error notice below, the way every other
-                // run page reports one.
+                // Distinguish check failures from preview build failures since verify does not run the preview build.
                 const failure = describePreviewFailure(run.currentPhase);
                 cardStatus = {
                   tone: 'error',
@@ -205,9 +180,6 @@ export function PreviewRunRoute() {
                   onCancel={async () => {
                     await cancel({ runId: rId });
                   }}
-                  // No `refine`: a preview isn't refined, it's rebuilt from
-                  // the current edits. OutboundRunView renders no prompt box
-                  // when this is omitted.
                 />
               );
             })()

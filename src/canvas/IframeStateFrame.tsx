@@ -26,10 +26,8 @@ import { validateVueTemplate } from '../utils/vueAstUtils';
 const EMPTY_SCOPE: Record<string, unknown> = Object.freeze({});
 
 /**
- * Placeholder JSX rendered in place of any code the banned-identifier
- * walker has flagged. Defined as a string so react-live / the Vue runtime
- * just renders the message instead of evaluating the user's policy-
- * violating source. Single string with no banned identifiers itself.
+ * Placeholder markup rendered when the banned-identifier check flags a state.
+ * Kept as static strings with no banned identifiers.
  */
 const BANNED_PLACEHOLDER_REACT =
     `<div style={{padding:'1.5rem',color:'#ffb870',background:'rgba(255,165,0,0.08)',border:'1px solid rgba(255,165,0,0.35)',borderRadius:8,fontFamily:'system-ui,sans-serif',fontSize:14,lineHeight:1.5}}>` +
@@ -78,24 +76,20 @@ interface Props {
      */
     scrollable?: boolean;
     /**
-     * Authoring framework for `codeToRender`. React (default, omitted) renders
-     * JSX via react-live and a parent-side createPortal. Vue renders a
-     * `<template>`-based SFC via an in-iframe Vue 3 runtime (see
-     * `buildVueFrameSrcdoc` + `createVueRuntimeHandle`). Common iframe
-     * concerns (theme mode, key/wheel forwarding, element-id stamping) apply
-     * regardless of framework.
+     * Authoring framework for `codeToRender`. Defaults to `'react'` (rendered via
+     * react-live + `createPortal` on the legacy path, or an in-iframe runtime when
+     * `adapter.reactIframeLoad` is set). `'vue'` uses the in-iframe Vue 3 runtime
+     * (`buildVueFrameSrcdoc` + `createVueRuntimeHandle`).
      */
     framework?: 'react' | 'vue';
 }
 
 /**
- * Renders a state frame inside an iframe same-origin with the isolated canvas
- * host (`canvas.<domain>`, which carries no editor auth session). React is
- * reused from the canvas host via `createPortal` on the legacy path, while
- * `useReactRealm` and Vue boot their own in-iframe runtime.
+ * Renders a state frame inside a same-origin iframe on the isolated canvas host
+ * (`canvas.<domain>`, no editor auth). Legacy React reuses the host's React via
+ * `createPortal`; `useReactRealm` and Vue boot an in-iframe runtime.
  *
- * The iframe owns its own <head>, stylesheet list, fonts, and frame-scoped
- * outline/hover CSS — nothing leaks into the canvas host document.
+ * Stylesheets, fonts, and selection CSS stay scoped inside the iframe `<head>`.
  */
 export const IframeStateFrame: React.FC<Props> = ({
     codeToRender,
@@ -109,9 +103,7 @@ export const IframeStateFrame: React.FC<Props> = ({
     framework = 'react',
 }) => {
     const iframeRef = useRef<HTMLIFrameElement>(null);
-    // React realm-isolation path: active whenever the adapter carries the
-    // serialisable iframe-load config (the resolver populates it for every
-    // React adapter). Vue always uses its own in-iframe path.
+    // In-iframe React runtime is active whenever the adapter provides reactIframeLoad.
     const useReactRealm = framework === 'react' && !!adapter.reactIframeLoad;
     const srcdoc = useMemo(
         () => {
@@ -121,25 +113,18 @@ export const IframeStateFrame: React.FC<Props> = ({
         },
         [adapter, scrollable, framework, useReactRealm],
     );
-    // Bound runaway reloads — freeze past a rolling-window cap.
+    // Freeze srcdoc updates past a rolling-window reload cap.
     const guardedSrcdoc = guardFrameSrcdoc(stateId, srcdoc);
-    // Frames that run their code inside the iframe (Vue, and the React realm
-    // path) keep the document they loaded until a replacement has rendered
-    // behind them (see `useFrameSwap`). The legacy path loads new documents
-    // in place.
+    // In-iframe runtimes keep the current document visible until the replacement
+    // renders in a standby iframe (see `useFrameSwap`).
     const inFrameRuntime = framework === 'vue' || useReactRealm;
     const [shown, setShown] = useState<ShownFrame>(() => ({ key: 0, srcdoc: guardedSrcdoc }));
     const activeSrcdoc = inFrameRuntime ? shown.srcdoc : guardedSrcdoc;
     const handle = useIframeContainer(iframeRef, activeSrcdoc, shown.key);
 
-    // If the banned-identifier walker flagged this state, render a benign
-    // placeholder instead of handing the source to react-live or the Vue
-    // runtime. `useParseError` is debounced so transient mid-typing bans
-    // don't flicker, matching what the editor banner shows.
+    // Validate at the render boundary so edits from any surface are checked.
+    // `useParseError` is debounced to match the editor banner and avoid mid-typing flicker.
     const parseError = useParseError(stateId);
-    // Validate at the render boundary so edits from any surface (Code window,
-    // Properties, agents, sync folder) are checked. Flags `banned-identifier`
-    // in parseErrorStore, which swaps `safeCodeToRender` to a placeholder.
     useEffect(() => {
         if (framework === 'vue') validateVueTemplate(stateId, codeToRender);
         else validateStateJsx(stateId, codeToRender);
@@ -197,8 +182,6 @@ export const IframeStateFrame: React.FC<Props> = ({
             observers.push(obs);
         };
 
-        // Initial pass after the portal mounts. Subsequent renders ride
-        // through the observers.
         observe(root);
         stamp();
         return () => observers.forEach((obs) => obs.disconnect());
@@ -223,12 +206,8 @@ export const IframeStateFrame: React.FC<Props> = ({
         handle.iframeDoc.documentElement.setAttribute('data-theme', themeMode);
     }, [handle, themeMode]);
 
-    /**
-     * React realm path: drives `window.__sc.mount` via `createReactRuntimeHandle`
-     * when `useReactRealm` is active (skipped otherwise so legacy `createPortal`
-     * remains the sole driver). Routes render errors and status into
-     * `runtimeErrorStore` for the error card, StatesPanel dot, and `_status.md`.
-     */
+    // React realm path: drives `window.__sc.mount` via `createReactRuntimeHandle`
+    // and routes render errors/status into `runtimeErrorStore`.
     const reactRuntimeRef = useRef<ReactRuntimeHandle | null>(null);
     useEffect(() => {
         if (!useReactRealm || !handle) return;
@@ -241,8 +220,7 @@ export const IframeStateFrame: React.FC<Props> = ({
             console.error('[React realm] ' + stateId + ':', message);
             setRuntimeError(stateId, message);
         });
-        // The per-render verdict — authoritative, and the only thing that can
-        // clear a previously-flagged state.
+        // Per-render status is the only signal that clears a previously flagged state.
         runtime.onRenderStatus((error) => {
             if (error) {
                 console.error('[React realm] ' + stateId + ':', error);
@@ -266,13 +244,8 @@ export const IframeStateFrame: React.FC<Props> = ({
         runtime.setSource(safeCodeToRender, { themeMode });
     }, [useReactRealm, handle, safeCodeToRender, themeMode, stateId]);
 
-    /**
-     * Forward keydown events that fire inside the iframe up to the host window,
-     * so Canvas-level shortcuts (copy/paste, delete, arrow reorder, Escape, C/N
-     * toggles) keep working when focus is inside a frame. We suppress forwarding
-     * while the user is typing into an INPUT / TEXTAREA / contentEditable so
-     * keystrokes don't double-fire as host shortcuts.
-     */
+    // Forward keydown events to the host window so Canvas shortcuts work when
+    // focus is inside a frame, except while typing in editable elements.
     useEffect(() => {
         if (!handle) return;
         const { iframeWindow, iframeDoc } = handle;
@@ -303,15 +276,8 @@ export const IframeStateFrame: React.FC<Props> = ({
         return () => iframeWindow.removeEventListener('keydown', forward);
     }, [handle]);
 
-    /**
-     * Forward wheel events from inside the iframe up to the host so the
-     * Canvas zoom/pan gesture handler receives them. Without this, a wheel
-     * event inside a frame (e.g. while the user is inline-editing text) stays
-     * trapped in the iframe's window and the browser applies its default
-     * page-zoom behaviour, scaling the whole app instead of the canvas.
-     * Coordinates are translated from iframe-viewport space into host-viewport
-     * space via the iframe's bounding rect.
-     */
+    // Forward wheel events to the host for Canvas zoom/pan so ctrl+wheel does not
+    // trigger browser page zoom inside the iframe.
     useEffect(() => {
         if (!handle) return;
         const { iframeWindow } = handle;
@@ -319,11 +285,8 @@ export const IframeStateFrame: React.FC<Props> = ({
         if (!iframeEl) return;
         const forwardWheel = (e: WheelEvent) => {
             if (e.ctrlKey || e.metaKey) e.preventDefault();
-            // Scale-aware translation into host-viewport space: the frame iframe
-            // sits inside the CSS-scale()d canvas transform layer, so its local
-            // clientX/Y must be multiplied by the frame's rendered scale before
-            // being added to its host rect. Omitting the scale made ctrl+wheel
-            // zoom drift to the screen edges in Chrome/Firefox (no GestureEvents).
+            // Translate local coordinates through the iframe's rendered CSS scale
+            // so ctrl+wheel zoom anchors accurately in Chrome/Firefox.
             const { x, y } = toHostCoords(iframeEl, e.clientX, e.clientY);
             iframeEl.dispatchEvent(new WheelEvent('wheel', {
                 deltaX: e.deltaX,
@@ -344,10 +307,8 @@ export const IframeStateFrame: React.FC<Props> = ({
         return () => iframeWindow.removeEventListener('wheel', forwardWheel);
     }, [handle]);
 
-    /**
-     * Vue path: drives `window.__sc.mount` via `createVueRuntimeHandle` and forwards
-     * errors to `runtimeErrorStore`. Skipped for React so `LiveProvider` stays the sole driver.
-     */
+    // Vue path: drives `window.__sc.mount` via `createVueRuntimeHandle` and forwards
+    // errors to `runtimeErrorStore`.
     const vueRuntimeRef = useRef<VueRuntimeHandle | null>(null);
 
     useEffect(() => {
@@ -355,11 +316,7 @@ export const IframeStateFrame: React.FC<Props> = ({
         if (!handle) return;
         const runtime = createVueRuntimeHandle(handle.iframeWindow);
         runtime.onError((message) => {
-            // Same channel the React realm uses: console for the developer,
-            // runtimeErrorStore for every product surface (error card, states
-            // dot, `_status.md`). The Vue runtime has no "this render was
-            // clean" signal, so a successful re-mount is what clears it —
-            // see the setSource effect below.
+            // Vue runtime reports errors only; successful re-mounts clear the error below.
             console.error('[Vue] ' + stateId + ':', message);
             setRuntimeError(stateId, message);
         });
@@ -373,26 +330,18 @@ export const IframeStateFrame: React.FC<Props> = ({
 
     useEffect(() => {
         if (framework !== 'vue') return;
-        // `handle` is in deps so this re-fires AFTER the runtime-creating
-        // effect above has run on the same commit (handle null → ready
-        // transition). Without it, the runtime gets created but setSource
-        // never gets called for the initial mount, leaving the iframe ready
-        // but unrendered.
+        // Depends on `handle` so this runs after the runtime-creating effect on mount.
         if (!handle) return;
         const runtime = vueRuntimeRef.current;
         if (!runtime) return;
-        // Optimistically clear before re-mounting: the Vue runtime reports
-        // failures but never success, so without this a fixed template would
-        // stay flagged until the frame was recreated.
+        // Clear before re-mounting since the Vue runtime only reports failures, not success.
         clearRuntimeError(stateId);
         runtime.setSource(safeCodeToRender, adapter.scope ?? EMPTY_SCOPE);
     }, [framework, handle, safeCodeToRender, adapter.scope, stateId]);
 
     useEffect(() => {
-        // Imperative selection/hover outline for the in-iframe runtimes (Vue
-        // and the React realm path), which have no parent React tree painting
-        // a <style> into the iframe doc. Legacy React injects it via the
-        // LiveProvider tree below instead.
+        // Inject selection/hover CSS imperatively for in-iframe runtimes (legacy
+        // React renders the <style> inside LiveProvider below).
         if (!(framework === 'vue' || useReactRealm)) return;
         if (!handle) return;
         const doc = handle.iframeDoc;
@@ -439,15 +388,9 @@ export const IframeStateFrame: React.FC<Props> = ({
     const FrameComponent = adapter.frameComponent;
 
     const liveContent = (
-        // Key on adapter id so any pending→ready transition (or a DS swap)
-        // remounts LiveProvider and clears any error cached in LiveContext
-        // from the previous render.
-        //
-        // `<CanvasRouterIsolation>` mounts inert no-op providers for every
-        // routing library the canvas knows about (react-router-dom,
-        // wouter). Without it, a DS component doing `<Link to="/foo">`
-        // crashes with `useContext(NavigationContext) is null` because
-        // the canvas never mounts a real `<Router>`.
+        // Key on adapter id to remount LiveProvider and clear cached errors on DS swap.
+        // CanvasRouterIsolation provides no-op router contexts (react-router-dom, wouter)
+        // so DS components using <Link> do not crash without a real <Router>.
         <LiveProvider key={adapter.id} code={safeCodeToRender} scope={adapter.scope}>
             <style>{`
                 /* Outline selected elements based on data-element-id */
@@ -491,12 +434,8 @@ export const IframeStateFrame: React.FC<Props> = ({
         </LiveProvider>
     );
 
-    // Wrap order, innermost out:
-    //   LiveProvider (rendered JSX)
-    //     FrameComponent (engineer's wrapper from kind: live — context mocks,
-    //       per-frame query client, route stub) — closest to the JSX so it can
-    //       read from any provider declared above it
-    //       ThemeWrapper (YAML providers — design-system theme, locale, etc.)
+    // Wrap order (innermost out): LiveProvider -> FrameComponent -> ThemeWrapper.
+    // FrameComponent sits inside ThemeWrapper so it can read YAML providers.
     const inFrameComponent = FrameComponent ? (
         <FrameComponent>{liveContent}</FrameComponent>
     ) : liveContent;
@@ -509,9 +448,7 @@ export const IframeStateFrame: React.FC<Props> = ({
 
     const cached = themed;
 
-    // In-iframe runtimes (Vue, and the React realm path) render only the
-    // iframe; mounting happens via the in-iframe runtime driven by the effects
-    // above. There is no parent-side React tree to portal in.
+    // In-iframe runtimes render only the iframe; mounting is handled by effects above.
     if (inFrameRuntime) {
         const frameStyle: React.CSSProperties = {
             width: '100%',

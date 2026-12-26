@@ -1,11 +1,7 @@
-// Computed-DOM digest builder, run in the page by the content script over the
-// element the user selected. It deliberately mirrors the shape of the worker's
-// headless in-page serializer (`inPageDigest` in services/journey-worker/src/
-// trace/capture.ts) so the extract agent sees one consistent format regardless
-// of capture path. The difference, and the reason the extension exists, is that
-// `getComputedStyle` here resolves the real colors/typography/layout from the
-// user's own browser (external stylesheets, media queries, CSS variables,
-// logged-in state), which the worker's jsdom fallback cannot.
+// Computed-DOM digest builder run in the page by the content script.
+// Mirrors `inPageDigest` in `services/journey-worker/src/trace/capture.ts` so
+// both capture paths produce the same format, using the browser's live
+// `getComputedStyle` (external stylesheets, media queries, CSS vars, auth state).
 
 const SKIP = new Set([
   "SCRIPT",
@@ -36,17 +32,10 @@ function isVisible(el: Element): boolean {
   return r.width > 0 && r.height > 0;
 }
 
-// Per-node styling is deliberately not emitted as literals. See the long note
-// on `styleBitsOf` in the worker's trace/capture.ts. In short: stamping
-// `bg:rgb(255,102,0)` onto every node turns the digest into a paint-by-numbers
-// sheet, and the agent then clones the source instead of translating it into
-// the user's design system. Measured on the headless path: removing these
-// literals took a page from 1 DS component and 2 hardcoded hex values to 74
-// components and zero.
-//
-// This file must stay in step with that one. It is a deliberate second copy
-// (the extension bundle cannot import from the worker), so a change there needs
-// the same change here or the extension silently reintroduces the bug.
+// Omit literal color values from per-node output so the extract agent maps to
+// design system tokens instead of copying raw source colors. Keep this in sync
+// with `styleBitsOf` in `services/journey-worker/src/trace/capture.ts` (copied
+// here because the extension bundle cannot import from the worker).
 const palette = {
   bg: new Map<string, number>(),
   fg: new Map<string, number>(),
@@ -62,7 +51,7 @@ function styleBitsOf(el: Element): string {
     bump(palette.bg, bg);
   if (cs.color) bump(palette.fg, cs.color);
 
-  // Record type as a hierarchy level rather than a px size.
+  // Map font size to semantic hierarchy levels.
   const fs = parseFloat(cs.fontSize);
   if (fs >= 30) bits.push("type:display");
   else if (fs >= 22) bits.push("type:heading");
@@ -71,7 +60,7 @@ function styleBitsOf(el: Element): string {
 
   if (parseFloat(cs.fontWeight) >= 600) bits.push("emphasis:strong");
 
-  // Layout intent is kept, because it is structural rather than cosmetic.
+  // Preserve structural layout properties.
   if (cs.display && ["flex", "grid", "inline-flex"].includes(cs.display))
     bits.push(`display:${cs.display}`);
   if (cs.display === "flex" || cs.display === "inline-flex") {
@@ -82,9 +71,8 @@ function styleBitsOf(el: Element): string {
   return bits.join(" ");
 }
 
-// The source's look, described qualitatively and never as values. An earlier
-// version listed the top colors here labelled "do not reproduce", and the model
-// used 6 of the 9 it was shown. The only reliable fix is to withhold them.
+// Summarize surface polarity and accent presence without raw color values,
+// which models otherwise copy even when instructed not to.
 function renderPalette(): string {
   const parse = (c: string) => (c.match(/\d+/g) ?? []).slice(0, 3).map(Number);
   const luma = (c: string) => {

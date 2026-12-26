@@ -104,7 +104,7 @@ function RunDetail({
   const hasPending = isActive && run.queuedUserPrompts.some((p) => p.consumedAt === undefined);
   const hasPicker = run.status === 'awaiting_pick';
   const hasChildren = isSurveyParentWithChildren(run);
-  // The status line has room for the error's first line; the rest shows here.
+  // Status line only shows the first line; multi-line errors render in RunErrorNotice.
   const errorDetail =
     isTerminal && run.lastError && firstLine(run.lastError) !== run.lastError.trim()
       ? run.lastError
@@ -125,7 +125,6 @@ function RunDetail({
         {errorDetail ? <RunErrorNotice message={errorDetail} /> : null}
 
         {isActive && run.projectId ? (
-          // Reassurance while the agent works: states land on the canvas live.
           <Notice
             tone="accent"
             icon="layers"
@@ -175,10 +174,8 @@ function phasesForRun(run: Run): {
   order: JourneyPhaseKey[];
   labels: Record<JourneyPhaseKey, string>;
 } {
-  // Journey import has no publish/finish gate — the build landing IS the finish
-  // line, and the run then rests at `idle` (refinement-ready) indefinitely. So
-  // "Ready" is the terminal; refining is an action you take there, not a later
-  // step the run ever advances to on its own.
+  // Journey import has no separate publish step; the run rests at idle once built,
+  // where the user can optionally submit refinements.
   const labels: Record<JourneyPhaseKey, string> = {
     survey: 'Survey',
     pick: 'Pick',
@@ -198,7 +195,7 @@ function journeyStepperState(run: Run): {
   description: string;
   descriptionTone: 'neutral' | 'error' | 'success';
   isLive: boolean;
-  /** The run card's status line, derived from the run, never from `isLive`. */
+  /** Run card status line derived from the run state rather than isLive. */
   status: RunStatus;
 } {
   const { order, labels } = phasesForRun(run);
@@ -209,7 +206,6 @@ function journeyStepperState(run: Run): {
   let descriptionTone: 'neutral' | 'error' | 'success' = 'neutral';
   let isLive = false;
   let sublabel: string | undefined;
-  // The step is waiting on the person: picking journeys.
   let awaitingUser = false;
   let statusText: string | undefined;
 
@@ -217,7 +213,6 @@ function journeyStepperState(run: Run): {
   const cancelled = runWasCancelled(run);
 
   if (cancelled) {
-    // Mark the step the run had reached when it was cancelled.
     currentKey = run.projectId && order.includes('build') ? 'build' : inflightDefault;
     failedKey = currentKey;
     description = run.projectId
@@ -234,7 +229,7 @@ function journeyStepperState(run: Run): {
       ? `${run.codingAgent.name} is looking for journeys in the code`
       : 'Surveying the repo for candidate journeys';
   } else if (run.status === 'building' && run.codingAgent) {
-    // The user's own coding agent (`backend/agentRuns.ts`).
+    // User's local coding agent (backend/agentRuns.ts).
     currentKey = 'build';
     isLive = true;
     description =
@@ -263,13 +258,11 @@ function journeyStepperState(run: Run): {
       }
     })();
   } else if (run.status === 'idle') {
-    // Terminal-but-open: the journey is imported and usable. Refine via the box
-    // below, or open the project — both live at this final step.
     currentKey = 'ready';
     description = 'Imported — refine below, or open the project.';
     descriptionTone = 'success';
   } else if (run.status === 'done') {
-    // Survey parents land here after picks (children build on their own rows).
+    // Survey parents finish here after picks; child runs build independently.
     currentKey = 'ready';
     description = 'Imported';
     descriptionTone = 'success';
@@ -278,7 +271,6 @@ function journeyStepperState(run: Run): {
     currentKey = failedKey;
     description = run.lastError ? `Failed: ${run.lastError}` : 'Failed';
     descriptionTone = 'error';
-    // A long error keeps its first line here; the full text sits below the card.
     statusText = firstLine(run.lastError);
   } else if (run.status === 'cancel_requested') {
     currentKey = whichJourneyPhaseInFlight(run, order);
@@ -294,8 +286,7 @@ function journeyStepperState(run: Run): {
     let state: ImportPhaseState;
     if (failedKey && key === failedKey) state = 'failed';
     else if (idx < currentIdx) state = 'done';
-    // "Ready" is a terminal success state, not in-progress — when it's the
-    // current step, render it complete (✓) rather than active.
+    // Render "ready" as done (checkmark) rather than active since it is terminal.
     else if (idx === currentIdx) state = currentKey === 'ready' ? 'done' : 'current';
     else state = 'pending';
     return {
@@ -326,8 +317,7 @@ function whichJourneyPhaseFailed(
   run: Run,
   order: JourneyPhaseKey[],
 ): JourneyPhaseKey {
-  // A failure with a project already minted is a post-build (refinement)
-  // failure — surface it on the terminal step, which exists in every order.
+  // Failures after a project is minted happen during refinement; attach to the terminal step.
   if (run.projectId) return 'ready';
   if (order.includes('survey') && (run.currentPhase === 'surveying' || run.journeys.length === 0)) {
     return 'survey';
@@ -353,8 +343,6 @@ function JourneyRunCard({
   run: Run;
   workspaceId: Id<'workspaces'>;
 }) {
-  // Was an inline github-vs-else ternary that rendered the literal strings
-  // `<github>` / `<local>` at users when a field was absent.
   const repoLabel = useMemo(() => repoSourceLabel(run.repoSource), [run.repoSource]);
   const derived = journeyStepperState(run);
   const isActive = run.status === 'queued' || run.status === 'building' || run.status === 'surveying';
@@ -381,7 +369,6 @@ function JourneyRunCard({
     });
   }
 
-  // The imported result folds into the card: its status line and Open project.
   let status = derived.status;
   let actions: ReactNode = undefined;
   const cancelled = runWasCancelled(run);
@@ -399,7 +386,7 @@ function JourneyRunCard({
       </Button>
     );
   } else if ((run.status === 'failed' || cancelled) && run.projectId) {
-    // A failed refinement or a cancelled run still leaves the project there to open.
+    // Keep the project link available if a refinement failed or the run was cancelled mid-build.
     actions = (
       <Button asChild variant="primary">
         <Link to="/w/$workspaceId/p/$projectId" params={{ workspaceId, projectId: run.projectId }}>
@@ -460,8 +447,7 @@ function JourneyPicker({
         parentRunId: run._id,
         journeyIds: [...picked],
       });
-      // Land on the first child run — it's the one the user is most likely
-      // watching first. The picker row stays accessible via the back link.
+      // Navigate to the first child run; the parent survey stays reachable via the back link.
       if (childRunIds[0]) {
         navigate({
           to: '/w/$workspaceId/journey-import/$runId',
@@ -525,10 +511,7 @@ function JourneyPicker({
   );
 }
 
-// A survey parent that has been picked is identifiable by: not a child, has
-// proposed journeys, and at least one of them carries a `childRunId`. After
-// markJourneysPicked the parent's status flips to 'done', so we can't rely
-// on status — pick state lives in the journeys array.
+// Survey parents flip to 'done' once picked, so detect them via picked journeys with childRunId.
 function isSurveyParentWithChildren(run: Run): boolean {
   if (run.parentRunId) return false;
   if (run.journeys.length === 0) return false;
@@ -563,8 +546,6 @@ function ChildRunDashboard({
   );
 }
 
-// Per-child status → subline and pill: the calm "produced" list. A
-// refinement-ready (idle) child reads as an accent "waiting on you" row.
 function childStripView(child: Run | null | undefined): {
   tone: 'success' | 'accent' | 'error' | 'neutral';
   subline: string;
@@ -749,9 +730,7 @@ function RefinementInput({ runId }: { runId: Id<'runs'> }) {
     clearError();
     try {
       await submit({ runId, text: trimmed });
-      // Mutation flipped status idle→queued. The route re-renders
-      // automatically through useQuery; the input disappears once status is
-      // no longer 'idle'. Clear our local state for the next refinement.
+      // Mutation flips status idle -> queued; clear local input for the next refinement.
       setText('');
     } catch (err) {
       handleError(err, 'Failed to submit refinement');

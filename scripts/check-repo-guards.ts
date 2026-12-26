@@ -202,8 +202,7 @@ check('rejects one segment', parseOwnerRepo('acme'), null);
 
 console.log('githubOwnerOf — the split("/")[0] replacement:');
 check('owner of a GitHub path', githubOwnerOf('acme/web'), 'acme');
-// The old `spec.split('/')[0]` returned "group" here, which matched no
-// installation and produced a CTA naming an account nobody typed.
+// Legacy split('/')[0] returned "group" for nested paths instead of null.
 check('null for a nested path, not a wrong guess', githubOwnerOf('group/subgroup/project'), null);
 
 // GitLab fine-grained permissions (GA in GitLab 19.2).
@@ -211,7 +210,7 @@ check('null for a nested path, not a wrong guess', githubOwnerOf('group/subgroup
 // call sites in `outbound/gitlabApi.ts` and `prReview/prApi.ts`.
 
 console.log('gitlabPermissionsFor — the maps each run family actually passes:');
-// journey import, DS import: clone and nothing else.
+// journey import, DS import: clone only.
 check(
   'read import',
   gitlabPermissionsFor({ contents: 'read', metadata: 'read' }),
@@ -233,13 +232,13 @@ check(
     'update_merge_request',
   ],
 );
-// proposal → github-issue, which on a GitLab repo files a GitLab issue.
+// proposal -> github-issue (files a GitLab issue on a GitLab repo).
 check(
   'proposal (issue write)',
   gitlabPermissionsFor({ issues: 'write', contents: 'read' }),
   ['create_work_item', 'download_code', 'read_work_item', 'update_work_item'],
 );
-// proposal → markdown/Linear/Notion: grounding clone only.
+// proposal -> markdown/Linear/Notion: grounding clone only.
 check('proposal (plan only)', gitlabPermissionsFor({ contents: 'read' }), ['download_code']);
 // PR review: read the MR and its raw_diffs, clone to build.
 check(
@@ -247,13 +246,11 @@ check(
   gitlabPermissionsFor({ contents: 'read', pull_requests: 'read', metadata: 'read' }),
   ['download_code', 'read_merge_request'],
 );
-// `metadata` is a GitHub-App-shaped key with no GitLab counterpart. It must map
-// to nothing rather than to a permission nobody can grant.
+// `metadata` has no GitLab counterpart and must map to nothing.
 check('metadata alone maps to nothing', gitlabPermissionsFor({ metadata: 'read' }), []);
 
 console.log('parseGitlabTokenSelf — two response shapes, and silence:');
-// The exact shape from GitLab's documented example response for
-// `GET /personal_access_tokens`, trimmed to the fields we read.
+// Example shape from GitLab `GET /personal_access_tokens`.
 check(
   'fine-grained token, unioned across scopes',
   parseGitlabTokenSelf({
@@ -272,8 +269,7 @@ check(
   }),
   { scope: 'read', permissions: ['download_code', 'read_merge_request'] },
 );
-// `update_` counts as write on its own: a token that can edit an existing MR
-// but not open one still changes the user's project.
+// `update_` counts as write on its own.
 check(
   'update alone is a write',
   parseGitlabTokenSelf({ granular_scopes: [{ permissions: ['update_work_item'] }] })?.scope,
@@ -284,15 +280,13 @@ check(
   parseGitlabTokenSelf({ scopes: ['api', 'read_user'] }),
   { scope: 'write', permissions: [] },
 );
-// `write_repository` is git-push only and documented as not supporting API
-// authentication, so it cannot open a merge request.
+// `write_repository` is git-push only and cannot open a merge request via API.
 check(
   'legacy write_repository is NOT an API write',
   parseGitlabTokenSelf({ scopes: ['read_api', 'write_repository'] }),
   { scope: 'read', permissions: [] },
 );
-// Every "we learned nothing" shape must be null, so the caller falls back to
-// its default instead of storing a token as having no permissions at all.
+// Unknown/empty shapes return null so the caller falls back to its default.
 check('null body', parseGitlabTokenSelf(null), null);
 check('empty object', parseGitlabTokenSelf({}), null);
 check('empty scopes', parseGitlabTokenSelf({ scopes: [] }), null);
@@ -303,9 +297,7 @@ check(
   null,
 );
 
-// gitlab.com omits `granular_scopes` on `GET /personal_access_tokens/self`
-// (returning it only on `/:id` and the list endpoint). `/self` must return null
-// rather than misclassifying a write token as read-only.
+// gitlab.com omits `granular_scopes` on `/self` (only on `/:id` and list); must return null.
 check(
   'REAL /self body for a fine-grained token — unknown, never read',
   parseGitlabTokenSelf({
@@ -356,7 +348,6 @@ check(
   }),
   { scope: 'read', permissions: ['download_code', 'read_personal_access_token'] },
 );
-// A legacy token is `granular: false` and must still take the legacy branch.
 check(
   'REAL list body for a legacy token',
   parseGitlabTokenSelf({ name: 'sc-legacy-api', scopes: ['api'], granular: false, granular_scopes: null }),
@@ -374,9 +365,7 @@ check(
   missingGitlabPermissions(['download_code', 'create_merge_request'], ['download_code']),
   [],
 );
-// The resolver must never call this with an empty grant. An un-introspected
-// token has no list, which means "unknown" rather than "has nothing". Asserted
-// here so the trap is written down next to the function it applies to.
+// Resolver must not call this with an empty grant (unknown != no permissions).
 check(
   'an empty grant would refuse everything',
   missingGitlabPermissions([], ['download_code']),
@@ -397,8 +386,6 @@ check(
 );
 
 console.log('userinfoUserFor — the probe and the clone must agree:');
-// The connect-time smart-HTTP probe is only meaningful if it sends the same
-// Basic credentials the clone will. These two lines assert that.
 check('gitlab PAT and OAuth alike', userinfoUserFor('oauth2'), 'oauth2');
 check('github App', userinfoUserFor('x-access-token'), 'x-access-token');
 check('token-as-password', userinfoUserFor('bearer'), 'x-token-auth');
@@ -459,18 +446,16 @@ check('branches first, then tags', advert.refs, [
   { name: 'master', kind: 'branch' },
   { name: 'v1.0', kind: 'tag' },
 ]);
-// The only statement of the default branch this endpoint makes.
 check('default branch from the symref capability', advert.defaultBranch, 'master');
 // Drop peeled tags (`^{}`) so annotated tags are not listed twice.
 check('peeled tag dropped', advert.refs.filter((r) => r.name.includes('^')), []);
 
-// An empty repository advertises no refs at all.
 check(
   'empty repo',
   parseRefAdvertisement(pkt('# service=git-upload-pack\n') + '0000' + '0000'),
   { refs: [], defaultBranch: null, truncated: false },
 );
-// Truncated mid-packet: return what parsed rather than throwing.
+// Truncated mid-packet: return what parsed without throwing.
 check(
   'truncated body keeps what parsed',
   parseRefAdvertisement(
@@ -545,7 +530,7 @@ check(
   ).refs,
   [{ name: 'v2', kind: 'tag' }],
 );
-// Delimiter packet (`0001`) must be skipped, not treated as a 1-byte length.
+// Skip delimiter packet (`0001`).
 check(
   'delimiter packet is skipped, not parsed',
   parseLsRefs('0001' + pkt('aaa refs/heads/main\n') + '0000').refs,

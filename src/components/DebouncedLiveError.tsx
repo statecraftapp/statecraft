@@ -8,10 +8,8 @@ import { setRuntimeError, clearRuntimeError } from '../utils/runtimeErrorStore';
 type LiveContextShape = { error?: string | null; element?: unknown; code?: string };
 
 /**
- * Mount inside a `<LiveProvider>` to publish the provider's current `error`
- * to the per-state runtime error store. Cross-surface indicators (sidebar
- * dots, etc.) subscribe to that store to show which state is broken.
- * Renders nothing — it only bridges context to the store.
+ * Publishes the enclosing `<LiveProvider>`'s current `error` to the per-state
+ * runtime error store for cross-surface indicators. Renders nothing.
  */
 export function ReportLiveError({ stateId }: { stateId: string }) {
   const { error } = useContext(LiveContext) as LiveContextShape;
@@ -30,10 +28,9 @@ interface DebouncedLiveErrorProps {
   loadingStyle?: CSSProperties;
   /** Text shown during the grace window. */
   loadingText?: string;
-  /** Scope from LiveProvider — used to generate hint suggestions. */
+  /** Scope from LiveProvider, used to generate hint suggestions. */
   scope?: Record<string, unknown>;
-  /** `frame`: rendering inside a user design system's own document, where our
-   *  tokens and CSS Modules are absent — use the self-contained card. */
+  /** Use `'frame'` inside preview iframes where host CSS tokens/modules are absent. */
   realm?: 'host' | 'frame';
 }
 
@@ -95,10 +92,7 @@ export function DebouncedLiveError({
         width: '100%',
         height: '100%',
         fontSize: 'var(--fs-sm)',
-        // Hardcoded colors rather than CSS variables: this component renders
-        // inside preview iframes that don't import the host's variable
-        // definitions, so `var(--text-2)` would fall back to default
-        // and disappear against dark themes.
+        // Hardcoded color because preview iframes do not define host CSS variables.
         color: 'rgba(170, 170, 170, 0.85)',
         ...loadingStyle,
       }}
@@ -114,19 +108,16 @@ interface PreviewOrErrorProps {
   previewStyle?: CSSProperties;
   /** Debounce window before the error banner appears. Default 2000 ms. */
   delay?: number;
-  /** Scope from LiveProvider — used to generate hint suggestions. */
+  /** Scope from LiveProvider, used to generate hint suggestions. */
   scope?: Record<string, unknown>;
-  /** See DebouncedLiveError. The IframeStateFrame portal path is `frame`. */
+  /** See `DebouncedLiveError`. The `IframeStateFrame` portal path uses `'frame'`. */
   realm?: 'host' | 'frame';
 }
 
 /**
- * Reads `error` from LiveContext and renders EITHER `<LivePreview>` or the
- * debounced error banner — never both. Solves a layout bug where rendering
- * them as siblings inside a LiveProvider pushed the error below a
- * height:100% LivePreview, off the bottom of an `overflow: hidden` iframe
- * body (i.e. invisible). Use as a drop-in replacement for
- * `<LivePreview /> <DebouncedLiveError />` pairs.
+ * Renders either `<LivePreview>` or `<DebouncedLiveError>` from `LiveContext`.
+ * Rendering them as siblings pushes the error below a `height: 100%` preview,
+ * clipping it inside `overflow: hidden` iframes.
  */
 export function PreviewOrError({
   previewStyle,

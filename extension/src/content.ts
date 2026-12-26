@@ -13,17 +13,9 @@ import type { CapturedPage, ContentMessage } from './types'
 // hands the digest + the element's viewport rect to the background worker
 // (which screenshots + crops + creates the trace run).
 
-// Re-injection guard: executeScript may run this file again on the same page.
-// If we're already active, just (re)enter selection mode instead of stacking
-// listeners.
-//
-// The guard itself runs at the foot of this file. Running it at the top put
-// start() ahead of the `const OVERLAY_CSS` at the bottom, and because esbuild
-// lowers a top-level const to `var` in the IIFE bundle, that read `undefined`
-// instead of throwing a TDZ error: the shadow root got the literal string
-// "undefined" as its stylesheet, so every rule below was silently dropped and
-// the overlay rendered as three bare divs on the page. See overlayCss(), which
-// is a hoisted function for the same reason.
+// Re-injection guard (executed at the bottom of this file so all bindings are
+// initialized before start() runs; esbuild lowers top-level consts to `var` in
+// IIFE bundles, so early calls would silently read `undefined`).
 interface TraceGlobal {
   __statecraftTraceActive?: boolean
   __statecraftTraceReenter?: () => void
@@ -37,20 +29,14 @@ function start() {
 
   void loadFonts()
 
-  // --- overlay chrome --------------------------------------------------------
-  // Everything lives in a shadow root (see makeOverlayHost). It is the only way
-  // to carry the app's tokens as a real stylesheet, since media queries and
-  // color-mix() need a sheet rather than inline styles, and it seals the HUD off
-  // from the host page's CSS, which used to bleed into any property we did not
-  // explicitly set (text-transform, letter-spacing, direction).
+  // Overlay chrome lives in a shadow root so the token stylesheet (media queries,
+  // color-mix()) is isolated from the host page's CSS.
   const { host: root, shadow } = makeOverlayHost('2147483646')
 
   const box = el(shadow, 'div', 'box')
 
-  // The chip rides on the hovered element rather than reporting from the edge of
-  // the screen, so the element's name and the two keys that change it sit where
-  // the eye already is. Two rows: an eyebrow naming what ↑ would select (absent
-  // at the top of the chain), and the current element plus the ↑/↓ caps.
+  // Floating chip anchored to the hovered element: parent eyebrow (hidden at root)
+  // above the current element name and ↑/↓ keycaps.
   const chip = el(shadow, 'div', 'chip')
   const chipUp = el(chip, 'div', 'chip-eyebrow')
   const chipMain = el(chip, 'div', 'chip-main')
@@ -61,11 +47,8 @@ function start() {
   keyUp.textContent = '↑'
   keyDown.textContent = '↓'
 
-  // ↑/↓ moved onto the chip, so the bar is down to the two keys that end the
-  // session. Word caps, matching the vocabulary of the editor's own Cmd+/
-  // overlay ("Enter", "Esc"). They are also the safe choice: the bundled
-  // JetBrains Mono is Google's `latin` subset, which carries ASCII plus ↑ ↓ ·
-  // and nothing else, so ⏎ and ▲ would silently fall out to a system font.
+  // Use word labels ("Enter", "Esc") because the bundled JetBrains Mono latin
+  // subset only includes ASCII plus ↑ ↓ · (symbols like ⏎ and ▲ fall back to system fonts).
   const hint = el(shadow, 'div', 'hud')
   hint.append(key('Enter'), text('Capture'), el(null, 'span', 'hud-sep'), key('Esc'), text('Cancel'))
 
@@ -74,8 +57,7 @@ function start() {
     return !!el && (el === root || root.contains(el))
   }
 
-  // The two ends of the ↑/↓ walk. Shared by the key handler and paint(), so the
-  // caps can never advertise a move the keys won't actually make.
+  // Shared by the key handler and paint() so keycap disabled state matches actual navigation.
   function upTarget(from: Element | null): Element | null {
     const parent = from?.parentElement
     return parent && parent.tagName !== 'HTML' ? parent : null
@@ -93,9 +75,7 @@ function start() {
     return from.firstElementChild
   }
 
-  // `tag.class`, or `#id` when there is one, matching the precedence the digest
-  // itself uses (digest.ts), so the chip names an element the same way the model
-  // will see it named.
+  // Format as `tag#id` or `tag.class`, matching digest.ts.
   function describe(node: Element): string {
     const tag = node.tagName.toLowerCase()
     const id = node.getAttribute('id')
@@ -125,24 +105,18 @@ function start() {
 
     chip.style.display = 'block'
     chipName.textContent = `${describe(current)} · ${Math.round(r.width)}×${Math.round(r.height)}`
-    // The eyebrow names where ↑ goes, so walking up is a known move rather than
-    // a guess. It disappears at the top of the chain, which is also what the
-    // dimmed cap says from the other direction.
     chipUp.textContent = up ? `↑ ${describe(up)}` : ''
     chipUp.style.display = up ? 'block' : 'none'
     keyUp.classList.toggle('is-off', !up)
     keyDown.classList.toggle('is-off', !down)
 
-    // Measure rather than assume: the chip is one or two rows depending on the
-    // eyebrow, so a hardcoded offset would clip it against the viewport top.
+    // Measure actual chip dimensions since the eyebrow toggles between 1 and 2 rows.
     const gap = 6
     const chipH = chip.offsetHeight
     const chipW = chip.offsetWidth
     const above = r.top - chipH - gap
     chip.classList.toggle('is-below', above < 0)
     chip.style.top = `${above < 0 ? Math.min(r.top + gap, window.innerHeight - chipH - 4) : above}px`
-    // Clamp both edges. With only the left clamped, a chip on a wide element
-    // near the right edge ran off-screen.
     chip.style.left = `${Math.max(4, Math.min(r.left, window.innerWidth - chipW - 4))}px`
   }
 
@@ -213,19 +187,13 @@ function start() {
     const rect = el.getBoundingClientRect()
     const built = buildDigest(el)
 
-    // Hide our overlay before the background screenshots the tab, so the
-    // highlight box never bleeds into the captured image.
+    // Hide the overlay and wait two frames before screenshotting.
     root.style.display = 'none'
     await nextFrame()
     await nextFrame()
 
-    // Then take the shot as its own round trip, before drawing the toast below.
-    // The toast is `position: fixed; bottom: 20px` at max z-index, so if it
-    // existed when the background screenshotted, it would be baked into the
-    // crop for any selection covering the lower half of the viewport, and that
-    // image is handed to the model as visual grounding. Hiding the highlight
-    // box but then immediately drawing a toast only swaps one overlay for
-    // another; the shot has to happen while the page is genuinely clean.
+    // Screenshot in a separate round trip before showing the toast so the fixed
+    // bottom toast is not captured in crops covering the lower viewport.
     await ext.runtime.sendMessage({
       type: 'CAPTURE_SHOOT',
       rect: { x: rect.left, y: rect.top, width: rect.width, height: rect.height },
@@ -240,7 +208,6 @@ function start() {
       devicePixelRatio: window.devicePixelRatio || 1,
     }
 
-    // Re-show a lightweight "working" toast while the run is created.
     const toast = makeToast('Capturing → creating trace run…')
     try {
       const resp = (await ext.runtime.sendMessage({ type: 'CAPTURED', page } satisfies ContentMessage)) as
@@ -262,8 +229,7 @@ function start() {
     }
   }
 
-  // The toast gets its own host rather than living in `root`, because it has to
-  // outlive teardown(): it reports the outcome after the overlay is gone.
+  // Separate host so the toast outlives teardown() and stays visible after the overlay is removed.
   function makeToast(text: string): { el: HTMLElement; remove: () => void } {
     const { host, shadow } = makeOverlayHost('2147483647')
     const t = el(shadow, 'div', 'hud toast')
@@ -281,7 +247,6 @@ function start() {
   window.addEventListener('scroll', onScroll, true)
   window.addEventListener('resize', onScroll, true)
 
-  // Allow re-injection to just repaint rather than stack a second overlay.
   w.__statecraftTraceReenter = () => {
     if (!done) paint()
   }
@@ -298,8 +263,6 @@ function el(parent: ParentNode | null, tag: string, className: string): HTMLElem
   return node as HTMLElement
 }
 
-// A keycap, echoing the editor's own `.shortcut-key` (src/App.css) so the two
-// surfaces teach the same shortcut the same way.
 function key(label: string): HTMLElement {
   const node = el(null, 'span', 'key')
   node.textContent = label
@@ -312,11 +275,8 @@ function text(label: string): HTMLElement {
   return node
 }
 
-// A full-viewport, click-through pane with its own shadow root and a copy of the
-// stylesheet. The pane's own layout stays as inline styles rather than moving
-// into the sheet: a page rule targeting the host element outranks a `:host`
-// rule, so `position: fixed` and friends are safer set where the page cannot
-// reach.
+// Full-viewport click-through shadow host. Host layout uses inline styles because
+// host-page CSS rules outrank `:host` rules inside the shadow stylesheet.
 function makeOverlayHost(zIndex: string): { host: HTMLElement; shadow: ShadowRoot } {
   const host = document.createElement('div')
   host.setAttribute(OVERLAY_ATTR, 'root')
@@ -336,11 +296,8 @@ function makeOverlayHost(zIndex: string): { host: HTMLElement; shadow: ShadowRoo
   return { host, shadow }
 }
 
-// Register the bundled woff2s on the document's font set rather than declaring
-// @font-face inside the shadow root. Font faces are document-scoped, and Chrome
-// has long-standing gaps honouring @font-face declared in a shadow tree.
-// document.fonts reaches the shadow tree either way, and this adds no
-// stylesheet to the host page.
+// Register bundled fonts on document.fonts instead of @font-face inside the
+// shadow root, since Chrome does not reliably apply @font-face declared in shadow trees.
 async function loadFonts(): Promise<void> {
   await Promise.all(
     FONT_LIST.map(async ({ file, family, weight }) => {
@@ -352,21 +309,13 @@ async function loadFonts(): Promise<void> {
         })
         document.fonts.add(await face.load())
       } catch {
-        // A page CSP that blocks font-src, or a browser that refuses the
-        // extension URL. The HUD falls back to the system stack in
-        // --font-sans/--font-mono, which is not worth failing a capture over.
+        // Ignore font load failures (e.g. restrictive page CSP); HUD falls back to system fonts.
       }
     }),
   )
 }
 
-// A hoisted function declaration, deliberately, rather than a const. Function
-// declarations hoist completely, so this is readable from anywhere in the module
-// no matter where esbuild ends up placing it. A `const` here broke the overlay
-// outright (see the note on the re-injection guard above): the bundler lowered
-// it to a `var`, the early start() read `undefined`, and the shadow root's
-// stylesheet became the four-letter string "undefined" instead of failing
-// loudly.
+// Hoisted function so it is safe to call regardless of esbuild's statement ordering in IIFE output.
 function overlayCss(): string {
   return `
 /* The app's tokens, with :root rewritten to :host. Inside a shadow tree :root
@@ -546,9 +495,7 @@ ${TOKENS_CSS.replaceAll(':root', ':host')}
 }
 
 // -- entry --------------------------------------------------------------------
-// This runs last. Everything above is either a hoisted function declaration or
-// reached only from one, so nothing here can read a binding that has not been
-// initialised, which is the failure this file shipped with.
+// Keep at the bottom of the file so all top-level bindings are initialized before start() runs.
 
 if (w.__statecraftTraceActive) {
   w.__statecraftTraceReenter?.()

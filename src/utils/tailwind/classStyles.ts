@@ -1,10 +1,8 @@
 /**
- * Reads Tailwind utility classes into the Properties inspector's CSS model.
- *
- * Rather than maintaining a static utility-to-CSS table (which drifts across
- * custom themes and Tailwind versions), we probe a throwaway element per
- * candidate class inside the state frame ({@link ../../bridge/useFrameStyleBridge})
- * and diff computed styles against an unclassed baseline element.
+ * Reads Tailwind utility classes into the Properties inspector's CSS model by
+ * probing a throwaway element per candidate class inside the state frame
+ * ({@link ../../bridge/useFrameStyleBridge}) and diffing computed styles against
+ * an unclassed baseline element.
  *
  * Limitation: classes that set a property to its baseline value (e.g. `p-0`,
  * `flex-row`) diff as unchanged and read as not declared.
@@ -25,24 +23,19 @@ export interface ClassToken {
 }
 
 export interface ParsedClassName {
-    /** Plain, unprefixed tokens: the ones the panel can read and edit. */
+    /** Plain, unprefixed tokens the panel can read and edit. */
     base: ClassToken[]
     /**
-     * Tokens deliberately left alone: variant-prefixed (`md:gap-8`,
-     * `hover:bg-accent`) and anything else we won't touch. Preserved verbatim
-     * on write. Dropping these would silently destroy responsive and
-     * interaction styling.
+     * Variant-prefixed tokens (`md:gap-8`, `hover:bg-accent`) left untouched
+     * and preserved verbatim on write.
      */
     passthrough: ClassToken[]
 }
 
 /**
- * Split a class string into tokens, separating plain utilities from
- * variant-prefixed ones.
- *
- * Variants are detected by a `:` outside square brackets. Brackets can
- * legitimately contain colons in an arbitrary value (`bg-[url(https://…)]`),
- * and splitting on those would mangle the token.
+ * Splits a class string into plain and variant-prefixed tokens.
+ * Variants are detected by `:` outside brackets/parens so arbitrary values
+ * containing colons (`bg-[url(https://…)]`) are not split.
  */
 export function parseClassName(className: string): ParsedClassName {
     const base: ClassToken[] = []
@@ -75,14 +68,9 @@ export function parseClassName(className: string): ParsedClassName {
 }
 
 /**
- * Classes probed to decide whether a frame is styled by Tailwind at all.
- *
- * Chosen because each maps to a property the inspector already reads, and
- * because their meanings are stable across every Tailwind version. The gate is
- * positive evidence, a class name that behaves like Tailwind, rather than a
- * regex over class-name shapes. A regex would misread `statecraft-internal`'s
- * hand-written `.text-muted` as a colour token when it means something else
- * entirely.
+ * Probe classes used to detect whether a frame is styled with Tailwind by
+ * checking computed behavior instead of class-name regexes (which false-positive
+ * on hand-written classes like `.text-muted`).
  */
 export const TAILWIND_SENTINELS: ReadonlyArray<{ className: string; cssName: string; expect: string }> = [
     { className: 'items-center', cssName: 'align-items', expect: 'center' },
@@ -94,13 +82,9 @@ export const TAILWIND_SENTINELS: ReadonlyArray<{ className: string; cssName: str
 export const BASELINE_PROBE = ''
 
 /**
- * True when enough sentinels resolved to their canonical values that we can
- * treat this frame's stylesheet as Tailwind.
- *
- * Requires a majority rather than all three so a design system that overrides
- * one of them (or a build that legitimately didn't emit one) doesn't switch the
- * whole feature off. Requires more than one so a single coincidental class name
- * in an unrelated stylesheet can't switch it on.
+ * Returns true when at least 2 of 3 sentinels match their expected computed
+ * values, tolerating a single overridden/omitted utility while avoiding
+ * false positives from one coincidental class name.
  */
 export function looksLikeTailwind(probed: Record<string, Record<string, string>>): boolean {
     const hits = TAILWIND_SENTINELS.filter(
@@ -120,14 +104,9 @@ export interface ClassStyleEntry {
 }
 
 /**
- * Fold probed class measurements into `styleKey → value`, in the panel's own
- * shape so `CssPropertyRow` / `SizeRow` / `SpacingBox` consume it unchanged.
- *
- * Later tokens win on a shared property, matching source order. That
- * approximates the real cascade, since Tailwind orders utilities by layer
- * rather than by their order in the attribute. It is right for the
- * overwhelmingly common case of one utility per property, and where it is wrong
- * the row still displays the computed value, which is never an approximation.
+ * Maps probed class measurements to `styleKey -> ClassStyleEntry` for the panel.
+ * Later tokens win on conflicts, approximating Tailwind's layer order; the row
+ * still displays the element's actual computed value.
  */
 export function classStyleEntries(
     tokens: readonly ClassToken[],
@@ -140,7 +119,6 @@ export function classStyleEntries(
         const measured = probed[token.base]
         if (!measured) continue
         for (const [cssName, value] of Object.entries(measured)) {
-            // Unchanged from an unclassed element ⇒ this class didn't set it.
             if (value === baseline[cssName]) continue
             const styleKey = DECLARED_CSS_NAME_TO_STYLE_KEY[cssName]
             if (!styleKey) continue
@@ -151,13 +129,9 @@ export function classStyleEntries(
 }
 
 /**
- * What one measured class declares, as `styleKey → value`: the properties
- * where it differs from an unclassed element.
- *
- * The same diff `classStyleEntries` folds over, exposed per-class because the
- * write path needs to know whether a class sets anything besides the edited
- * property. A class that also controls three other properties cannot be swapped
- * out without deciding what happens to them.
+ * Returns the `styleKey -> value` properties where `measured` differs from
+ * `baseline`. Used by the write path to check whether a class controls other
+ * properties besides the one being edited.
  */
 export function diffAgainstBaseline(
     measured: Record<string, string> | undefined,
@@ -187,13 +161,7 @@ export function classSetsByToken(
     return out
 }
 
-/**
- * The classes worth probing for one element: its own tokens, plus the
- * sentinels, plus the baseline.
- *
- * Deduped, because a repeated class costs a probe element and a style read for
- * no new information.
- */
+/** Deduplicated list of classes to probe: baseline, sentinels, and element tokens. */
 export function probeListFor(tokens: readonly ClassToken[]): string[] {
     const set = new Set<string>([BASELINE_PROBE])
     for (const s of TAILWIND_SENTINELS) set.add(s.className)

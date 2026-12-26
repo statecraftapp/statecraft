@@ -1,23 +1,12 @@
 /**
- * Parent-side controller for a React state frame's iframe runtime
- * (Proposal A — per-state realm isolation).
+ * Parent-side controller for a React state frame's in-iframe runtime.
  *
  * The iframe boots an ESM module (see `buildReactFrameSrcdoc`) that loads the
- * design-system bundle in its OWN realm, reconstructs scope + providers from
- * the serialisable config embedded in the srcdoc, and publishes
- * `window.__sc = { mount, unmount }`. This wrapper waits for that surface,
- * then proxies parent-side `setSource(compiledCode, themeMode)` calls into the
- * iframe's `mount`. Errors caught inside the iframe come back via
- * `postMessage`; subscribers register through `onError`.
+ * design-system bundle in its own realm, builds scope and providers from the
+ * embedded config, and exposes `window.__sc = { mount, unmount }`.
  *
- * Mirrors `vueLiveRuntime.ts`. The two differ only in message tags and the
- * mount payload: React pushes pre-transpiled code + the active theme mode
- * (the iframe rebuilds its per-mode provider tree on each mount); the bundle
- * config itself is baked into the srcdoc, not pushed here.
- *
- * Same-origin srcdoc iframes let us reach `iframe.contentWindow.__sc`
- * directly; postMessage is reserved for the ready/error/mounted *signals*
- * flowing outward, where the iframe has no stable handle on the parent.
+ * Same-origin srcdoc iframes allow direct calls to `iframe.contentWindow.__sc`;
+ * `postMessage` carries ready, error, and render-status signals back to the parent.
  */
 export interface ReactMountOptions {
     /** Active theme mode. The iframe picks the matching pre-resolved provider
@@ -32,29 +21,25 @@ export interface ReactIframeApi {
 }
 
 /**
- * `warning` means the frame may still render correctly — a declared-but-absent
- * scope name, a missing router package. `error` means it can't.
+ * `'warning'` means the frame may still render (e.g. missing scope name or
+ * router package). `'error'` means rendering failed.
  */
 export type ReactRuntimeSeverity = 'error' | 'warning';
 
 export interface ReactRuntimeHandle {
     /**
-     * Push transpiled code + the active theme mode into the iframe. Calls the
-     * iframe's `__sc.mount`. Safe to call before ready — the latest pending
-     * payload is queued and applied once the iframe publishes `__sc`.
+     * Pushes transpiled code and active theme mode to `__sc.mount`. Calls before
+     * ready are queued and applied once `__sc` is published.
      */
     setSource(compiledCode: string, options: ReactMountOptions): void;
     /**
-     * Subscribe to one-shot boot/mount diagnostics. Returns an unsubscribe
-     * function. For the per-render verdict use `onRenderStatus` — this channel
-     * fires for things that happen outside `LiveProvider` and never clears.
+     * Subscribes to one-shot boot/mount diagnostics outside `LiveProvider` (never
+     * clears). Use `onRenderStatus` for per-render status.
      */
     onError(cb: (message: string, severity: ReactRuntimeSeverity) => void): () => void;
     /**
-     * Subscribe to the authoritative per-render status from inside the
-     * iframe's `LiveProvider`. Fires on every render with the current error, or
-     * `null` when the render is clean — so a subscriber can both flag and
-     * un-flag the state. Returns an unsubscribe function.
+     * Subscribes to per-render status from the iframe's `LiveProvider`. Fires on
+     * every render with the error string, or `null` when clean.
      */
     onRenderStatus(cb: (error: string | null) => void): () => void;
     /** Resolves once the iframe bootstrap has run and `__sc` is callable. */

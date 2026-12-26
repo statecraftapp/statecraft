@@ -45,8 +45,6 @@ import {
 } from './lib/runEndpointFactories';
 import { bundleUrlsForWorker } from './lib/bundlePeers';
 
-// This module is the facade for `runs` rows with `kind: 'journeyImport'`.
-// Function names are unchanged; every run id is checked to be this kind.
 const KIND = 'journeyImport' as const;
 const runIdArg = v.id('runs');
 
@@ -55,9 +53,7 @@ const runIdArg = v.id('runs');
 //          └► (survey) surveying ─► awaiting_pick ─► (spawns queued children)
 //   any active ─► failed | (cancel_requested ─► idle | failed)
 
-// -----------------------------------------------------------------------------
-// User-facing: create / cancel / append queued prompts / mark journeys picked
-// -----------------------------------------------------------------------------
+// User-facing mutations
 
 export const create = mutation({
   args: {
@@ -77,46 +73,31 @@ export const create = mutation({
     }),
     // Retired. Accepted and ignored so older clients still validate.
     hostKind: v.optional(v.union(v.literal('server'), v.literal('daemon'))),
-    // When set: single-shot targeted run; the worker skips survey and goes
-    // straight to building. When absent: survey mode; the worker enumerates
-    // candidate journeys, transitions to awaiting_pick, and waits for the
-    // frontend to call markJourneysPicked.
+    // When set, skips survey and builds directly; when absent, runs survey first.
     targetedJourney: v.optional(
       v.object({
         name: v.string(),
         summary: v.string(),
       }),
     ),
-    // The user's coding agent carries out the survey and build in place of an
-    // Anthropic key. Its name, for example "Claude Code". The CLI sends it
-    // only when Statecraft has no key. See `localAgentTasks.ts`.
+    // Local coding agent name when running without an Anthropic key (see `localAgentTasks.ts`).
     codingAgent: v.optional(v.string()),
   },
   handler: async (ctx, args) => {
     const member = await requireMembership(ctx, args.workspaceId, 'editor');
 
-    // Repo-source shape validation. Loose at the schema layer (so a future
-    // resource kind doesn't need a migration), strict here so we never
-    // queue a run the worker can't act on.
     if (args.repoSource.kind === 'folder') {
-      // Folder import: daemon serves files on demand over the relay socket;
-      // the real path stays on the user's machine and only `label` is stored.
+      // Daemon serves files over the relay; only `label` is stored.
     } else if (args.repoSource.kind === 'git') {
-      // Non-GitHub HTTPS git host: SSRF-guarded and credential-checked up front.
       const checked = await assertGitRepoSource(ctx, member.userId, args.repoSource, 'journey-import');
-      // The checked path, so a path typed as `group/name.git` is not
-      // cloned as `group/name.git.git`.
+      // Use normalized path so `group/name.git` isn't cloned as `group/name.git.git`.
       args.repoSource = { ...args.repoSource, repoPath: checked.repoPath };
     } else if (args.repoSource.kind === 'github') {
       if (!args.repoSource.repo) {
         throwAppError('VALIDATION', { resource: 'journey-import', hint: 'github-repo-required' });
       }
-      // Validate owner/name shape only. This does not require a GitHub App
-      // installation here: public repos clone anonymously in the worker, so
-      // gating on an install would block the common case. A private repo with
-      // no install (or a suspended one) still queues, then fails in the
-      // worker's clone with a friendly "install the App for private repos"
-      // message; see `journey-worker/src/repoIngest/git.ts`.
+      // Only validate owner/name shape; public repos clone anonymously, and
+      // private repos without an app install fail at clone time with guidance.
       const parsedRepo = parseOwnerRepo(args.repoSource.repo);
       if (!parsedRepo) {
         throwAppError('VALIDATION', {
@@ -127,8 +108,6 @@ export const create = mutation({
       }
     }
 
-    // Framework / DS coherence. The worker re-checks before any project
-    // creation, but failing early here saves a queue slot.
     const ds = await ctx.db.get(args.designSystemId);
     if (!ds) throwAppError('NOT_FOUND', { resource: 'design-system' });
     if (ds.workspaceId !== args.workspaceId) {
@@ -145,9 +124,6 @@ export const create = mutation({
 
     const now = Date.now();
     const status = args.targetedJourney ? 'queued' : 'queued';
-    // Survey-mode runs also enter via 'queued'. The worker transitions
-    // them to 'surveying' when it claims, and to 'awaiting_pick' when the
-    // enumeration completes. Single-shot runs go queued -> building.
     const runId = await insertRun<typeof KIND>(ctx, {
       kind: KIND,
       workspaceId: args.workspaceId,
@@ -162,8 +138,7 @@ export const create = mutation({
       createdAt: now,
       updatedAt: now,
     });
-    // In the same transaction as the run, so the worker never claims it
-    // without the handoff. Journeys picked from a survey use this handoff too.
+    // Create handoff in the same transaction so the worker sees it on claim.
     if (args.codingAgent) {
       await openLocalAgentHandoff(ctx, {
         runId,
@@ -176,17 +151,12 @@ export const create = mutation({
   },
 });
 
-// Folder-import rendezvous: the relay bridges the user's daemon (authed via a
-// short-lived secret minted by `authorizeFolderServe`, hash-stored on the run)
-// and the worker (`journey:run` token + `attemptId`), verifying each side via
-// `POST /api/folder-relay/verify` (`backend/folderRelay.ts`) before bridging.
+// Folder-import relay rendezvous (see `backend/folderRelay.ts`).
 export const authorizeFolderServe = makeRunAuthorizeFolderServe(KIND);
 
 export const cancel = makeRunCancel(KIND);
 
-// Post-build refinement (distinct from `appendQueuedPrompt`, which queues
-// mid-build). Appends a user turn and flips `idle` → `queued`; the worker
-// detects the existing `projectId` and hydrates the prior Y.Doc before running.
+// Post-build refinement: appends a user turn and moves idle -> queued so the worker hydrates the existing project.
 export const submitRefinement = mutation({
   args: {
     runId: runIdArg,
@@ -219,16 +189,11 @@ export const submitRefinement = mutation({
       content: trimmed,
       kind: 'message',
     });
-    // A coding agent that stopped after the last build left its error on the
-    // handoff. Clear it, or the worker fails the refinement before a new
-    // agent starts.
+    // Clear any prior local-agent error so refinement can be picked up.
     await clearServingAgentError(ctx, runId);
     await patchRun(ctx, runId, KIND, {
       status: 'queued',
       currentPhase: 'refinement_queued',
-      // Clear any lastError from a prior failed refinement so the run row
-      // doesn't keep displaying a stale error banner while the new attempt
-      // is running.
       lastError: undefined,
       updatedAt: Date.now(),
     });
@@ -237,10 +202,7 @@ export const submitRefinement = mutation({
 
 export const appendQueuedPrompt = makeRunAppendQueuedPrompt(KIND);
 
-// User picks N journeys from a survey parent's `journeys[]`. We spawn one
-// child run per pick (each in `queued` status, ready for the worker to claim)
-// and flip the parent to `idle` (refinement is on the children, not the
-// parent). Picks are by `journeys[].id`; unknown ids throw.
+// Spawn one queued child run per picked journey id and mark the survey parent done.
 export const markJourneysPicked = mutation({
   args: {
     parentRunId: runIdArg,
@@ -281,9 +243,6 @@ export const markJourneysPicked = mutation({
       childRunIds.push(childRunId);
     }
 
-    // Patch parent: mark which journeys were picked + record the child run
-    // id on each pick + flip status to 'done' (parent has nothing more to do
-    // — child runs hold the conversation now).
     const pickedById = new Map<string, Id<'runs'>>();
     {
       let i = 0;
@@ -301,41 +260,20 @@ export const markJourneysPicked = mutation({
       status: 'done',
       updatedAt: now,
     });
-    // The builds use the survey's coding agent handoff, if it has one. Clear
-    // what the survey's agent reported when it stopped, so a new agent can
-    // take the builds.
+    // Clear any error from the survey's local agent so builds can proceed.
     await clearServingAgentError(ctx, parentRunId);
     return { childRunIds };
   },
 });
 
-// -----------------------------------------------------------------------------
-// Queries — frontend / read-side
-// -----------------------------------------------------------------------------
+// Queries
 
 export const getById = makeRunGetById(KIND);
 export const listForWorkspace = makeRunListForWorkspace(KIND);
 export const listTurns = makeRunListTurns(KIND);
 
-// -----------------------------------------------------------------------------
-// Worker-facing mutations (service-token authenticated)
-//
-// All of these take a `serviceToken` argument that the worker reads from its
-// environment. The user-level identity flows from the run row's stamped
-// `userId` (set at run-create time when the editor user was authenticated).
-// -----------------------------------------------------------------------------
+// Worker-facing endpoints (service-token authenticated)
 
-// General-purpose worker patch. The worker uses this to:
-// - update currentPhase as it works
-// - set projectId once it mints a project
-// - transition status (building → idle / done / failed / awaiting_pick)
-// - record lastError when something fails
-// - drain queuedUserPrompts (mark consumedAt) at turn boundaries
-// - record/replace journeys[] when survey mode finishes enumeration
-//
-// All fields are optional so the worker can patch one thing at a time. Status
-// transitions are validated against a small allowlist (no jumps to 'queued'
-// from a non-queued state etc.).
 export const update = mutation({
   args: {
     serviceToken: v.string(),
@@ -367,9 +305,6 @@ export const update = mutation({
           }),
         ),
       ),
-      // Used to mark consumedAt on previously-queued user prompts. The
-      // worker reads `row.queuedUserPrompts`, decides which to drain, then
-      // sends the full new array back here.
       queuedUserPrompts: v.optional(
         v.array(
           v.object({
@@ -386,9 +321,6 @@ export const update = mutation({
     await requireRunToken(ctx, serviceToken, runId, 'journey:run');
     const row = await requireRunOfKind(ctx, runId, KIND);
 
-    // Status-transition guards. The worker should never bring a row back
-    // to 'queued' (that's a user action of re-creating) and should never
-    // ride past a terminal state.
     if (patch.status !== undefined) {
       const terminal = row.status === 'done' || row.status === 'failed';
       if (terminal) {
@@ -398,8 +330,6 @@ export const update = mutation({
           message: `Cannot transition out of terminal state ${row.status}.`,
         });
       }
-      // cancel_requested takes precedence: from cancel_requested the worker
-      // is only allowed to land on 'idle' or 'failed' (not back to building).
       if (
         row.status === 'cancel_requested' &&
         patch.status !== 'idle' &&
@@ -431,11 +361,7 @@ export const update = mutation({
   },
 });
 
-// Worker-authenticated query for the DS YAML associated with a run.
-// `getYamlByIds` requires user-level membership auth, which the worker
-// doesn't have — so we wrap it with a service-token check + skip the
-// membership check (the run row already encodes which workspace and user
-// the worker is acting on behalf of).
+// Service-token-gated DS projection for the worker.
 export const getDsForRun = query({
   args: {
     serviceToken: v.string(),
@@ -452,28 +378,19 @@ export const getDsForRun = query({
       yaml: dsBody.yaml,
       framework: ds.framework ?? 'react',
       bundleExports: ds.bundleExports ?? [],
-      // Whether the DS's manifest declares a frame wrapper (stamped at
-      // publish time). The journey agent uses this to avoid reproducing
-      // app-wide base styles the canvas already applies via the frame.
-      // Defaults false for rows published before the column / without a frame.
+      // Whether the DS manifest declares a frame wrapper (defaults false on older rows).
       hasFrame: ds.hasFrame ?? false,
-      // Bundle download URLs for the worker's post-flight headless render check
-      // (null if no published bundle exists yet).
       bundleJsUrl,
       bundleCssUrl,
-      // Repo-relative manifest path; the worker roots layout chrome pre-reads at
-      // this directory (needed for nested apps in e.g. `ui/` or `frontend/`).
+      // Repo-relative manifest path for rooting layout chrome pre-reads in nested apps.
       manifestPath: ds.manifestPath ?? null,
     };
   },
 });
 
-// Service-token-gated GitHub App / git credential for the run's repo (cached in
-// `backend/githubApp.ts`; worker only receives plaintext tokens).
-// Returns: `null` (no install), `{ accessToken: null, requiresReconnect: true }`
+// Service-token-gated GitHub App / git credential for the run's repo.
+// Returns `null` (no install), `{ accessToken: null, requiresReconnect: true }`
 // (suspended), or `{ accessToken, requiresReconnect: false, scope }`.
-// Repos excluded from a selected install still return a token so clone 404s
-// with the normal "install the App" error without an extra preflight request.
 export const getRepoCredentialForRun = action({
   args: {
     serviceToken: v.string(),
@@ -487,8 +404,7 @@ export const getRepoCredentialForRun = action({
       serviceToken,
       runId,
     });
-    // Read-only: journey-import only clones. `scopeToRepo: false` is deliberate
-    // so an excluded repo hits the clone-404 → "install the App" UX path.
+    // Read-only clone; `scopeToRepo: false` lets excluded repos hit the normal clone-404 install prompt.
     return resolveRepoCredential(ctx, resolved.userId, resolved.repoRef, {
       permissions: { contents: 'read', metadata: 'read' },
       scopeToRepo: false,
@@ -524,43 +440,13 @@ export const _findServerInstallationForOwner = internalQuery({
     findServerInstallationForOwner(ctx, userId, accountLogin),
 });
 
-// Worker-scoped: idempotently drain unconsumed `queuedUserPrompts` between turns
-// and stamp `consumedAt` so retries don't double-inject.
 export const drainQueuedPrompts = makeRunDrainQueuedPrompts(KIND);
-
-// Worker-scoped lightweight status read. Used at turn boundaries to check
-// for `cancel_requested` without re-fetching the entire run row (which
-// includes the journeys[] array — potentially large in survey runs).
 export const getRunStatus = makeRunGetStatus(KIND);
-
-// Service-token-gated Y.Doc hydration for refinement runs (metadata list +
-// chunked byte fetches). The worker replays updates in creation order before
-// appending so CRDT left-origins stay consistent.
 export const { listYjsIdsForRun, getYjsBytesForRun } = makeRunYjsReads(KIND);
-
-// Worker-scoped fetch of a run's transcript turns (used to read the latest
-// refinement prompt).
 export const getTurnsForRun = makeRunGetTurns(KIND);
-
-// Append a transcript turn. The worker calls this after each agent
-// message/tool-use/tool-result so the frontend's read-only transcript stays
-// live. `turnIndex` is worker-supplied (0-based, monotonically increasing
-// per run); the table's `by_run` compound index orders correctly.
 export const appendTurn = makeRunAppendTurn(KIND);
 
-// -----------------------------------------------------------------------------
-// Worker-facing project + yjs materialization mutations.
-//
-// All three skip user-level auth (the user already passed the entitlement
-// gate at run-create time; the worker acts under elevated service-token
-// trust but on behalf of the run's stamped userId).
-// -----------------------------------------------------------------------------
-
-// Mint a Statecraft project on behalf of the run's user. Returns the new
-// `projectId`. The worker should call this once at the start of building,
-// then call `seedYjsForRun` to materialize the empty body into a Y.Doc
-// snapshot, then start appending state/transition updates via
-// `appendYjsUpdate`.
+// Mint a project for this run and seed its initial empty Y.Doc snapshot.
 export const mintProjectForRun = mutation({
   args: {
     serviceToken: v.string(),
@@ -573,8 +459,6 @@ export const mintProjectForRun = mutation({
     await requireRunToken(ctx, serviceToken, runId, 'journey:run');
     const run = await requireRunOfKind(ctx, runId, KIND);
     if (run.projectId) {
-      // Idempotent on retry: if the worker already minted a project for
-      // this run, return it instead of creating a duplicate.
       return { projectId: run.projectId };
     }
     const ds = await ctx.db.get(run.designSystemId);
@@ -594,11 +478,7 @@ export const mintProjectForRun = mutation({
     );
     const shareSlug = await mintUniqueShareSlug(ctx);
 
-    // Provenance: PR-review-spawned children carry `prReviewParentId`. Look
-    // it up so the new project is tagged with `source: 'pr-review'` plus
-    // the PR coordinates, which the editor's project card uses to render
-    // a PR badge linking out to GitHub. Plain journey-import runs (no
-    // parent) get `source: 'journey-import'`.
+    // Tag PR-review children with `source: 'pr-review'` and PR metadata.
     let source: 'journey-import' | 'pr-review' = 'journey-import';
     let prContext: Doc<'projects'>['prContext'];
     if (run.prReviewParentId) {
@@ -612,10 +492,6 @@ export const mintProjectForRun = mutation({
           host: parent.host,
         };
       } else {
-        // The parent PR-review row was deleted between spawn and mint.
-        // Falling back to 'journey-import' is correct (no PR badge to
-        // render), but log loudly because this should be rare — likely
-        // a manual data cleanup or a bug elsewhere.
         console.warn(
           `[mintProjectForRun] prReviewParentId ${run.prReviewParentId} not found for run ${run._id}; falling back to source='journey-import'.`,
         );
@@ -630,8 +506,6 @@ export const mintProjectForRun = mutation({
       description,
       designSystemId: run.designSystemId,
       version: 1,
-      // States/transitions are populated via yjs updates; `flushProjectBody`
-      // refreshes these Home-list counts at the end of the run.
       statesCount: 0,
       transitionsCount: 0,
       createdBy: run.userId,
@@ -641,22 +515,19 @@ export const mintProjectForRun = mutation({
       source,
       prContext,
     });
-    // Seed an empty-but-valid yjs snapshot at mint so the log is non-empty
-    // before the agent appends updates (making `seedYjsForRun` an idempotent no-op).
+    // Seed an empty Y.Doc snapshot so the log is non-empty before agent updates.
     // includes-trash: the row was just made or is being seeded.
     const seedRow = await ctx.db.get(projectId);
     if (seedRow) await insertSeedSnapshotRow(ctx, seedRow, '', `agent:${runId}`);
-    // Patch the run so subsequent worker calls and the frontend can find
-    // the project.
     await patchRun(ctx, runId, KIND, { projectId, updatedAt: Date.now() });
     return { projectId };
   },
 });
 
-// Idempotent fallback to seed an empty Y.Doc snapshot if mint left the log empty.
 export const { seedYjsForRun, appendYjsUpdate, flushProjectBody } = makeRunYjsWrites(KIND);
 
-// Internal dev helper: returns a compact status payload for a run (or null).
+// Internal dev/test helpers (bypass user auth)
+
 export const _devGetStatus = internalQuery({
   args: { runId: runIdArg },
   handler: async (ctx, { runId }) => {
@@ -674,7 +545,6 @@ export const _devGetStatus = internalQuery({
   },
 });
 
-// Internal dev helper: list the N most-recently-created runs with compact status.
 export const _devListRecent = internalQuery({
   args: { limit: v.optional(v.number()) },
   handler: async (ctx, { limit }) => {
@@ -695,7 +565,6 @@ export const _devListRecent = internalQuery({
   },
 });
 
-// Internal dev helper: dump every turn for a run without user-auth gating.
 export const _devListTurns = internalQuery({
   args: { runId: runIdArg },
   handler: async (ctx, { runId }) => {
@@ -710,7 +579,6 @@ export const _devListTurns = internalQuery({
   },
 });
 
-// Internal dev helper: submit a refinement prompt for smoke tests without user auth.
 export const _devSubmitRefinement = internalMutation({
   args: {
     runId: runIdArg,
@@ -747,11 +615,6 @@ export const _devSubmitRefinement = internalMutation({
   },
 });
 
-// -----------------------------------------------------------------------------
-// Dev-only: queue a live-intervention prompt from the Backend CLI for smoke
-// tests. Bypasses user-auth like `_devCreateRun`. Mirrors the user-facing
-// `appendQueuedPrompt` minus the membership check.
-// -----------------------------------------------------------------------------
 export const _devAppendQueuedPrompt = internalMutation({
   args: {
     runId: runIdArg,

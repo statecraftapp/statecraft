@@ -8,13 +8,11 @@ import { ShotStore } from './shotStore';
 /**
  * Backend-backed store for palette component screenshots.
  *
- * Shots are shared rather than per-browser: a second machine, a teammate or a
- * cleared cache pays nothing for a catalog somebody has already captured. It
- * also means the capture work is naturally split — the query is live, so as one
- * client's shots land, every other open panel sees them and drops those
- * components from its own queue.
+ * Shots are shared across clients via a live query, so as one client uploads
+ * screenshots, other open panels receive them and skip re-capturing those
+ * components.
  *
- * `save` is the mint -> POST -> record flow used by canvas image upload
+ * `save` follows the mint -> POST -> record flow used by canvas image uploads
  * (`src/bridge/useImageUploadBridge.ts`) and avatars.
  */
 export function useShotSink(
@@ -22,10 +20,8 @@ export function useShotSink(
     ns: string,
 ): ShotSink {
     const backend = useBackend();
-    // `DesignSystemContext` hands out a placeholder adapter with the literal id
-    // `__loading__` while a real one resolves. A Backend id never contains an
-    // underscore, and passing a non-id to a `v.id()` validator throws during
-    // render — which would take the whole panel down, not just the previews.
+    // `DesignSystemContext` returns a `__loading__` placeholder id while
+    // resolving; passing a non-id to a `v.id()` validator throws during render.
     const usable = !!designSystemId && !designSystemId.startsWith('__');
     const dsId = (usable ? designSystemId : null) as Id<'designSystems'> | null;
 
@@ -34,10 +30,8 @@ export function useShotSink(
         dsId ? { designSystemId: dsId, ns } : 'skip',
     );
 
-    // Query results land in a per-hash subscription store rather than in the
-    // sink's identity. That keeps this hook's return value stable as shots
-    // arrive, so the capture context does not change, so the tile list does not
-    // re-render several hundred times over a cold catalog. See shotStore.ts.
+    // Store query results in a per-hash store instead of changing the sink
+    // identity, so the tile list does not re-render as shots stream in. See shotStore.ts.
     const storeRef = useRef<ShotStore | null>(null);
     if (!storeRef.current) storeRef.current = new ShotStore();
     const store = storeRef.current;
@@ -49,13 +43,11 @@ export function useShotSink(
         store.replaceAll(m);
     }, [rows, store]);
 
-    // A namespace change means every stored url refers to the wrong generation.
+    // A namespace change invalidates every stored url.
     useEffect(() => { store.clear(); }, [store, dsId, ns]);
 
-    // Sweep superseded namespaces once per (design system, namespace). A
-    // republish or a theme switch strands a whole catalog of PNGs that nothing
-    // will ever read again but that still take up storage. Bounded
-    // server-side, so loop while it reports more.
+    // Sweep superseded namespaces once per (design system, namespace) to free
+    // orphaned PNGs. The mutation is bounded server-side, so loop while `more`.
     const sweptRef = useRef<string | null>(null);
     const rowsLoaded = rows !== undefined;
     useEffect(() => {
@@ -72,7 +64,7 @@ export function useShotSink(
                     });
                     if (!r.more) return;
                 } catch {
-                    return; // Best effort; a failed sweep costs storage, not correctness.
+                    return; // Best effort; a failed sweep only leaks storage.
                 }
             }
         })();
@@ -97,18 +89,15 @@ export function useShotSink(
             designSystemId: dsId, ns, snippetHash, storageId, width, height,
         });
         if (!result.ok) throw new Error(result.error.message ?? 'record failed');
-        // Publish immediately rather than waiting for the query to round-trip,
-        // so the tile that asked paints as soon as its PNG exists.
+        // Publish immediately so the requesting tile paints before the query round-trips.
         store.set(snippetHash, result.url);
         return result.url;
     }, [backend, dsId, ns, store]);
 
-    // Deliberately NOT re-memoized when a shot arrives — that is what `store`
-    // is for. This changes only when the design system, namespace or loading
-    // state does.
+    // Keep sink identity stable as shots arrive; changes only on design system,
+    // namespace, or initial load state.
     return useMemo<ShotSink>(() => ({
-        // Not ready until the query has answered. Capturing before then would
-        // re-shoot a catalog that is already stored.
+        // Wait for the initial query before capturing to avoid re-shooting stored shots.
         ready: dsId !== null && rowsLoaded,
         store,
         lookup: (hash) => store.get(hash),

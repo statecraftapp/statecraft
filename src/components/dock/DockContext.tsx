@@ -9,8 +9,8 @@ import React, {
 } from 'react';
 import { useProject } from '../../store/ProjectContext';
 
-// The panels the bottom dock can open. Properties is deliberately absent: it is
-// the contextual SelectionInspector rather than a dock-toggled panel.
+// Panels the bottom dock can open. Properties is omitted because
+// SelectionInspector is contextual rather than dock-toggled.
 export type PanelId =
   | 'states'
   | 'transitions'
@@ -20,11 +20,8 @@ export type PanelId =
   | 'layers'
   | 'agents';
 
-// Surfaces that participate in the floating z-order. Beyond the dock windows
-// (PanelId), the always-present chrome panels (the top-left Details card and
-// the contextual properties inspector) share the same stack, so clicking any of
-// them brings it to the front and a window can come above them. The
-// StatusToolbar and PanelDock deliberately sit above this whole stack.
+// Surfaces participating in floating z-order: dock windows plus the always-on
+// Details card and Properties inspector. StatusToolbar and PanelDock sit above this stack.
 export type FocusKey = PanelId | 'details' | 'inspector';
 
 export interface WindowRect {
@@ -34,11 +31,8 @@ export interface WindowRect {
   h: number;
 }
 
-// Open panels + per-panel geometry, tagged with the project they belong to.
-// Keeping these in one object rather than two pieces of state lets the save
-// effect persist only when `projectId` matches the active project. A project
-// switch then cannot write the previous project's layout under the new key
-// during the one render where activeProjectId has changed but state hasn't yet.
+// Open panels and geometry tagged with their projectId so the save effect
+// skips the render frame where activeProjectId changed before layout hydrated.
 interface DockLayout {
   projectId: string | null;
   open: PanelId[];
@@ -56,18 +50,15 @@ interface DockState {
   setRect: (id: PanelId, rect: WindowRect) => void;
   zIndexOf: (key: FocusKey) => number;
   /**
-   * Bumped when off-window chrome changes the layout (e.g. the details card
-   * expanding), signalling open windows to re-flow clear of it. Distinct from a
-   * viewport resize so windows can animate this move to show what shifted where.
+   * Incremented when external chrome resizes (e.g. Details card expanding) so
+   * open windows can animate clear of it.
    */
   reflowToken: number;
   requestReflow: () => void;
   /**
-   * One-shot cross-window signal: the Properties inspector's "Ask for changes"
-   * button asks the AI window to open a fresh chat with the current selection
-   * pre-shared. A monotonic token rather than a boolean, so a window close and
-   * reopen cannot stale-re-trigger it. AgentsPanel consumes it once and clears
-   * it to null.
+   * Monotonic token for the inspector's "Ask for changes" action, signaling
+   * AgentsPanel to start a chat with the current selection. Cleared to null
+   * once consumed so close/reopen cannot re-trigger it.
    */
   pendingAgentSelectionIntent: number | null;
   requestAgentChat: () => void;
@@ -102,18 +93,11 @@ export const DockProvider: React.FC<{ children: React.ReactNode }> = ({
 }) => {
   const { activeProjectId } = useProject();
   const [layout, setLayout] = useState<DockLayout>(EMPTY_LAYOUT);
-  // Stacking order is ephemeral rather than persisted. It is derived from open
-  // order on load, and includes the 'details'/'inspector' chrome panels once
-  // focused.
+  // Ephemeral z-order, seeded from open order on load and updated on focus.
   const [focusOrder, setFocusOrder] = useState<FocusKey[]>([]);
-  // A monotonic tick the details card (and any future resizable chrome) bumps
-  // to ask open windows to re-flow clear of it.
   const [reflowToken, setReflowToken] = useState(0);
   const requestReflow = useCallback(() => setReflowToken((t) => t + 1), []);
 
-  // One-shot "open the AI window on a new chat with the selection shared" intent
-  // (see the field doc above). A counter the inspector bumps and AgentsPanel
-  // consumes; `consumedRef` guards against consuming the same token twice.
   const [pendingAgentSelectionIntent, setPendingAgentSelectionIntent] = useState<
     number | null
   >(null);
@@ -122,9 +106,6 @@ export const DockProvider: React.FC<{ children: React.ReactNode }> = ({
     agentIntentCounterRef.current += 1;
     setPendingAgentSelectionIntent(agentIntentCounterRef.current);
   }, []);
-  // Clear the intent once a consumer has acted on it. The consumer reads the
-  // token's value straight off `pendingAgentSelectionIntent` (its effect
-  // dependency); this just resets the channel so it can't fire twice.
   const consumeAgentChatIntent = useCallback(() => {
     setPendingAgentSelectionIntent(null);
   }, []);
@@ -141,8 +122,7 @@ export const DockProvider: React.FC<{ children: React.ReactNode }> = ({
     setFocusOrder(loaded.open);
   }, [activeProjectId]);
 
-  // Persist (debounced), but only once the in-memory layout actually belongs
-  // to the active project, so the switch-frame transient never overwrites.
+  // Debounced persist; gated on projectId match to avoid overwriting across switches.
   useEffect(() => {
     if (!activeProjectId || layout.projectId !== activeProjectId) return;
     const t = window.setTimeout(() => {

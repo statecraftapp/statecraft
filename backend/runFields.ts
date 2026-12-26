@@ -272,8 +272,7 @@ export const previewBuildRunValidator = v.object({
   // The `previewOfDesignSystemId` row the bundle publishes onto. Absent until
   // the first successful mint; reused in place across rebuilds.
   previewDesignSystemId: v.optional(v.id('designSystems')),
-  // The component projects this build covers, resolved at create time, so the
-  // run records what it built rather than what is pending now.
+  // Component projects covered by this build, snapshotted at create time.
   coveredComponents: v.array(coveredComponentValidator),
   previewBundleHash: v.optional(v.string()),
 });
@@ -436,12 +435,9 @@ export const exportRunValidator = v.object({
 export const journeyImportRunValidator = v.object({
   kind: v.literal('journeyImport'),
   ...runSharedFields,
-  // Set when the child run mints its project. The frontend renders the
-  // canvas inline once this is populated; before then, only the transcript
-  // panel is visible. Survey-only parents never set this.
+  // Set when a child run mints its project; absent on survey-only parents.
   projectId: v.optional(v.id('projects')),
-  // Set on child runs created from a survey pick. Survey parents and
-  // single-shot targeted runs leave this absent.
+  // Set on child runs created from a survey pick; absent on parents and targeted runs.
   parentRunId: v.optional(v.id('runs')),
   status: v.union(
     v.literal('queued'),
@@ -457,15 +453,12 @@ export const journeyImportRunValidator = v.object({
     v.literal('done'),
   ),
   repoSource: runRepoSourceValidator,
-  // Set only for `kind: 'folder'`. Hashed run-scoped rendezvous secret
-  // minted by `authorizeFolderServe` and verified by the relay via
-  // `POST /api/folder-relay/verify`. Plaintext is returned once and never stored.
+  // Set only for `kind: 'folder'`. Hashed rendezvous secret verified by the relay.
   folderRendezvous: v.optional(folderRendezvousValidator),
   ...folderLocalFields,
   designSystemId: v.id('designSystems'),
   framework: v.union(v.literal('react'), v.literal('vue')),
-  // Survey output (parent only). Each entry is a candidate journey the
-  // user picks (or skips) before child runs are spawned.
+  // Survey output (parent only). Each entry is a candidate journey the user can pick.
   journeys: v.array(
     v.object({
       id: v.string(),
@@ -478,42 +471,26 @@ export const journeyImportRunValidator = v.object({
       childRunId: v.optional(v.id('runs')),
     }),
   ),
-  // The journey this run is building (child runs and single-shot targeted
-  // runs). Absent on survey-only parents.
+  // The journey this run is building (child and targeted runs; absent on survey parents).
   targetedJourney: v.optional(
     v.object({
       name: v.string(),
       summary: v.string(),
-      // Optional: files the upstream survey identified as central to
-      // this journey (PR-review's `propose_affected_journey.keyFiles`
-      // — route components, the layout/chrome files that wrap them).
-      // The worker pre-reads these into the extract agent's user
-      // message so it doesn't have to re-discover them via file-system
-      // tools. Absent on direct (non-PR-review) journey-import runs.
+      // Files identified as central to this journey (used by PR-review runs so
+      // the extract agent can pre-read them).
       keyFiles: v.optional(v.array(v.string())),
     }),
   ),
-  // Set by the PR-review spawn path when a previous push for the same PR
-  // already rendered this journey slug into a project — slug → projectId
-  // mapping lives on `prReviewRuns.previousJourneys`. When present, the
-  // journey-import worker hydrates this project (via ProjectMutator.
-  // attachExistingProject) and clears its existing states + transitions
-  // in a single Y.Doc transaction rather than minting a fresh project, so
-  // the PR comment's preview URLs stay stable across pushes.
+  // Set by PR-review when a prior push already rendered this journey slug;
+  // the worker reuses and resets this project in place so preview URLs stay stable.
   preexistingProjectId: v.optional(v.id('projects')),
-  // Set by `prReviewRuns.spawnJourneyImportChild` so `mintProjectForRun`
-  // can stamp the resulting project with `source: 'pr-review'` + the PR
-  // coordinates. Absent on plain journey-import runs (those get
-  // `source: 'journey-import'`).
+  // Set by `prReviewRuns.spawnJourneyImportChild` so the minted project gets
+  // `source: 'pr-review'` and PR metadata.
   prReviewParentId: v.optional(v.id('runs')),
-  // Set by the PR-review spawn path: the repo-relative paths the pull request
-  // changed. The extract agent reports which files each frame was built from,
-  // and the worker intersects them against this set to stamp `state.prChange`
-  // — the canvas then highlights the frames the PR touched. Absent on plain
-  // journey-import runs (those never flag frames).
+  // Repo-relative paths changed in the PR; the worker intersects frame sources
+  // against this set to stamp `state.prChange`.
   prChangedFiles: v.optional(v.array(v.string())),
-  // User-typed prompts queued while the agent is running. Drained at each
-  // turn boundary by the worker; idempotent via per-prompt `consumedAt`.
+  // User-typed prompts queued while the agent is running, drained at turn boundaries.
   queuedUserPrompts: v.array(queuedUserPromptValidator),
   codingAgent: v.optional(codingAgentValidator),
 });
@@ -683,7 +660,7 @@ export const dsImportRunValidator = v.object({
   ),
   queuedUserPrompts: v.array(queuedUserPromptValidator),
   codingAgent: v.optional(codingAgentValidator),
-  // Set on finalize() — the `designSystems` row the import minted.
+  // Minted `designSystems` row, set on finalize().
   finalDesignSystemId: v.optional(v.id('designSystems')),
   classifiedHint: v.optional(v.string()),
   // Setup command offered on a failed build; set and cleared alongside `lastError`.

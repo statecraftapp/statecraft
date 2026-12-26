@@ -20,28 +20,24 @@ export type PropTokenKind =
 export interface PropSchema {
     name: string;
     /**
-     * Baseline value types (`string` / `number` / `boolean` / `expression`)
-     * render generic inputs. The typed kinds render specialized pickers:
-     *   - `color` — color swatch + hex input, dropdown scoped to `tokens.colors`
-     *   - `token` — free-text input + dropdown scoped to `tokens.<tokenKind>s`
-     *     (e.g. `tokenKind: 'fontSize'` → `tokens.fontSizes`)
-     *   - `icon` — grid of live icon components sourced from the JSX scope
-     *     key named in `iconSource` (usually an additionalModule's namespace,
-     *     e.g. `@radix-ui/react-icons` bound as `Icons`)
+     * Primitive types (`string`, `number`, `boolean`, `expression`) render generic
+     * inputs. Typed kinds render specialized pickers:
+     * - `color`: color swatch + hex input, dropdown from `tokens.colors`
+     * - `token`: free-text input + dropdown from `tokens.<tokenKind>s`
+     * - `icon`: icon grid sourced from the JSX scope key in `iconSource`
      */
     type: 'string' | 'number' | 'boolean' | 'expression' | 'color' | 'token' | 'icon';
     /** Required when `type: 'token'`; ignored otherwise. */
     tokenKind?: PropTokenKind;
     /**
-     * Wraps the prop's editor in a breakpoint tab strip. Each tab edits the
-     * value at one breakpoint (from `tokens.breakpoints`). Serialises to an
-     * object literal (`p={{ initial: '4', md: '8' }}`) once more than one
-     * breakpoint has a value; collapses to scalar when only the base does.
+     * Wraps the prop's editor in a breakpoint tab strip (from `tokens.breakpoints`).
+     * Serialises to an object literal (`p={{ initial: '4', md: '8' }}`) when more
+     * than one breakpoint is set, or a scalar when only the base is set.
      */
     responsive?: boolean;
-    /** For `type: icon` — scope key where icon components live. */
+    /** Scope key holding icon components (used with `type: 'icon'`). */
     iconSource?: string;
-    /** For `type: icon` — restrict to these names (else lists all components). */
+    /** Restricts `type: 'icon'` picker to these names (defaults to all components). */
     iconNames?: string[];
     label: string;
     /** If provided, renders a SegmentedControl */
@@ -61,31 +57,22 @@ export interface ComponentDefinition {
     category: string;
     /** JSX snippet inserted when chosen from the toolbar */
     snippet: string;
-    /** Short one-line description shown next to the component's name in the
-     *  insertion menu and the properties-panel header. */
+    /** Short one-line description shown in the insertion menu and properties header. */
     description?: string;
-    /** Longer Markdown usage prose (when to use this vs. another component,
-     *  gotchas, do's/don'ts) handed to the design agents. Not clipped like
-     *  `description`; keep it bounded. */
+    /** Longer Markdown usage notes passed to design agents. */
     usage?: string;
-    /** External docs URL. Surfaces as a link in the properties panel. */
+    /** External docs URL linked from the properties panel. */
     docsUrl?: string;
-    /** Tag names that must be present somewhere in the tree for this
-     *  component to function (e.g. Radix's `TooltipProvider`). Not enforced;
-     *  shown as a hint. */
+    /** Required ancestor tag names (e.g. `TooltipProvider`); shown as a hint only. */
     requires?: string[];
     /** Property schema for the PropertiesPanel */
     props: PropSchema[];
 }
 
 /**
- * A declared text style, the building block of a design system's `typography:`
- * block. Each entry powers the Text tool's style dropdown (the `snippet` is
- * dropped on the canvas) and the inspector's text-style switcher (re-styles a
- * selected text element to this snippet, preserving its text content). The
- * snippet can be a DS component (`<Heading size="9">Text</Heading>`), a prop
- * preset of one (`<Text size="1" color="gray">Text</Text>`), or classname'd
- * HTML (`<p className="eyebrow">Text</p>`), whichever the DS styles text with.
+ * Declared text style from a design system's `typography:` block. Used by the
+ * Text tool dropdown and the inspector's text-style switcher (preserving text
+ * content). Snippets may use DS components, prop presets, or HTML with classes.
  */
 export interface TypographyStyle {
     /** Designer-facing label, e.g. "Heading 1", "Body", "Caption". */
@@ -148,37 +135,27 @@ export interface DesignSystemTokens {
 export type ThemeMode = 'light' | 'dark';
 
 export interface DesignSystemAdapter {
-    /** Unique ID — the Backend row id for the backing design system. */
+    /** Backend row id for the backing design system. */
     id: string;
     /**
-     * Stable key for the built-in template this adapter was seeded from,
-     * e.g. 'shadcn', 'radix-ui'. Lets legacy projects whose stored
-     * `designSystemId` is one of those strings resolve to the current
-     * Backend-backed adapter.
+     * Built-in template key (e.g. `'shadcn'`, `'radix-ui'`) this adapter was
+     * seeded from, for resolving legacy projects that store the template key.
      */
     builtinKey?: string;
     /**
-     * Provenance only, set when the backing row is a clone of a gallery
-     * built-in (template `key`, e.g. 'grommet'). Never used for adapter
-     * resolution; lets the new-project DS picker distinguish an installed clone
-     * from an independent import of the same name. Absent for user imports.
+     * Template key this row was cloned from (e.g. `'grommet'`). Used by the
+     * new-project picker to distinguish gallery clones from user imports; never
+     * used for adapter resolution.
      */
     installedFromBuiltinKey?: string;
     /**
-     * Backend `_creationTime` of the backing row, in milliseconds since
-     * epoch. Used by the project-create dropdown to order user-authored
-     * design systems oldest → newest. Absent on legacy adapters that
-     * predate this field (treat as 0 for sorting).
+     * Backend `_creationTime` (ms since epoch), used to sort user-authored design
+     * systems oldest-first. Treat absent as 0.
      */
     createdAt?: number;
     /** Display name */
     name: string;
-    /**
-     * System-level design documentation (Markdown) authored on the DS YAML's
-     * top-level `docs:` field: principles and do's/don'ts handed to the
-     * design agents alongside the component catalog. Absent when the DS
-     * declares none.
-     */
+    /** Top-level Markdown docs from the DS YAML `docs:` field, passed to design agents. */
     docs?: string;
     /**
      * Set when backing an ephemeral PR-review preview row. Kept resolvable for
@@ -198,12 +175,7 @@ export interface DesignSystemAdapter {
      * what was in view without a second query.
      */
     previewCoveredComponents?: string[];
-    /**
-     * Authoring framework the components in this DS are written in. A project
-     * can only pick a DS whose framework matches its own. Optional for
-     * back-compat with cached/in-flight adapters that predate Vue support;
-     * consumers must treat absent as 'react'.
-     */
+    /** Authoring framework for this DS. Treat absent as `'react'`. */
     framework?: 'react' | 'vue';
     /** Component references for react-live scope */
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -217,19 +189,11 @@ export interface DesignSystemAdapter {
      * provider props switch reactively; single-mode adapters ignore it.
      */
     ThemeWrapper?: React.ComponentType<{ children: React.ReactNode }>;
-    /**
-     * Theme modes this adapter supports. Empty or single-element means no
-     * toggle is shown; two elements ([light, dark]) enables the host's mode
-     * switch.
-     */
+    /** Supported theme modes; two entries (`['light', 'dark']`) enables the mode toggle. */
     themeModes?: ThemeMode[];
     /** Fallback prop schema for components not explicitly defined */
     fallbackProps?: PropSchema[];
-    /**
-     * Declared text styles (from the YAML `typography:` block). Drives the Text
-     * tool's style dropdown and the inspector's text-style switcher. Empty/absent
-     * → the editor falls back to the plain-HTML role list (`TEXT_ROLES`).
-     */
+    /** Declared text styles from YAML `typography:`. Falls back to `TEXT_ROLES` when empty. */
     typography?: TypographyStyle[];
     /** Design tokens the adapter exposes to the Properties panel */
     tokens?: DesignSystemTokens;
@@ -240,14 +204,9 @@ export interface DesignSystemAdapter {
      */
     frameStylesheets?: string[];
     /**
-     * Engineer-authored wrapper component, exported as `frameComponent` from
-     * the loaded bundle. Slots between `ThemeWrapper` (YAML providers) and
-     * `LiveProvider` (rendered JSX) so the engineer's `<ThemeProvider>` /
-     * `<QueryClientProvider>` / route mocks etc. wrap every state's preview.
-     * Primarily used by live design systems where the daemon bakes
-     * the engineer's wrapper file into the bundle as a named export, but any
-     * source kind that exports `frameComponent` from its module will pick it
-     * up automatically.
+     * Optional wrapper component exported as `frameComponent` from the loaded
+     * bundle. Wraps `LiveProvider` inside `ThemeWrapper` for app-level providers
+     * (e.g. theme, query client, route mocks).
      */
     frameComponent?: React.ComponentType<{ children: React.ReactNode }>;
     /**

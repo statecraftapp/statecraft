@@ -1,9 +1,5 @@
-// Read-only repo-exploration tools shared by the outbound families (proposal /
-// export). betaZodTool + list_files / read_file / grep / read_package_json +
-// the glob walker are copied verbatim from `../tools.ts` and
-// `../dsImport/tools.ts` (the established copy-per-module convention in this
-// codebase). Reads go through `../pathInside.ts`, which keeps them in the repo;
-// nothing writes.
+// Read-only repo tools shared by proposal and export runs.
+// Copied from ../tools.ts and ../dsImport/tools.ts; reads stay inside repoRoot via ../pathInside.ts.
 
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
@@ -57,9 +53,7 @@ export function makeRepoReadTools(repoRoot: string): {
       const matches = await walkAndGlob(repoRoot, pattern);
       const truncated = matches.length > MAX_LIST_RESULTS;
       const head = matches.slice(0, MAX_LIST_RESULTS);
-      // Paths are repo-authored (third-party). Keep the trusted count line
-      // outside; wrap the path list. Bounded by MAX_LIST_RESULTS, so the max
-      // sits above any possible output — never re-truncates.
+      // Wrap repo-authored paths; max stays above MAX_LIST_RESULTS so wrapUntrusted doesn't re-truncate.
       return [
         `Found ${matches.length} match${matches.length === 1 ? '' : 'es'}${truncated ? ` (showing first ${MAX_LIST_RESULTS})` : ''}:`,
         wrapUntrusted('repo file paths', head.join('\n'), { max: MAX_LIST_RESULTS * 400 }),
@@ -80,9 +74,8 @@ export function makeRepoReadTools(repoRoot: string): {
         const buf = await fs.readFile(abs, 'utf8');
         const slice = buf.slice(offset, offset + MAX_FILE_CHARS);
         const truncated = buf.length > offset + MAX_FILE_CHARS;
-        // Trusted header stays outside; the file body is third-party repo
-        // source — wrap it. Pass max above MAX_FILE_CHARS so wrapUntrusted's
-        // default 8k cap doesn't silently re-truncate what the agent used to see.
+        // Keep the header trusted; wrap the file body with a cap above MAX_FILE_CHARS
+        // so wrapUntrusted's 8k default doesn't re-truncate.
         return [
           `--- ${relPath} (${buf.length} chars${offset > 0 ? `, from ${offset}` : ''}${truncated ? `, truncated` : ''}) ---`,
           wrapUntrusted(`repo file: ${relPath}`, slice, { max: MAX_FILE_CHARS + 200 }),
@@ -103,9 +96,7 @@ export function makeRepoReadTools(repoRoot: string): {
       flags: z.string().optional(),
     }),
     run: async ({ pattern, glob: globPat, flags = 'i' }: { pattern: string; glob?: string; flags?: string }) => {
-      // Only stateless flags — g/y make `.test()` carry `lastIndex` across the
-      // per-line reuse of this one RegExp, silently skipping matches. They add
-      // nothing to a per-line boolean scan, so drop them.
+      // Strip g/y flags so .test() doesn't carry lastIndex across lines.
       const safeFlags = flags.replace(/[^ims]/g, '');
       let regex: RegExp;
       try {
@@ -131,8 +122,7 @@ export function makeRepoReadTools(repoRoot: string): {
           if (regex.test(lines[i])) hits.push(`${rel}:${i + 1}: ${lines[i].trim().slice(0, 240)}`);
         }
       }
-      // Trusted count line outside; the matched lines are repo-authored — wrap
-      // them. Bounded by MAX_GREP_RESULTS, so max sits above any real output.
+      // Wrap repo-authored match lines; max stays above MAX_GREP_RESULTS.
       return hits.length
         ? `${hits.length} match${hits.length === 1 ? '' : 'es'}${hits.length >= MAX_GREP_RESULTS ? ' (capped)' : ''}:\n${wrapUntrusted('repo grep results', hits.join('\n'), { max: MAX_GREP_RESULTS * 400 })}`
         : 'No matches.';
@@ -160,8 +150,7 @@ export function makeRepoReadTools(repoRoot: string): {
             /* absent */
           }
         }
-        // name/scripts/dependency-name values are repo-controlled — wrap the
-        // summary. Bounded by the field set; generous max never re-truncates.
+        // Wrap repo-controlled package.json fields with a cap that avoids re-truncating.
         return wrapUntrusted(
           `repo package.json: ${relPath}`,
           JSON.stringify(
@@ -192,7 +181,7 @@ export function makeRepoReadTools(repoRoot: string): {
   return { listFiles, readFile, grepTool, readPackageJson };
 }
 
-// ---- glob walker (verbatim from ../tools.ts) ----
+// Glob walker (copied from ../tools.ts).
 
 async function walkAndGlob(root: string, pattern: string): Promise<string[]> {
   const regex = globToRegex(pattern);

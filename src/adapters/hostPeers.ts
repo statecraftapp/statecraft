@@ -50,10 +50,9 @@ export type PeerEntry = {
    */
   subpathEntries?: Record<string, string>;
   /**
-   * Prefixes a design system's `peers:` may not repoint, such as `react/`.
-   * They are not importmap keys. A prefix entry would send every unlisted
-   * subpath somewhere, and the only copies Statecraft has are the files
-   * listed above, so an unlisted subpath fails to resolve instead.
+   * Prefixes a design system's `peers:` may not repoint (e.g. `react/`).
+   * Not emitted as importmap keys so unlisted subpaths fail instead of
+   * resolving to an unintended copy.
    */
   lockedPrefixes?: string[];
 };
@@ -96,25 +95,16 @@ export const EXTERNALS_WITHOUT_DEFAULT_EXPORT: readonly string[] =
   hostPeersManifest.externalsWithoutDefaultExport;
 
 /**
- * React- and Vue-side host peers, loaded from `src/adapters/host-peers.json`.
- *
- * Every entry with an `externalSpec` needs an `importmapUrl`. The two fields
- * are halves of one contract: `externalSpec` tells the bundler "don't inline
- * this, the host provides it", and `importmapUrl` is the host providing it.
- * `scripts/check-peer-parity.ts` fails the build if the pair is ever split.
+ * React and Vue host peers from `src/adapters/host-peers.json`.
+ * Every entry with `externalSpec` must also define `importmapUrl`
+ * (enforced by `scripts/check-peer-parity.ts`).
  */
 export const HOST_PEERS: { react: PeerEntry[]; vue: PeerEntry[] } =
   hostPeersManifest.peers as { react: PeerEntry[]; vue: PeerEntry[] };
 
 /**
- * Flatten a framework's peer list into the `{ specifier: url }` shape an
- * importmap consumer needs. Each entry's `importmapUrl` (if non-null) and
- * every key in its `subpathEntries` become flat top-level entries.
- *
- * Used by the Vite plugin that injects index.html's importmap, and by
- * `buildFrameImportmapEntries` below, which both frame srcdoc builders go
- * through. Centralising the loop keeps these callers from disagreeing about
- * details such as whether to include subpath entries (they all should).
+ * Flattens a framework's peer list (including `subpathEntries`) into
+ * `{ specifier: url }` for `index.html` and frame importmaps.
  */
 export function buildImportmapEntries(
   framework: 'react' | 'vue',
@@ -134,15 +124,9 @@ export function buildImportmapEntries(
 }
 
 /**
- * Importmap keys a design system may never repoint, for the framework given.
- *
- * A locked `PeerEntry` contributes its own specifier, every key in its
- * `subpathEntries` and every one of its `lockedPrefixes`. The prefixes
- * (`react/`, `react-dom/`) have to be matched as prefixes:
- * `react/jsx-runtime` is carried as its own `PeerEntry` with `locked: false`
- * (it is tracked for the externals list), so an exact-match check would let a
- * design system repoint it and load a second React — the precise failure the
- * locked list exists to prevent.
+ * Importmap keys (exact and prefix) that a design system may not override.
+ * Prefixes like `react/` must be matched by prefix so subpaths carried as
+ * `locked: false` entries (e.g. `react/jsx-runtime`) cannot load a second React.
  */
 function lockedImportmapKeys(framework: 'react' | 'vue'): {
   exact: Set<string>;
@@ -164,15 +148,9 @@ function lockedImportmapKeys(framework: 'react' | 'vue'): {
 }
 
 /**
- * Whether `specifier` names a host pin that must stay a singleton with the
- * host. Checked in two places that must agree: the YAML schema, which rejects
- * such a peer at validation time, and `buildFrameImportmapEntries` below,
- * which refuses to apply one that got through anyway.
- *
- * The union across both frameworks is deliberate. One `DesignSystemYaml`
- * schema serves React and Vue, and at validation time the framework is not
- * always settled — so a React design system cannot declare a peer named `vue`
- * either. Nothing legitimate wants to.
+ * Union of locked host peer keys across React and Vue, shared by YAML
+ * validation (where framework may not be resolved yet) and
+ * `buildFrameImportmapEntries`.
  */
 export function lockedPeerKeys(): { exact: string[]; prefixes: string[] } {
   const exact = new Set<string>();
@@ -216,12 +194,9 @@ export function liveBaselineExternals(framework: 'react' | 'vue'): string[] {
 }
 
 /**
- * The complement: externalised for a `kind: npm` bundle but inlined for a
- * `kind: live` one. Read by nothing at build time — it exists so the daemon's
- * unresolved-import message can say *why* a package that used to resolve
- * stopped resolving, and so `check-peer-parity` can assert the two halves
- * together still cover every `externalSpec` (a peer added to this file cannot
- * land in neither list and silently lose its message).
+ * Peers externalised for `kind: npm` but inlined for `kind: live`.
+ * Used by the daemon's unresolved-import diagnostics and verified by
+ * `check-peer-parity` to form the complement of `liveBaselineExternals`.
  */
 export function droppedLiveExternals(framework: 'react' | 'vue'): string[] {
   const identity = new Set(liveBaselineExternals(framework));

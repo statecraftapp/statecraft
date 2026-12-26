@@ -1,25 +1,15 @@
-// Server-side Y.Doc mutator. Mirrors the daemon's Rust `ProjectMutator`
-// (planned in Phase 5) but in Node, using the same `yjs` library and the
-// shared `backend/yjsSchema.ts` encoders so writes round-trip through the
-// canvas reader without translation.
+// Server-side Y.Doc mutator using yjs and worker-local schema encoders.
 //
 // Lifecycle:
-//   1. constructor — empty local Y.Doc, subscribed to its update events
-//   2. init(runId, name, goal, description) — mints a project on the server
-//      and seeds the server's yjsUpdates with an empty snapshot; the local
-//      Doc is already in the same (empty) state, so subsequent updates apply
-//      cleanly on both sides.
-//   3. appendState({ name, jsx }), appendTransition({ ... }) — mutate the
-//      local Doc; the on-update handler forwards the delta bytes to Backend.
+//   1. constructor: empty local Y.Doc subscribed to local update events
+//   2. init(): mints a project on the server and seeds an empty yjsUpdates snapshot
+//   3. appendState() / appendTransition(): mutate the local Doc; update events forward deltas to Backend
 //
-// The frontend's ProjectContext subscribes to yjsUpdates:listIdsForProject
-// and applies each delta as it arrives. The canvas re-renders without any
-// additional work on our end (see plan §Yjs materialization contract).
+// ProjectContext on the frontend subscribes to yjsUpdates:listIdsForProject and applies each delta.
 
 import * as Y from 'yjs';
-// Use worker-local encoders, not the ones from backend/yjsSchema.ts: the
-// latter resolves to the main app's yjs install, a different instance than
-// ours. Two-instance yjs silently breaks update events.
+// Must use worker-local encoders; backend/yjsSchema.ts resolves to the main app's
+// yjs instance, and mixing two yjs instances breaks update events.
 import {
   ORIGIN_LOCAL,
   getStates,
@@ -39,13 +29,12 @@ export interface MutatorState {
   name: string;
   jsx: string;
   width?: number | 'auto';
-  // Optional canvas geometry, set by the Figma importer to pin each frame at
-  // its native coordinates/size. Journey-import omits these (dagre lays out).
+  // Optional canvas geometry set by the Figma importer (journey-import leaves layout to dagre).
   height?: number;
   x?: number;
   y?: number;
   order?: number;
-  // Set only by PR-review render children; flags a frame the PR changed.
+  // Set only by PR-review render children to flag a changed frame.
   prChange?: { summary: string };
 }
 
@@ -61,10 +50,7 @@ export class ProjectMutator {
   private doc: Y.Doc;
   private pendingUpdate: Uint8Array | null = null;
   private projectId: Id<'projects'> | null = null;
-  // The Backend function set this mutator writes through. Defaults to the
-  // journey-import surface; the Trace worker (issue #225) passes the
-  // structurally-identical `api.traceRuns` surface so the exact same yjs
-  // materialization path serves a captured-page rebuild.
+  // Backend function surface for writes. Defaults to journeyImports; trace runs pass api.traceRuns.
   private readonly runApi: RunMutatorApi;
 
   constructor(
@@ -76,20 +62,14 @@ export class ProjectMutator {
     this.runApi = runApi ?? (client.api.journeyImports as unknown as RunMutatorApi);
     this.doc = new Y.Doc();
     this.doc.on('update', (update: Uint8Array, origin: unknown) => {
-      // Only capture writes we initiated. Anything else (a future
-      // subscribe-and-apply path for incoming remote updates) would have
-      // a different origin and shouldn't be re-sent to the server.
+      // Only forward local writes so remote updates applied later aren't re-sent.
       if (origin === ORIGIN_LOCAL) {
         this.pendingUpdate = update;
       }
     });
   }
 
-  /**
-   * Mint a project for this run and seed an empty Y.Doc snapshot on the
-   * server. Returns the new projectId so the worker can patch the run row
-   * to expose it to the frontend.
-   */
+  /** Mint a project for this run and seed an empty Y.Doc snapshot on the server. */
   async init(opts: {
     name: string;
     goal: string;
@@ -115,18 +95,11 @@ export class ProjectMutator {
   }
 
   /**
-   * Attach to an existing project for Phase 3 refinement. Hydrates the local
-   * Y.Doc with all prior yjsUpdates so subsequent `appendState` /
-   * `appendTransition` calls record correct left-origins in the CRDT, so new
-   * states/transitions land at the end of the project's ordering instead of
-   * interleaving unpredictably with existing items.
-   *
-   * Idempotent: safe to call multiple times, applies are no-ops once the
-   * Doc is in the same state.
+   * Hydrate the local Y.Doc with all prior yjsUpdates for an existing project so
+   * subsequent appends get valid CRDT left-origins and land at the end. Idempotent.
    */
   async attachExistingProject(projectId: Id<'projects'>): Promise<void> {
     this.projectId = projectId;
-    // List update IDs in creation order, then fetch bytes in bounded chunks.
     const metas = await this.client.raw.query(
       this.runApi.listYjsIdsForRun,
       { serviceToken: this.serviceToken, runId: this.runId },
@@ -141,9 +114,7 @@ export class ProjectMutator {
       );
       for (const row of part) byId.set(row._id, row.bytes as ArrayBuffer);
     }
-    // Apply each update in creation order (metas are already sorted server-side).
-    // The bytes column comes back as an ArrayBuffer from Backend; Y.applyUpdate
-    // wants Uint8Array.
+    // metas are sorted server-side in creation order; Y.applyUpdate expects Uint8Array.
     let applied = 0;
     for (const meta of metas) {
       const bytes = byId.get(meta._id);
@@ -161,13 +132,8 @@ export class ProjectMutator {
   }
 
   /**
-   * Remove every state and every transition from the hydrated Y.Doc in a
-   * single transaction. Used by the PR-review re-run path: the worker has
-   * just attached to a project rendered by a prior PR push, and wants to
-   * re-extract this push's content from scratch on top of it. Doing all the
-   * deletes in one transact() produces one yjsUpdate, which the editor
-   * applies atomically. Subscribers go from "old content" to "empty" in a
-   * single tick rather than seeing items disappear one by one.
+   * Delete all states and transitions in a single Y.Doc transaction so subscribers
+   * see the clear atomically (used when re-running a PR-review render).
    */
   async clearAllContent(): Promise<{
     removedStates: number;
@@ -178,7 +144,7 @@ export class ProjectMutator {
     let removedStates = 0;
     let removedTransitions = 0;
     this.doc.transact(() => {
-      // includes-trash: this run owns the project and starts it again.
+      // includes-trash: this run owns the project and resets it.
       const states = getStates(this.doc);
       removedStates = states.length;
       if (removedStates > 0) states.delete(0, removedStates);
@@ -198,10 +164,6 @@ export class ProjectMutator {
     return { removedStates, removedTransitions };
   }
 
-  /**
-   * Append a state to the project's states array. Captures the y.js update
-   * bytes from the transaction and forwards them to Backend.
-   */
   async appendState(state: MutatorState): Promise<void> {
     this.guardInitialized();
     this.pendingUpdate = null;
@@ -234,9 +196,8 @@ export class ProjectMutator {
   }
 
   /**
-   * Move a state to Trash by id. Transitions that join it are hidden, and
-   * return if a person restores it. Returns their ids so that the tool can
-   * report them to the agent.
+   * Soft-delete a state by setting deletedAt. Incident transitions stay hidden
+   * while deleted; returns their ids for reporting.
    */
   async removeState(stateId: string): Promise<{
     removed: boolean;
@@ -261,9 +222,6 @@ export class ProjectMutator {
     return { removed, cascadedTransitions };
   }
 
-  /**
-   * Remove a transition by id. Returns whether it was found + removed.
-   */
   async removeTransition(transitionId: string): Promise<boolean> {
     this.guardInitialized();
     this.pendingUpdate = null;
@@ -283,10 +241,6 @@ export class ProjectMutator {
     return removed;
   }
 
-  /**
-   * Patch a transition by id. Only fields present in `patch` are updated.
-   * Returns whether the transition was found.
-   */
   async updateTransition(
     transitionId: string,
     patch: { label?: string; fromStateId?: string; toStateId?: string },
@@ -311,10 +265,8 @@ export class ProjectMutator {
   }
 
   /**
-   * Get the current project's body as JSON. The shape matches what
-   * `summarizeBody` in `backend/projects.ts` parses to derive the Home
-   * list's `statesCount` / `transitionsCount`, and what `seedYjsForRun`
-   * reads for the cold-start fallback snapshot. Used by `flushBody()`.
+   * Serialize the current Y.Doc to the JSON shape expected by summarizeBody
+   * (backend/projects.ts) and seedYjsForRun.
    */
   bodyJson(): string {
     return JSON.stringify({
@@ -324,13 +276,9 @@ export class ProjectMutator {
   }
 
   /**
-   * Write the current Y.Doc projection back to `projects.body`. Called once
-   * from the worker's terminal `finally` block (see `index.ts` processRun).
-   * `appendYjsUpdate` only persists binary deltas, so without this flush the
-   * Home list query reads the row's empty seed body and shows the freshly-
-   * imported project as "0 states · 0 transitions" until the editor's own
-   * 60s checkpoint runs. Best-effort: a failure here is logged but not
-   * propagated, since the canvas reads from yjs and is unaffected.
+   * Persist the current Y.Doc projection to projects.body. appendYjsUpdate only
+   * writes binary deltas, so this updates the Home list counts before the editor's
+   * 60s checkpoint runs. Best-effort: errors are logged and ignored.
    */
   async flushBody(): Promise<void> {
     if (!this.projectId) return;
@@ -378,8 +326,7 @@ export class ProjectMutator {
   }
 }
 
-// Helpers for body-flush JSON serialization. They mirror `yDocToProject` on
-// the frontend side, but only for the two collections the worker mutates.
+// JSON serialization helpers for flushBody(), mirroring yDocToProject for states and transitions.
 
 function mapToState(m: Y.Map<unknown>): {
   id: string;
@@ -395,8 +342,7 @@ function mapToState(m: Y.Map<unknown>): {
     name: String(m.get('name') ?? ''),
     code: codeStr,
     width: m.get('width') as number | 'auto' | undefined,
-    // Carried into the cold-start seed body so the flag survives a fallback
-    // hydrate (the canvas normally reads it straight from the yjs deltas).
+    // Preserved in the seed body so prChange survives a cold-start fallback hydrate.
     prChange: m.get('prChange') as { summary: string } | undefined,
   };
 }

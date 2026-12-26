@@ -1,6 +1,5 @@
-// Build-time configuration, injected by esbuild `define` (see build.mjs). The
-// defaults target the one-machine stack; a build for another server passes
-// STATECRAFT_BACKEND_URL / STATECRAFT_SITE_URL. Kept in one place so nothing else hardcodes a host.
+// Build-time configuration injected via esbuild `define` (see build.mjs).
+// Override defaults with STATECRAFT_BACKEND_URL and STATECRAFT_SITE_URL.
 
 declare const __BACKEND_URL__: string
 declare const __SITE_URL__: string
@@ -16,10 +15,7 @@ export const BACKEND_URL: string = __BACKEND_URL__
 // `…/w/<ws>/trace/<runId>` deep link opened after a capture.
 export const SITE_URL: string = __SITE_URL__
 
-// Sent as the Backend-Client header on every call, mirroring the desktop
-// client's `rust-statecraft-*` tag so requests are attributable. The version is
-// stamped from package.json at build time rather than written as a literal
-// here, which would be one more place the version has to be hand-maintained.
+// Sent as the Backend-Client header on every request; version is stamped from package.json at build time.
 export const BACKEND_CLIENT_HEADER: string = __CLIENT_HEADER__
 
 // The app's design tokens (src/ui/Root/chalk-tokens.css + chalk-chrome.css),

@@ -1,20 +1,7 @@
-// Y.Doc schema + initial seed encoder, importable from both the frontend
-// (`src/collab/yjsSchema.ts` re-exports from here) and Backend mutations
-// (the new `projects:seedYjsFromBodyIfEmpty` runs this server-side so
-// CLI-created projects don't sit unmaterialised until the browser opens
-// them; see plans/what-s-the-best-way-cryptic-cupcake.md, Stage 4).
-//
-// Lives under `backend/` rather than `src/` because Backend's tsconfig
-// (`include: ./**/*`) can't reach upward; the frontend tsconfig
-// includes both directories, so re-exporting from `src/collab/` is
-// trivial.
-//
-// The Project / State / Transition / etc. types are declared locally
-// rather than imported from `src/types/` (which would step out of the
-// Backend tsconfig). Kept structurally identical so frontend calls
-// flow through without casts. If the canonical `src/types/` shape
-// drifts, the type checker on the frontend re-export will catch the
-// mismatch.
+// Y.Doc schema and initial seed encoder, shared by backend mutations and
+// re-exported from `src/collab/yjsSchema.ts`. Lives under `backend/` because
+// the backend tsconfig cannot import from `src/`; types below are declared
+// locally as structural mirrors of `src/types/index.ts`.
 
 import * as Y from 'yjs';
 
@@ -22,8 +9,7 @@ import * as Y from 'yjs';
  * Y.Doc shape:
  *   meta: Y.Map<id, slug, name, goal, description, designSystemId, version,
  *               frameBackground?, frameBorderColor?>
- *   (Live docs created before the rename may still carry a legacy
- *   `constraints` key in meta — frontend reads it as a fallback.)
+ *   (Legacy docs may still carry a `constraints` key in meta; frontend reads it as a fallback.)
  *   states: Y.Array<Y.Map<id, name, width?, height?, x?, y?, code: Y.Text,
  *           codeChangedAt?, codeChangedBy?, codeSource?, listPosition?,
  *           deletedAt?, deletedBy?, deletedBatch?>>
@@ -37,16 +23,6 @@ export const ORIGIN_LOCAL = 'local';
 export const ORIGIN_REMOTE = 'remote';
 export const ORIGIN_SEED = 'seed';
 
-// Local structural types — kept identical to `src/types/` so the
-// re-export from src side is type-safe without casts. Encoder is
-// structurally typed against these shapes.
-
-// Structural mirror of src/types/index.ts. Encoder is structurally
-// typed against these shapes so the frontend re-export passes its
-// existing `Project` (from `src/types`) without casts. If src/types
-// drifts, the frontend type-checker catches the mismatch via the
-// re-export in src/collab/yjsSchema.ts.
-
 export interface State {
   id: string;
   name: string;
@@ -56,13 +32,9 @@ export interface State {
   height?: number;
   x?: number;
   y?: number;
-  // Z-stacking order when frames overlap on the free canvas (higher = on top).
-  // Absent => treated as 0. Carried over from the former CanvasElement model
-  // when the two object kinds were unified into one frame.
+  // Z-stacking order for overlapping frames (higher = on top, default 0).
   order?: number;
-  // Set by the PR-review render agent when this frame was built from a file the
-  // pull request changed. Presence == "changed in this PR"; `summary` is a
-  // one-line note. Never set on manual / journey-import projects.
+  // Set by the PR-review render agent when this frame corresponds to a changed file.
   prChange?: { summary: string };
 }
 
@@ -82,12 +54,9 @@ export interface Snapshot {
   description?: string;
   source?: 'manual' | 'agent';
   agentPhase?: 'before' | 'after';
-  // Content hash of the body, kept inline for dedupe/migration. Absent on
-  // legacy snapshots taken before externalization.
+  // Content hash for dedupe/migration; absent on legacy snapshots.
   dataHash?: string;
-  // Snapshot bodies are externalized to Backend storage; see
-  // backend/projectSnapshots.ts. `undefined` on freshly-created snapshots
-  // (restore fetches from Backend); legacy snapshots still carry it inline.
+  // Snapshot bodies are stored in `backend/projectSnapshots.ts`; only legacy snapshots keep this inline.
   data?: unknown;
 }
 
@@ -103,8 +72,7 @@ export interface Comment {
   resolved: boolean;
   snapshotId: string | null;
   parentId?: string;
-  /** Component edits in view when written, if written while previewing them
-   *  (issue #164, decision 6). Mirror of `src/types/index.ts::Comment`. */
+  /** Component edits in view when written while previewing them. */
   previewComponents?: string[];
   /** From an imported project folder. */
   imported?: boolean;
@@ -145,9 +113,9 @@ export function getMeta(ydoc: Y.Doc): Y.Map<unknown> {
   return ydoc.getMap('meta');
 }
 /**
- * Every frame, with those in Trash. To read the frames that people see, use
- * `orderedFrames` or `findFrame`. `scripts/check-live-frame-guard.ts` fails on a
- * read through here that does not give a reason.
+ * All frames including trashed ones. Use `orderedFrames` or `findFrame` for live
+ * frames; `scripts/check-live-frame-guard.ts` requires an `includes-trash` reason
+ * comment on direct calls.
  */
 export function getStates(ydoc: Y.Doc): Y.Array<Y.Map<unknown>> {
   return ydoc.getArray('states');
@@ -164,9 +132,7 @@ export function getComments(ydoc: Y.Doc): Y.Array<Y.Map<unknown>> {
 export function getStickyNotes(ydoc: Y.Doc): Y.Array<Y.Map<unknown>> {
   return ydoc.getArray('stickyNotes');
 }
-// Legacy accessor. Free-floating "canvas elements" were unified into `states`;
-// this raw-array reader is kept only so the one-time fold migration can read +
-// clear pre-unification drafts. No new code writes here.
+// Legacy accessor kept only for migrating pre-unification canvasElements into `states`.
 export function getCanvasElements(ydoc: Y.Doc): Y.Array<Y.Map<unknown>> {
   return ydoc.getArray('canvasElements');
 }
@@ -217,13 +183,12 @@ export function restoreFrame(frame: Y.Map<unknown>, changed?: { at: number; user
   if (changed) stampCode(frame, { ...changed, source: 'app' });
 }
 
-/** An entry of another type is a fault in the document, and must not stop a save. */
+/** Skip malformed non-Map entries so they don't break saves. */
 const maps = (list: Y.Array<Y.Map<unknown>>) => list.toArray().filter((m) => m instanceof Y.Map);
 
 /**
- * Live frames in the order that people see them. Moving a frame sets
- * `listPosition` and leaves the frame where it is in the array, so an edit made
- * at the same time is kept. A frame without one uses its place in the array.
+ * Live frames in display order. Reordering updates `listPosition` in place
+ * without moving the array entry, preserving concurrent edits.
  */
 export function orderedFrames(ydoc: Y.Doc): Y.Map<unknown>[] {
   // includes-trash: the place in the array counts every frame.
@@ -299,15 +264,10 @@ export function snapshotMapFromPlain(s: Snapshot): Y.Map<unknown> {
   map.set('timestamp', s.timestamp);
   if (s.name !== undefined) map.set('name', s.name);
   if (s.description !== undefined) map.set('description', s.description);
-  // Provenance (absent on legacy/manual snapshots — readers default to manual).
   if (s.source !== undefined) map.set('source', s.source);
   if (s.agentPhase !== undefined) map.set('agentPhase', s.agentPhase);
-  // Content hash, for dedupe/migration without fetching the externalized body.
   if (s.dataHash !== undefined) map.set('dataHash', s.dataHash);
-  // Snapshot bodies are externalized to Backend (`projectSnapshots` + `_storage`)
-  // to keep the synced doc small. Only write `data` inline when a caller still
-  // provides it (legacy seeds / the lazy migration's read path). The editor's
-  // create path uploads the body and passes `data: undefined`.
+  // Only write `data` inline for legacy seeds/migration; new snapshots externalize the body.
   if (s.data !== undefined) map.set('data', JSON.parse(JSON.stringify(s.data)));
   return map;
 }
@@ -339,16 +299,14 @@ export function commentMapFromPlain(c: Comment): Y.Map<unknown> {
   map.set('resolved', c.resolved);
   map.set('snapshotId', c.snapshotId);
   if (c.parentId !== undefined) map.set('parentId', c.parentId);
-  // Plain array, not a Y.Array: it is written once and never edited, so there
-  // is nothing for two people to merge.
+  // Plain array rather than Y.Array: written once and never edited.
   if (c.previewComponents !== undefined) map.set('previewComponents', c.previewComponents);
   if (c.imported !== undefined) map.set('imported', c.imported);
   return map;
 }
 
 /**
- * Populate an empty Y.Doc from a Project object. Called when first opening a
- * project that has no yjsUpdates rows yet (seed migration from projects.body).
+ * Populate an empty Y.Doc from a Project object (initial seed from projects.body).
  */
 export function seedYDocFromProject(ydoc: Y.Doc, project: Project): void {
   ydoc.transact(() => {
@@ -360,9 +318,7 @@ export function seedYDocFromProject(ydoc: Y.Doc, project: Project): void {
     meta.set('description', project.description ?? '');
     meta.set('designSystemId', project.designSystemId);
     meta.set('version', project.version ?? 1);
-    // Authoring framework — immutable post-seed (no UI to change it). Stored
-    // in the yjs meta map so yDocToProject can read it back without a
-    // separate Backend round-trip on every projection.
+    // Stored in meta so yDocToProject doesn't need a separate query.
     meta.set('framework', project.framework ?? 'react');
     if (project.frameBackground !== undefined) meta.set('frameBackground', project.frameBackground);
     if (project.frameBorderColor !== undefined) meta.set('frameBorderColor', project.frameBorderColor);

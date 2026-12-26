@@ -1,7 +1,5 @@
-// Export-agent prompts (issue #186). The agent reads a Statecraft design + the
-// user's real repo, writes idiomatic production code, verifies it against the
-// repo's own checks, and opens a PR. Carries UNTRUSTED_PREAMBLE (repo content
-// the agent reads is untrusted); the design from read_design is trusted.
+// Export-agent prompts. Includes UNTRUSTED_PREAMBLE because repo files are untrusted;
+// design data from read_design is trusted.
 
 import { UNTRUSTED_PREAMBLE, wrapUntrusted } from '../untrusted.js';
 
@@ -11,25 +9,13 @@ export function buildExportSystemPrompt(opts: {
   repo: string;
   baseBranch: string;
   allowDependencyChanges: boolean;
-  // How this run finishes. `local-apply` (issue #244, a folder-served design
-  // system) has no `open_pr` tool in its set at all, so the workflow has to end
-  // at a passing verify or the agent will hunt for a tool that isn't there.
-  //
-  // Was a `stopAfterVerify` boolean shared with the preview build, which told a
-  // folder run it was "building a PREVIEW … shown across every project that
-  // uses this design system" — a description of the wrong feature. Preview now
-  // has its own prompts module, so this only ever has two values and each gets
-  // its own words.
+  // How this run finishes. local-apply (folder-served design systems) has no open_pr
+  // tool, so the workflow ends at a passing verify.
   ending: 'pull-request' | 'local-apply';
-  // Issue #164: set on a COLLECTIVE component handoff — several edited
-  // components landing in one change. Absent means the ordinary one-component
-  // run, whose clause is unchanged.
+  // Set for collective component handoffs landing several edited components in one change.
   componentSet?: { dsName: string; components: Array<{ name: string; sourcePath: string }> };
 }): string {
-  // Naming each component and its real source file up front is what stops the
-  // agent hunting for N files by guesswork, and what makes "one edit, not
-  // several" checkable — the singular clause below already fights the
-  // flattening artifacts, and this extends the same instinct across files.
+  // List target components and source paths up front so the agent doesn't guess files.
   const setClause = opts.componentSet?.components.length === 1
     ? ` THIS RUN COVERS ONE COMPONENT from ${opts.componentSet.dsName}: ` +
       `${opts.componentSet.components[0].name} (${opts.componentSet.components[0].sourcePath || 'source file not recorded'}). ` +
@@ -43,9 +29,7 @@ export function buildExportSystemPrompt(opts: {
     : '';
   const unitClause =
     opts.exportUnit === 'component'
-      ? // Issue #164. The frames are NOT a new artifact — they are a rendition
-        // of a component that already exists in this repo, flattened so a
-        // designer could edit it on a canvas. Every frame is one variant.
+      ? // Frames are flattened renditions of an existing repo component, one variant per frame.
         'These frames are VARIANTS OF A DESIGN-SYSTEM COMPONENT THAT ALREADY EXISTS IN THIS REPO. ' +
         'Find that component\'s source file and express the designer\'s change as a modification to it. ' +
         '**Do NOT create a new component, a new file, or a route, and do NOT wire anything into the router.** ' +
@@ -62,9 +46,7 @@ export function buildExportSystemPrompt(opts: {
       ? 'Export a SINGLE state as ONE clean, self-contained component file that fits this repo. Do not wire routing unless the repo\'s convention clearly requires a co-located route.'
       : 'Export the WHOLE feature: assemble the states + transitions into one coherent route/feature. Model the flow state using the repo\'s existing convention (its router, its state management) and wire the entry point into the repo\'s router.';
 
-  // Issue #244: a local-apply run has no `open_pr` tool at all, so both the hard
-  // rule and the closing workflow step have to change — otherwise the agent
-  // spends turns hunting for a tool that was deliberately withheld.
+  // local-apply runs have no open_pr tool, so adjust both the verify rule and final step.
   const verifyRule =
     opts.ending === 'local-apply'
       ? '**This run writes into the user\'s own working copy, not a pull request.** There is no `open_pr` tool — do not look for one. After writing, call `verify` and fix everything it reports. **A passing `verify` is the end of the job.** Statecraft copies the tree you leave behind into the repo on the user\'s machine, where they will read it with `git diff`, so leave it working and verified, never mid-edit.'
@@ -110,10 +92,8 @@ ${finalStep}`;
 export function buildExportUserMessage(opts: {
   isRefinement: boolean;
   refinementText?: string;
-  // The creation-time brief the user typed into the Handoff modal ("these
-  // frames update the existing OrderCard — not a new page"). Restated on
-  // refinement turns too: each claim is a fresh agent loop, and without it the
-  // revising agent could re-make the exact mistake the brief prevented.
+  // Creation-time brief from the Handoff modal. Restated on refinement turns since
+  // each claim starts a fresh agent loop.
   brief?: string;
 }): string {
   const briefBlock = opts.brief

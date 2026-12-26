@@ -1,16 +1,9 @@
-// Third-party integration credentials (issue #208 Phase 2 — broaden proposal
-// destinations beyond GitHub issues). A user pastes an API token for a tool
-// their team plans in (Linear, Notion, …); we verify it against the provider's
-// identity endpoint (so a bad token fails at connect time, not at publish time)
-// and capture a display label, then store it AES-GCM-encrypted at rest (shared
-// lib/secretBox, under INTEGRATION_ENC_SECRET — falls back to AGENT_KEY_ENC_
-// SECRET until a dedicated one is set). Only `provider`/`label`/`last4` ever
-// reach the browser; the plaintext travels to the worker exclusively over the
-// service-token channel (getIntegrationTokenForRun), mirroring agentKeys.
-//
-// User-scoped (like githubInstallations + userAnthropicKeys): a proposal run
-// resolves its owner's credential. Phase 3 adds the per-provider PublishTarget
-// adapters that consume getIntegrationTokenForRun.
+// User-scoped third-party integration credentials (Linear, Notion).
+// Tokens are verified against each provider's identity endpoint before saving
+// and stored AES-GCM-encrypted via `lib/secretBox` (`INTEGRATION_ENC_SECRET`,
+// falling back to `AGENT_KEY_ENC_SECRET`). Browser queries only receive
+// `provider`, `label`, and `last4`; plaintext is served only to workers via
+// `getIntegrationTokenForRun`.
 
 import { v } from '../server/runtime/values';
 import { action, internalMutation, internalQuery, mutation, query } from './_generated/server';
@@ -31,9 +24,7 @@ const PROVIDER_LABELS: Record<IntegrationProvider, string> = {
 };
 
 function encSecret(): string {
-  // A dedicated secret is preferred (key separation from BYO Anthropic keys),
-  // but fall back to AGENT_KEY_ENC_SECRET so the feature works before a
-  // dedicated one is provisioned. Both dev + prod already have the latter.
+  // Prefer dedicated secret for key separation; fall back to AGENT_KEY_ENC_SECRET.
   const secret = process.env.INTEGRATION_ENC_SECRET ?? process.env.AGENT_KEY_ENC_SECRET;
   if (!secret) {
     throwAppError('PRECONDITION', {
@@ -45,16 +36,9 @@ function encSecret(): string {
   return secret;
 }
 
-// -----------------------------------------------------------------------------
-// Provider verification. Hit each provider's "who am I" endpoint to (a) confirm
-// the token is valid and (b) capture a human label for the connection card.
-// Runs inside the `connect` action (fetch is available there). Throws VALIDATION
-// with an actionable message on any failure — never persists an unverified token.
-// -----------------------------------------------------------------------------
+// Provider token verification
 
-// Network-error-only wrapper. Keeps the try/catch tight around `fetch` so it
-// catches only "couldn't reach the provider" and not the VALIDATION errors
-// `failVerify` throws on a bad token, which must propagate as-is.
+// Catch network errors only so VALIDATION errors from failVerify propagate.
 async function safeFetch(provider: IntegrationProvider, url: string, init: RequestInit): Promise<Response> {
   try {
     return await fetch(url, init);
@@ -82,10 +66,7 @@ async function verifyAndLabel(provider: IntegrationProvider, token: string): Pro
     if (!json || json.errors || !json.data?.viewer) return failVerify('linear', 401);
     return json.data.organization?.name?.trim() || json.data.viewer.name?.trim() || 'Linear workspace';
   }
-  // notion — Notion-Version is the current stable per developers.notion.com
-  // (older versions like 2022-06-28 are unsupported by recent SDKs). The
-  // /v1/users/me bot-user shape (top-level `name` + `bot.workspace_name`) is
-  // stable across versions.
+  // Notion API version 2026-03-11; /v1/users/me returns `name` and `bot.workspace_name`.
   const res = await safeFetch('notion', 'https://api.notion.com/v1/users/me', {
     headers: { authorization: `Bearer ${token}`, 'notion-version': '2026-03-11' },
   });
@@ -110,9 +91,7 @@ function failVerify(provider: IntegrationProvider, status: number): never {
   });
 }
 
-// -----------------------------------------------------------------------------
-// User-facing: connect / disconnect / list
-// -----------------------------------------------------------------------------
+// User-facing actions, mutations, and queries
 
 export const connect = action({
   args: { provider: PROVIDER, token: v.string() },
@@ -204,11 +183,7 @@ export const _upsert = internalMutation({
   },
 });
 
-// -----------------------------------------------------------------------------
-// Resource pickers. Session-authed helpers HandoffDestinationModal calls to populate a
-// destination's required coords (e.g. which Linear team the issue is filed in).
-// Decrypt the user's own token and query the provider — never exposes the token.
-// -----------------------------------------------------------------------------
+// Resource pickers for HandoffDestinationModal (never exposes tokens)
 
 export const _resolveIntegrationBlobForUser = internalQuery({
   args: { userId: v.id('users'), provider: PROVIDER },
@@ -252,8 +227,7 @@ interface NotionSearchPage {
   properties?: Record<string, { type?: string; title?: Array<{ plain_text?: string }> }>;
 }
 
-// A Notion page's display title lives in whichever property has type 'title'
-// (keyed 'title' for a standalone page, or the title column for a DB page).
+// Notion page titles live in whichever property has `type: 'title'`.
 function extractNotionTitle(page: NotionSearchPage): string {
   for (const prop of Object.values(page.properties ?? {})) {
     if (prop?.type === 'title' && Array.isArray(prop.title)) {
@@ -270,9 +244,7 @@ const NOTION_HEADERS = (token: string) => ({
   'content-type': 'application/json',
 });
 
-// Extract a Notion page id from a pasted page link or a raw id. Accepts a
-// dashed UUID, a bare 32-hex id, or a notion.so URL (the id is the trailing
-// 32-hex run of the path). Returns a canonical dashed UUID or null.
+// Extract a dashed UUID from a Notion URL, bare 32-hex id, or dashed UUID.
 function extractNotionId(input: string): string | null {
   const s = input.trim();
   const dashed = s.match(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i);
@@ -285,10 +257,7 @@ function extractNotionId(input: string): string | null {
   return null;
 }
 
-// Typeahead over the pages the integration can see. `query` filters by title
-// (Notion's own search); empty query returns the most recently edited pages so
-// the initial list is small and relevant rather than the whole (potentially
-// huge) shared subtree. Capped at 25 results.
+// Search pages visible to the integration (empty query returns 25 most recently edited).
 export const listNotionTargets = action({
   args: { query: v.optional(v.string()) },
   handler: async (
@@ -322,9 +291,7 @@ export const listNotionTargets = action({
   },
 });
 
-// Resolve a pasted Notion page link / id → confirm the integration can see it,
-// and return its id + title (or a helpful error). The paste-a-link fallback for
-// pages the user can't easily find via search.
+// Validate and resolve a pasted Notion page link or id.
 export const resolveNotionPage = action({
   args: { input: v.string() },
   handler: async (ctx, { input }): Promise<{ id: string; title: string }> => {
@@ -366,12 +333,7 @@ export const resolveNotionPage = action({
   },
 });
 
-// -----------------------------------------------------------------------------
-// Worker handoff. After claiming a run the worker fetches the run-owner's
-// decrypted integration token for a given provider (Phase 3 adapters call this).
-// The plaintext travels only over the service-token channel. Mirrors
-// agentKeys.getAnthropicKeyForRun. Only proposal runs use it.
-// -----------------------------------------------------------------------------
+// Worker handoff: fetch decrypted token for a proposal run over the service-token channel.
 
 export const _resolveIntegrationBlobForRun = internalQuery({
   args: {
@@ -381,7 +343,6 @@ export const _resolveIntegrationBlobForRun = internalQuery({
   },
   handler: async (ctx, { serviceToken, runId, provider }): Promise<SecretBlob | null> => {
     await peekLiveRunToken(ctx, serviceToken, runId, 'journey:run');
-    // Only a proposal run publishes to an integration.
     const run = await getRunOfKind(ctx, runId, 'proposal');
     const userId: Id<'users'> | null = run?.userId ?? null;
     if (!userId) return null;

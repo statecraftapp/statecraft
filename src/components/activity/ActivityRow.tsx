@@ -8,12 +8,11 @@ import type {
   ActivityKind,
 } from '../../../backend/activity';
 
-// The six-column desktop grid the mock uses:
-//   tile | title+subtitle | eyebrow | status | cta | who
+// Six-column desktop grid: tile | title+subtitle | eyebrow | status | cta | who
 export const ACTIVITY_GRID =
   '40px minmax(0, 1fr) 172px 156px 150px 120px';
 
-// Narrow: tile | title, status and time stacked.
+// Narrow grid: tile | stacked title, status, and time
 export const ACTIVITY_GRID_NARROW = '36px minmax(0, 1fr)';
 
 const RUN_ROUTE: Record<ActivityKind, string> = {
@@ -80,9 +79,7 @@ function KindIcon({ kind }: { kind: ActivityKind }) {
           <rect x="13.5" y="13.5" width="7" height="7" rx="1.4" />
         </svg>
       );
-    // Figma's own silhouette reduced to strokes — three stacked lozenges with
-    // the circle bottom-right. Instantly identifiable, and at 17px it reads
-    // apart from ds-import's 2×2 grid and trace's viewfinder corners.
+    // Figma mark (three stacked lozenges + bottom-right circle).
     case 'figma-import':
       return (
         <svg {...common} strokeWidth={1.7}>
@@ -93,8 +90,7 @@ function KindIcon({ kind }: { kind: ActivityKind }) {
           <circle cx="17" cy="11" r="2.5" />
         </svg>
       );
-    // Viewfinder corners — "framing a region of a page". Deliberately not a
-    // filled square, so it reads apart from ds-import's 2×2 grid at 17px.
+    // Viewfinder corners.
     case 'trace':
       return (
         <svg {...common}>
@@ -105,8 +101,7 @@ function KindIcon({ kind }: { kind: ActivityKind }) {
           <path d="M8.5 12h7" />
         </svg>
       );
-    // A component being opened up — the square with a corner lifted, distinct
-    // from ds-import's 2x2 grid and trace's viewfinder at 17px.
+    // Component box with lifted corner.
     case 'component-import':
       return (
         <svg {...common}>
@@ -115,7 +110,7 @@ function KindIcon({ kind }: { kind: ActivityKind }) {
           <path d="M13 8h4M15 6v4" />
         </svg>
       );
-    // Layered sheets — the built bundle standing in front of the live one.
+    // Layered sheets.
     case 'preview-build':
       return (
         <svg {...common}>
@@ -152,8 +147,7 @@ function StatusChip({ item }: { item: ActivityItem }) {
 }
 
 function Cta({ item }: { item: ActivityItem }) {
-  // Empty means "no next action to preview" — a terminally-cancelled run has
-  // nothing to offer, so leave the column blank rather than an empty span.
+  // Leave the column blank when there is no next action (e.g. cancelled runs).
   if (!item.cta) return null;
   if (item.bucket === 'awaiting') {
     return (

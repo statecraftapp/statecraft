@@ -18,10 +18,7 @@ use nix::fcntl::{Flock, FlockArg};
 
 use crate::auth::Store;
 
-/// An exclusive claim on the shared credential file. Unlocks on drop.
-///
-/// Deliberately opaque: holders keep it alive in a binding and drop it when the
-/// read → POST → write cycle is done. There is nothing to call on it.
+/// Exclusive lease on the shared credential file. Unlocks on drop.
 #[derive(Debug)]
 pub struct RefreshLease(#[allow(dead_code)] Flock<File>);
 
@@ -31,17 +28,17 @@ fn lock_path(store: Store) -> Option<PathBuf> {
 
 /// Acquire the exclusive refresh lease, blocking until available.
 ///
-/// Call from `spawn_blocking` in async contexts (a contended lease waits out
-/// the holder's network round-trip). Returns `None` on I/O failure so refresh
-/// degrades gracefully instead of blocking outright.
+/// Call from `spawn_blocking` in async contexts, since a contended lease waits
+/// for the holder's network round-trip. Returns `None` on I/O failure so
+/// refresh still proceeds without locking.
 ///
-/// Not reentrant: `flock` is per-fd and every call opens a fresh fd, so nested
-/// calls deadlock the process. Callers (`BackendHttpClient::refresh_tokens`
-/// and [`crate::auth::mark_expired`]) must never nest; load/persist callbacks
-/// inside refresh touch the credential file without re-acquiring the lease.
+/// Not reentrant: `flock` is per-fd and each call opens a fresh fd, so nested
+/// calls deadlock. Callers (`BackendHttpClient::refresh_tokens` and
+/// [`crate::auth::mark_expired`]) must not nest, and load/persist callbacks
+/// must not re-acquire the lease.
 ///
-/// Scoped to a [`Store`]: tray and CLI use separate files and leases, while
-/// concurrent CLI invocations still serialize on `cli-auth.lock`.
+/// Scoped to a [`Store`]: tray and CLI use separate lock files, while
+/// concurrent CLI invocations serialize on `cli-auth.lock`.
 pub fn acquire(store: Store) -> Option<RefreshLease> {
     let path = lock_path(store)?;
     if let Some(parent) = path.parent() {
@@ -73,15 +70,9 @@ mod tests {
     use std::sync::mpsc;
     use std::time::Duration;
 
-    /// Two independent fds on the same lock file must not hold the lease at the
-    /// same time. `flock` blocks between distinct fds even within one process,
-    /// so this exercises the kernel mechanism the cross-process case relies on
-    /// rather than a stand-in for it.
-    ///
-    /// Locks a temp path directly rather than going through `acquire()`, which
-    /// resolves `$HOME`: the assertion is about `flock` semantics, and a test
-    /// that touched the developer's real `~/.statecraft/auth.lock` could stall
-    /// behind their running tray.
+    /// Verify `flock` mutual exclusion across distinct fds in the same process.
+    /// Uses a temp path instead of `acquire()` to avoid contending with a live
+    /// `~/.statecraft/auth.lock`.
     #[test]
     fn lease_is_exclusive_across_fds() {
         let dir = tempfile::tempdir().unwrap();
@@ -128,8 +119,6 @@ mod tests {
         waiter.join().unwrap();
     }
 
-    /// A non-contended acquire must be instant and must hand back a lease. A
-    /// silent `None` here would disable the fix everywhere.
     #[test]
     fn uncontended_acquire_succeeds() {
         let dir = tempfile::tempdir().unwrap();

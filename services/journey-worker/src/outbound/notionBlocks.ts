@@ -1,14 +1,9 @@
-// Markdown → Notion block objects (issue #208 Phase 3, Notion connector).
-// Notion's API does NOT accept Markdown — it takes a tree of typed block
-// objects with `rich_text` runs — so the plan Markdown the agent writes is
-// converted here. Pragmatic, not a full CommonMark implementation: it covers
-// what an implementation plan actually uses (headings, paragraphs, bullet /
-// numbered lists, fenced code, blockquotes, and inline bold / italic / code /
-// links). Enforces Notion's two hard limits: a rich_text run's `content` caps
-// at 2000 chars (longer text is split), and a request appends at most 100
-// blocks (batched by the caller). See publishTargets.ts:makeNotionTarget.
+// Convert plan Markdown into Notion block objects with rich_text runs.
+// Supports headings, paragraphs, bullet/numbered lists, fenced code, blockquotes,
+// and inline bold/italic/code/links. Splits rich_text runs at Notion's 2000-char
+// limit; callers batch blocks to Notion's 100-block request cap.
 
-const MAX_TEXT = 2000; // Notion caps a single rich_text run's content at 2000.
+const MAX_TEXT = 2000; // Notion rich_text content limit
 
 interface Annotations {
   bold?: boolean;
@@ -20,11 +15,9 @@ interface RichText {
   text: { content: string; link?: { url: string } };
   annotations?: Annotations;
 }
-// Loose block shape — `{ type, [type]: { rich_text, … } }`. The Notion API
-// validates the rest; we only ever set the fields below.
+// Loose Notion block shape: { type, [type]: { rich_text, ... } }.
 export type NotionBlock = Record<string, unknown>;
 
-// Push plain text as one or more <=2000-char runs (Notion rejects longer).
 function pushPlain(out: RichText[], content: string, annotations?: Annotations): void {
   if (!content) return;
   for (let i = 0; i < content.length; i += MAX_TEXT) {
@@ -32,9 +25,7 @@ function pushPlain(out: RichText[], content: string, annotations?: Annotations):
   }
 }
 
-// Inline: [label](url) | `code` | **bold** | *italic* | __bold__ | _italic_.
-// Alternation order puts `**`/`__` before `*`/`_` so bold wins over italic.
-// `[^*]+` / `[^_]+` mean nested emphasis isn't parsed — acceptable for a plan.
+// Order ** and __ before * and _ so bold matches before italic. Nested emphasis is not supported.
 const INLINE_RE =
   /\[([^\]]+)\]\(([^)\s]+)\)|`([^`]+)`|\*\*([^*]+)\*\*|__([^_]+)__|\*([^*]+)\*|_([^_]+)_/;
 
@@ -70,8 +61,7 @@ function plainRuns(content: string): RichText[] {
   return out;
 }
 
-// Map a fence language to one of Notion's supported code languages; anything
-// unrecognised falls back to "plain text" (an invalid language errors the API).
+// Map fence languages to Notion's allowed set; unknown values fall back to "plain text".
 const LANG_ALIAS: Record<string, string> = {
   ts: 'typescript',
   tsx: 'typescript',
@@ -127,7 +117,6 @@ export function markdownToNotionBlocks(markdown: string): NotionBlock[] {
     const raw = lines[i];
     const trimmed = raw.trim();
 
-    // Fenced code block — consume through the closing fence.
     const fence = /^```(\S+)?\s*$/.exec(trimmed);
     if (fence) {
       flushAll();
@@ -179,7 +168,6 @@ export function markdownToNotionBlocks(markdown: string): NotionBlock[] {
       continue;
     }
 
-    // Plain text — accumulate into the current paragraph.
     flushQuote();
     para.push(trimmed);
   }

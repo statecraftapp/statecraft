@@ -20,17 +20,13 @@ import type {
   WorkspaceOption,
 } from './types'
 
-// The extension's orchestration hub. It owns the Backend session (auth.ts),
-// answers the popup's queries, and injects the content script to start a
-// capture. When the content script hands back a digest, it screenshots + crops
-// the element, creates the `client` trace run, uploads the screenshot,
-// dispatches the worker, and opens the run route. See `ARCHITECTURE.md`
-// (Phase 2).
+// Background service worker: manages the backend session (auth.ts), handles
+// popup requests, injects the content script, captures/crops screenshots,
+// creates trace runs, and opens the run page.
 
 const LAST_CONFIG_KEY = 'sc_last_config'
 
-// The capture currently being selected on a page. Set on START_CAPTURE, read
-// when the content script reports back. One at a time.
+// Active capture session (one at a time). Set on START_CAPTURE, consumed on CAPTURED.
 let pendingCapture: { tabId: number; config: CaptureConfig; shot?: Blob | null } | null = null
 
 // -- message routing ----------------------------------------------------------
@@ -143,13 +139,8 @@ async function startCapture(config: CaptureConfig): Promise<{ ok: boolean; error
   return { ok: true }
 }
 
-// Step 1 of the capture handshake: shoot while the page is still clean.
-//
-// The content script has hidden its highlight overlay and has not yet drawn its
-// "Capturing…" toast, so this is the only moment the viewport contains the page
-// and nothing of ours. Screenshot + crop is best-effort: a failure degrades to
-// "no screenshot" rather than failing the capture, since the digest carries the
-// structure.
+// Capture the tab after the content script hides its overlay and before it
+// draws the status toast. Best-effort: failures degrade to a digest-only run.
 async function handleShoot(
   rect: CapturedPage['rect'],
   devicePixelRatio: number,
@@ -180,9 +171,7 @@ async function handleCaptured(
     return { ok: false, error: 'No capture in progress for this tab.' }
   }
   const { config } = pendingCapture
-  // The screenshot was taken in the preceding CAPTURE_SHOOT round trip, before
-  // the content script drew its toast. Reuse it; don't shoot again here or the
-  // toast lands in the grounding image.
+  // Reuse the screenshot taken during CAPTURE_SHOOT (before the toast was drawn).
   const screenshot = pendingCapture.shot ?? null
   pendingCapture = null
   void windowId
@@ -203,9 +192,8 @@ async function handleCaptured(
       },
     )
 
-    // Two-step screenshot path: upload to the URL create handed back, then
-    // dispatch. If create didn't hand back a URL (no screenshot), it already
-    // dispatched the worker itself.
+    // When a screenshot upload URL is returned, upload and dispatch explicitly;
+    // otherwise `traceRuns:create` already dispatched the worker.
     if (created.screenshotUploadUrl) {
       let storageId: string | undefined
       if (screenshot) {

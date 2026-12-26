@@ -1,21 +1,9 @@
-// Run view for a Figma import run.
+// Run view for a Figma import.
 //
-// Follows the same nav contract and body shape as the other run pages:
-// `AppShell chrome="detail"` + an Activity breadcrumb, the run card (identity,
-// phases, cancel while active, and a result line that turns into "Open
-// project" once frames have landed), then the activity log.
-//
-// The one thing this page owns that the others don't is the frame picker. A
-// Figma import is two worker invocations with the user in between: the first
-// enumerates the file's frames and stops at `awaiting_pick`; the user chooses;
-// `markFramesPicked` mints the project and re-queues the run, and the second
-// invocation rebuilds each picked frame as a canvas frame. The picker rides
-// `OutboundRunView`'s `afterStepper` slot so it sits below the run card rather
-// than pushing it off the top of the page.
-//
-// There is deliberately no refinement box. Each frame gets its own fresh agent
-// rather than one continuing conversation, so there is no thread to refine —
-// you refine by editing the frames it produced, on the canvas.
+// Two-stage flow: the first worker invocation enumerates frames and stops at
+// awaiting_pick; markFramesPicked mints the project and re-queues the run to
+// rebuild each picked frame. No refinement box is shown because each frame is
+// built by an independent agent loop rather than a continuing conversation.
 
 import { useEffect, useState, type ReactNode } from 'react';
 import { FigmaLogoIcon } from '@radix-ui/react-icons';
@@ -45,9 +33,6 @@ import { runWasCancelled } from '../../backend/lib/runCancel';
 
 type FigmaRun = RunOf<'figmaImport'>;
 
-// The same four steps as journey import, which has the same shape (survey →
-// user picks → build). Shared keys, Figma-specific labels — the precedent every
-// other run page follows.
 const ORDER = ['survey', 'pick', 'build', 'ready'];
 const LABELS: Record<string, string> = {
   survey: 'Read file',
@@ -56,8 +41,6 @@ const LABELS: Record<string, string> = {
   ready: 'Done',
 };
 
-// `ready` rather than journey's "refine or open" reading: an idle Figma run has
-// nothing further to do here.
 function phaseKeyFor(run: FigmaRun): string {
   if (runWasCancelled(run)) return run.projectId ? 'build' : 'survey';
   switch (run.status) {
@@ -74,7 +57,7 @@ function phaseKeyFor(run: FigmaRun): string {
     case 'failed':
       return whichFigmaPhaseFailed(run.currentPhase);
     case 'cancel_requested':
-      // A cancel before the project exists is still in the survey half.
+      // A cancel before the project exists happened during the survey phase.
       return run.projectId ? 'build' : 'survey';
     default:
       return 'survey';
@@ -89,9 +72,7 @@ export function FigmaImportRoute() {
   const run = useQuery(api.figmaImports.getById, { runId: rId });
   const turns = useQuery(api.figmaImports.listTurns, { runId: rId });
 
-  // Bounce when this server has no Figma app (backend/lib/figmaAccess.ts) rather
-  // than render a run page whose Cancel and pick actions the server will
-  // refuse.
+  // Redirect when this server has no Figma app configured (backend/lib/figmaAccess.ts).
   const navigate = useNavigate();
   const figmaAllowed = useFigmaAccess();
   useEffect(() => {
@@ -158,8 +139,7 @@ function RunDetail({
   const done = (run.status === 'idle' || run.status === 'done') && !cancelled;
   const building = run.status === 'building';
   const awaitingPick = run.status === 'awaiting_pick';
-  // NOT `awaiting_pick`: nothing is running then, and a live ribbon would run an
-  // elapsed timer and a pulsing dot while the run waits on the user.
+  // Exclude awaiting_pick so the live timer doesn't run while waiting on user input.
   const isLive =
     run.status === 'queued' ||
     run.status === 'surveying' ||
@@ -187,10 +167,8 @@ function RunDetail({
       </Button>
     ) : undefined;
 
-  // The project is minted at the pick step, before a single frame commits, so
-  // this can't key on `projectId` alone to mean "ready" — it would claim success
-  // the instant the build started. Status drives the framing; the link stays
-  // available throughout, because frames land live and watching is useful.
+  // The project is minted at pick time before any frames commit, so status (not projectId)
+  // determines completion.
   let cardStatus = runStatusFromPhases({
     phases,
     isLive,
@@ -206,7 +184,6 @@ function RunDetail({
           : (describeFigmaPhase(run.currentPhase) ?? 'Working…'),
   });
   let actions: ReactNode = undefined;
-  // The worker's own error, when the verdict in the status line is ours.
   let errorDetail = failed ? run.lastError : undefined;
   if (cancelled) {
     cardStatus = {
@@ -278,7 +255,6 @@ function RunDetail({
         awaitingPick ? (
           <FigmaFramePicker run={run} />
         ) : building && run.projectId ? (
-          // Reassurance while the agent works: frames land on the canvas live.
           <Notice
             tone="accent"
             icon="layers"
@@ -298,14 +274,10 @@ function RunDetail({
       onCancel={async () => {
         await cancel({ runId: run._id });
       }}
-      // No `refine`: see the file header.
     />
   );
 }
 
-// The whole-file frame picker: a grid of enumerated frames (thumbnail + name),
-// each selectable. Submit calls markFramesPicked, which mints one project and
-// re-queues the run for the build phase.
 function FigmaFramePicker({ run }: { run: FigmaRun }) {
   const markPicked = useMutation(api.figmaImports.markFramesPicked);
   const agentRoute = useCodingAgentRoute();
@@ -341,8 +313,7 @@ function FigmaFramePicker({ run }: { run: FigmaRun }) {
       if (handoff) await agentRoute.attach(run._id);
       await markPicked({ runId: run._id, frameNodeIds: [...picked] });
       if (handoff) await agentRoute.startAgent(run._id, 'figma_import', undefined, handoff.name);
-      // No navigation needed — the reactive getById query re-renders this route
-      // into the building phase as soon as the status flips.
+      // Reactive getById query transitions this route to the building phase once status flips.
     } catch (err) {
       handleError(err, 'Failed to start the build');
       setSubmitting(false);
@@ -398,9 +369,6 @@ function FigmaFramePicker({ run }: { run: FigmaRun }) {
           </>
         }
       >
-      {/* A selectable thumbnail grid. The library has no tile with a selected
-          border or a fixed-aspect image well, so the grid, the tile and its
-          preview stay hand-drawn here. */}
       <div
         style={{
           display: 'grid',

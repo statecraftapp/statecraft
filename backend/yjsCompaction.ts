@@ -24,31 +24,20 @@ import {
   type YjsMeta,
 } from './lib/yjsLog';
 
-// Re-exported so `scripts/check-yjs-log-guard.ts` and any future reader can take
-// the compaction policy from the module that implements it. They live in
-// `lib/yjsLog.ts` because `appendYjsRow` needs the trigger thresholds, and
-// importing them from here would make the two modules import each other.
+// Re-exported from `lib/yjsLog.ts` (which owns the constants to avoid a circular
+// import with `appendYjsRow`) so guards and callers can import policy from here.
 export { COMPACT_TARGET_ROWS, COMPACT_TRIGGER_ROWS, MAX_ROW_BYTES };
 
-/**
- * One merge per invocation: `Y.mergeUpdates` over a ~700 KB window is CPU-heavy,
- * and an aborted mutation rolls back the merge and its reschedule. Doing one
- * merge and rescheduling is slower in wall-clock time but completes reliably.
- */
+// One merge per run: `Y.mergeUpdates` on ~700 KB is CPU-heavy, and an aborted
+// mutation rolls back both the merge and its reschedule.
 const MERGES_PER_RUN = 1;
 
 type Window = { start: number; end: number };
 
 /**
- * The oldest run of >= 2 consecutive rows whose combined size fits in one row.
- *
- * Rows with no `byteLength` are treated as unmergeable rather than guessed at —
- * merging blind could produce a document Backend rejects, and the backfill gives
- * every row a size.
- *
- * If the head row is already at or over the cap it is skipped rather than
- * blocking: it is maximally compacted already, and a pure prefix-merge would
- * stall there forever.
+ * Oldest run of >= 2 consecutive rows whose combined size fits in `MAX_ROW_BYTES`.
+ * Rows without `byteLength` are skipped until backfilled, and rows already at or
+ * above the cap are skipped so prefix compaction doesn't stall.
  */
 export function findMergeWindow(metas: YjsMeta[]): Window | null {
   let i = 0;
@@ -73,20 +62,14 @@ export function findMergeWindow(metas: YjsMeta[]): Window | null {
 }
 
 /**
- * Compact one project, then reschedule itself while there is more to do.
- *
- * Returns a `saturated` flag: the log is over target but no window is mergeable,
- * which means every remaining row is at the size cap. That is a real condition
- * (32 x 700 KB is ~22 MB of compacted state), and it is reported rather than
- * looped on, because a project in that state cannot be hydrated in one pass.
+ * Compact one project and reschedule while over target.
+ * Returns `saturated: true` when over target with no mergeable window (all rows
+ * at cap), stopping the reschedule loop.
  */
 export const compactProject = internalMutation({
   args: { projectId: v.id('projects') },
   handler: async (ctx, { projectId }) => {
-    // Metadata only — ~150 bytes a row since the bytes moved to
-    // `yjsUpdateBodies`. Reading the whole log to plan a merge is only
-    // affordable because of that split, which is why the two changes belong
-    // together.
+    // Metadata rows are ~150 bytes each (bytes live in `yjsUpdateBodies`).
     let metas = await readYjsMetasForProject(ctx, projectId);
     if (metas.length <= COMPACT_TARGET_ROWS) {
       return { merged: 0, rows: metas.length, saturated: false, done: true };
@@ -103,17 +86,13 @@ export const compactProject = internalMutation({
       const updates: Uint8Array[] = [];
       for (const m of slice) {
         const bytes = await readYjsBodyById(ctx, m._id);
-        // A row whose body is missing cannot be merged, and merging around it
-        // would silently drop its content. Abandon this window; the next pass
-        // steps past it.
+        // Abort this window if a body is missing so we don't drop its content.
         if (!bytes) return { merged, rows: metas.length, saturated: false, done: false };
         updates.push(new Uint8Array(bytes));
       }
 
       const mergedBytes = Y.mergeUpdates(updates);
-      // A merge only dedups and garbage-collects, so the output is never larger
-      // than the inputs. Assert rather than assume, since exceeding the
-      // document cap here would fail the whole mutation.
+      // Guard against exceeding the row cap even though merge normally shrinks.
       if (mergedBytes.byteLength > MAX_ROW_BYTES) {
         return { merged, rows: metas.length, saturated: true, done: true };
       }
@@ -130,9 +109,7 @@ export const compactProject = internalMutation({
       await ctx.db.patch(keep._id, {
         byteLength: buffer.byteLength,
         kind: 'snapshot',
-        // Not the merging identity's own id: `useProjectYDoc` skips rows whose
-        // `clientId` matches the tab's own as self-echo, and a merged row must
-        // never be skipped by anyone. A sentinel no client uses can't collide.
+        // Use a sentinel `clientId` so `useProjectYDoc` never skips the merged row as self-echo.
         clientId: COMPACTED,
       });
 
@@ -159,10 +136,8 @@ export const compactProject = internalMutation({
 });
 
 /**
- * Compact every project whose log is over the trigger, oldest page first.
- *
- * The backstop for the sampled append-time trigger: a project that stopped being
- * edited just under the sample rate would otherwise sit over target forever.
+ * Sweep all projects over the compaction trigger, catching projects that
+ * stopped receiving edits before the sampled append-time trigger fired.
  */
 export const sweepAll = internalMutation({
   args: { cursor: v.optional(v.string()) },

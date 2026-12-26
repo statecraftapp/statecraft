@@ -1,19 +1,6 @@
-// Design-system YAML validator, Phase 2.5.
-//
-// A duplicate of the parsing path in src/adapters/yamlSchema.ts. The worker's
-// tsconfig restricts `include` to its own src/, so reaching across the repo for
-// the original would mean widening the import surface. The risk of duplication
-// is acceptable: divergence between the two validators means the worker either
-// over- or under-rejects, but the editor's validator runs again on the
-// resulting designSystems row, so any silent gap surfaces when the user
-// inspects the published row.
-//
-// Sync rule: keep this file in lock-step with src/adapters/yamlSchema.ts, which
-// is now schema-only. The starter-template emitters it used to carry were
-// deleted when the editor stopped offering a hand-authoring form, leaving
-// `daemon/core/src/design_system_templates.rs` (behind `statecraft
-// design-system create`) as the sole set. Templates are an authoring concern
-// rather than a validation one, so nothing here mirrors them.
+// Design-system YAML validator.
+// Mirrors src/adapters/yamlSchema.ts (the worker tsconfig only includes its own src/).
+// Keep this file in sync with src/adapters/yamlSchema.ts.
 
 import { z } from 'zod';
 import YAML from 'yaml';
@@ -162,13 +149,8 @@ const StyleCacheZ = z
   ])
   .default({ kind: 'none' });
 
-// Mirror of `HOST_PEERS[*].locked` in `src/adapters/hostPeers.ts`, which this
-// package cannot import. It had drifted to four entries — no routers, no Vue,
-// exact-match only — so the agent could propose a peer this validator accepted
-// and `load_manifest` then refused, spending a build to learn it. Prefixes are
-// matched as prefixes for the reason `hostPeers.ts` gives: `react/jsx-runtime`
-// is unlocked in its own right and must not become a second React through the
-// `react/` key.
+// Mirrors HOST_PEERS[*].locked in src/adapters/hostPeers.ts (cannot be imported here).
+// Prefix matches prevent overriding subpaths like react/jsx-runtime via a react/ key.
 const LOCKED_PEER_SPECIFIERS = [
   'react',
   'react-dom',
@@ -182,7 +164,7 @@ const LOCKED_PEER_SPECIFIERS = [
   'next/navigation',
   'next/router',
   'vue',
-  // Locked since issue #280 — it moves in lockstep with `vueVersion`.
+  // Moves in lockstep with vueVersion.
   '@vue/shared',
   '@vue/runtime-core',
   '@vue/runtime-dom',
@@ -237,8 +219,7 @@ function splitPackageSubpath(npm: string): { pkg: string; subpath?: string } {
 const DepsZ = z.record(z.string().min(1), z.string().min(1));
 const ExternalsZ = z.array(z.string().min(1));
 
-// Canonical output-shape contract for the source transform below; the runtime
-// schema object is intentionally consumed only via `z.infer<typeof SourceZ>`.
+// Output shape for SourceInputZ.transform; referenced only via z.infer<typeof SourceZ>.
 // eslint-disable-next-line @typescript-eslint/no-unused-vars
 const SourceZ = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('none') }),
@@ -362,27 +343,20 @@ const AssetZ = z.object({
 });
 
 const BuildZ = z.object({
-  // Optional because `entrySource` can supply it inline; the daemon enforces
-  // that exactly one is present.
+  // Mutually exclusive with entrySource; enforced by the daemon.
   entry: z.string().min(1).optional(),
   entrySource: z.string().min(1).optional(),
   framework: z.union([z.literal('react'), z.literal('vue')]),
   frame: z.string().min(1).optional(),
-  // Inline frame wrapper source; mirror of BuildZ in
-  // src/adapters/yamlSchema.ts. Mutually exclusive with `frame`, enforced by
-  // the daemon rather than the schema.
+  // Inline frame wrapper source; mutually exclusive with frame (enforced by the daemon).
   frameSource: z.string().min(1).optional(),
   frameLanguage: z
     .union([z.literal('tsx'), z.literal('jsx'), z.literal('vue')])
     .optional(),
-  // Vue app-install hook; mirror of BuildZ in src/adapters/yamlSchema.ts.
-  // Mutually exclusive with each other, enforced by the daemon.
+  // Vue app-install hooks; mutually exclusive (enforced by the daemon).
   frameInstall: z.string().min(1).optional(),
   frameInstallSource: z.string().min(1).optional(),
-  // Extra Vite plugins; mirror of BuildZ in src/adapters/yamlSchema.ts.
-  // These were missing from both mirrors until 2026-09-02. The objects are
-  // non-strict, so the key was silently stripped rather than rejected, which
-  // is the failure mode the mirrors exist to prevent.
+  // Extra Vite plugins; mirrors BuildZ in src/adapters/yamlSchema.ts.
   plugins: z.string().min(1).optional(),
   pluginsSource: z.string().min(1).optional(),
   extraPackages: z.record(z.string().min(1), z.string().min(1)).optional(),
@@ -390,7 +364,6 @@ const BuildZ = z.object({
 
 const DesignSystemYamlZ = z.object({
   name: z.string().min(1).optional(),
-  // System-level design docs (Markdown); mirror of `src/adapters/yamlSchema.ts`.
   docs: z.string().optional(),
   source: SourceInputZ,
   scope: z.array(z.string().min(1)).default([]),
@@ -410,8 +383,7 @@ const DesignSystemYamlZ = z.object({
   tokens: TokensZ,
   components: z.array(ComponentZ).default([]),
   fallbackProps: z.array(PropSchemaZ).default([]),
-  // Text-style presets. Must mirror `src/adapters/yamlSchema.ts`'s
-  // `typography` field exactly (the two schemas are kept in lock-step).
+  // Text-style presets; mirrors src/adapters/yamlSchema.ts.
   typography: z
     .array(
       z.object({

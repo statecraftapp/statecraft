@@ -20,15 +20,8 @@ export const ping = mutation({
   handler: async (ctx, { projectId, sessionId }) => {
     const userId = await auth.getUserId(ctx);
     if (!userId) throwAppError('UNAUTHENTICATED', { action: 'sign-in' });
-    // Best-effort: drop the ping silently when over budget rather than throw.
-    // A user pinging from many tabs + the daemon shares one per-user bucket,
-    // and throwing on a fire-and-forget caller only spams the deployment logs.
-    // Presence re-pings within seconds, so an occasional drop self-heals.
     const project = await getLiveProject(ctx, projectId);
-    // Best-effort presence ping: if the project is gone (e.g. a stale client
-    // tab still pinging a deleted project), silently no-op rather than throw.
-    // Mirrors the graceful empty-return in `forProject`/`daemonsForProject`;
-    // throwing here only spammed the logs since the caller is fire-and-forget.
+    // Fire-and-forget ping: no-op if the project was deleted instead of throwing.
     if (!project) return;
     await requireMembership(ctx, project.workspaceId);
 
@@ -69,10 +62,8 @@ export const leave = mutation({
 });
 
 /**
- * Workspace-scoped daemon ping. Used by the daemon's WorkspaceSyncEngine so
- * the workspace "Synced" indicator can light up on workspace-only surfaces
- * (Design Systems page) even when the workspace has zero projects to ping
- * against.
+ * Workspace-scoped daemon ping for the "Synced" indicator on workspace-only
+ * pages (e.g. Design Systems) when the workspace has no projects.
  */
 export const pingWorkspace = mutation({
   args: {
@@ -104,10 +95,7 @@ export const pingWorkspace = mutation({
   },
 });
 
-/**
- * Returns just the active session ids — the tiniest payload that still
- * lets clients reactively decide whether collaborators are present.
- */
+/** Active session ids for checking whether collaborators are present. */
 export const forProject = query({
   args: { projectId: v.id('projects') },
   handler: async (ctx, { projectId }) => {
@@ -127,13 +115,9 @@ export const forProject = query({
   },
 });
 
-/**
- * Richer query for the "Synced" indicator: returns daemon sessions (by
- * sessionId prefix) joined with user name/email for the hover tooltip.
- * Bandwidth cost is one row per active daemon, which is small.
- */
 const DAEMON_PREFIX = 'statecraft-daemon:';
 
+/** Active daemon sessions joined with user info for the "Synced" indicator tooltip. */
 export const daemonsForProject = query({
   args: { projectId: v.id('projects') },
   handler: async (ctx, { projectId }) => {
@@ -169,11 +153,8 @@ export const daemonsForProject = query({
 });
 
 /**
- * Workspace-level "Synced" indicator. Unions two presence signals deduped by
- * sessionId: (a) per-project daemon pings — the original signal, covers any
- * workspace with ≥1 project; (b) workspace-scoped daemon pings written by
- * the daemon's WorkspaceSyncEngine — needed for workspace-only surfaces
- * (Design Systems page) when the workspace has zero projects.
+ * Active daemon sessions for a workspace, unioning per-project pings and
+ * workspace-scoped pings (for workspaces with no projects), deduped by sessionId.
  */
 export const daemonsForWorkspace = query({
   args: { workspaceId: v.id('workspaces') },
