@@ -457,11 +457,22 @@ export function isPrivateHost(host: string): boolean {
     if (allZeroExceptLast && (g[7] === 0 || g[7] === 1)) return true; // :: and ::1
     if ((g[0] & 0xfe00) === 0xfc00) return true; // ULA fc00::/7
     if ((g[0] & 0xffc0) === 0xfe80) return true; // link-local fe80::/10
+    if ((g[0] & 0xffc0) === 0xfec0) return true; // deprecated site-local fec0::/10
+    if ((g[0] & 0xff00) === 0xff00) return true; // multicast ff00::/8
 
     const embeddedV4 = () => `${g[6] >> 8}.${g[6] & 0xff}.${g[7] >> 8}.${g[7] & 0xff}`;
     // IPv4-mapped ::ffff:a.b.c.d (::ffff:0:0/96) and IPv4-compatible ::a.b.c.d.
     if (g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0 && g[4] === 0) {
       if (g[5] === 0xffff || g[5] === 0) return isPrivateHost(embeddedV4());
+    }
+    // RFC 2765 IPv4-translated ::ffff:0:a.b.c.d (::ffff:0:0:0/96).
+    if (g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0 && g[4] === 0xffff && g[5] === 0) {
+      return isPrivateHost(embeddedV4());
+    }
+    // 6to4 2002::/16 (embeds IPv4 in groups 1 and 2).
+    if (g[0] === 0x2002) {
+      const v4From6to4 = `${g[1] >> 8}.${g[1] & 0xff}.${g[2] >> 8}.${g[2] & 0xff}`;
+      return isPrivateHost(v4From6to4);
     }
     // NAT64 well-known prefix 64:ff9b::/96 (and 64:ff9b:1::/48 local-use).
     if (g[0] === 0x0064 && g[1] === 0xff9b) return isPrivateHost(embeddedV4());
@@ -492,6 +503,13 @@ export function isMetadataHost(host: string): boolean {
     const embeddedV4 = `${g[6] >> 8}.${g[6] & 0xff}.${g[7] >> 8}.${g[7] & 0xff}`;
     if (g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0 && g[4] === 0 && (g[5] === 0xffff || g[5] === 0)) {
       return isMetadataHost(embeddedV4);
+    }
+    if (g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0 && g[4] === 0xffff && g[5] === 0) {
+      return isMetadataHost(embeddedV4);
+    }
+    if (g[0] === 0x2002) {
+      const v4From6to4 = `${g[1] >> 8}.${g[1] & 0xff}.${g[2] >> 8}.${g[2] & 0xff}`;
+      return isMetadataHost(v4From6to4);
     }
     if (g[0] === 0x0064 && g[1] === 0xff9b) return isMetadataHost(embeddedV4);
   }

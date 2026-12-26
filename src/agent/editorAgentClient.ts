@@ -108,10 +108,10 @@ async function runTurn(
 
   if (!res.ok || !res.body) {
     let detail = '';
-    let parsed: { error?: string; action?: string } | null = null;
+    let parsed: { error?: string; detail?: string; action?: string } | null = null;
     try {
       parsed = await res.json();
-      detail = parsed?.error ?? '';
+      detail = [parsed?.error, parsed?.detail].filter(Boolean).join(': ');
     } catch {
       /* non-JSON */
     }
@@ -212,27 +212,46 @@ async function runTurn(
     }
   };
 
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    buffer += decoder.decode(value, { stream: true });
-    let nl: number;
-    while ((nl = buffer.indexOf('\n')) >= 0) {
-      const line = buffer.slice(0, nl).trim();
-      buffer = buffer.slice(nl + 1);
-      if (!line.startsWith('data:')) continue;
-      const payload = line.slice(5).trim();
-      if (!payload || payload === '[DONE]') continue;
-      try {
-        handleEvent(JSON.parse(payload));
-      } catch (err) {
-        if (err instanceof ProxyError) throw err;
-        // Ignore non-JSON keepalive lines.
+  const processLine = (rawLine: string) => {
+    const line = rawLine.trim();
+    if (!line.startsWith('data:')) return;
+    const payload = line.slice(5).trim();
+    if (!payload || payload === '[DONE]') return;
+    try {
+      handleEvent(JSON.parse(payload));
+    } catch (err) {
+      if (err instanceof ProxyError) throw err;
+      // Ignore non-JSON keepalive lines.
+    }
+  };
+
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      let nl: number;
+      while ((nl = buffer.indexOf('\n')) >= 0) {
+        processLine(buffer.slice(0, nl));
+        buffer = buffer.slice(nl + 1);
       }
     }
+    buffer += decoder.decode();
+    if (buffer.trim()) {
+      processLine(buffer);
+    }
+  } catch (err) {
+    await reader.cancel().catch(() => {});
+    throw err;
+  } finally {
+    reader.releaseLock();
   }
   flushTextOrThinking();
-  const resolvedModel = res.headers.get('x-statecraft-model')?.trim() || undefined;
+  const resolvedProvider = res.headers.get('x-statecraft-provider')?.trim() || undefined;
+  const resolvedModel =
+    !resolvedProvider || resolvedProvider === 'anthropic'
+      ? res.headers.get('x-statecraft-model')?.trim() || undefined
+      : undefined;
   return { blocks: finished, stopReason, resolvedModel };
 }
 

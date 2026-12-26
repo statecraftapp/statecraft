@@ -40,6 +40,14 @@ export function AnthropicKeyPanel() {
     }
   };
 
+  if (keyInfo === undefined) {
+    return (
+      <Text as="p" size="sm" tone="secondary">
+        Loading provider configuration…
+      </Text>
+    );
+  }
+
   return (
     <Stack gap={3}>
       {serverLlm ? (

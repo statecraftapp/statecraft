@@ -83,20 +83,29 @@ export function LlmKeyForm({
   const providers: UiLlmProvider[] = allowPrivateBaseUrl
     ? ['anthropic', 'openai', 'gemini', 'openrouter', 'ollama', 'custom']
     : ['anthropic', 'openai', 'gemini', 'openrouter', 'custom'];
-  const provider: UiLlmProvider = providers.includes(selectedProvider)
-    ? selectedProvider
-    : 'anthropic';
+  const providerFallback = !providers.includes(selectedProvider);
+  const provider: UiLlmProvider = providerFallback ? 'anthropic' : selectedProvider;
   const meta = PROVIDER_DEFAULTS[provider];
 
-  const trimmedKey = apiKey.trim();
-  const trimmedModel = model.trim();
-  const trimmedBaseUrl = baseUrl.trim();
+  const effectiveKey = providerFallback ? '' : apiKey;
+  const effectiveModel = providerFallback ? '' : model;
+  const effectiveBaseUrl = providerFallback ? '' : baseUrl;
+
+  const trimmedKey = effectiveKey.trim();
+  const trimmedModel = effectiveModel.trim();
+  const trimmedBaseUrl = effectiveBaseUrl.trim();
 
   const keyValid = !meta.requiresApiKey
     ? true
     : provider === 'anthropic'
       ? trimmedKey.startsWith('sk-ant-') && trimmedKey.length >= 20
       : trimmedKey.length >= 10;
+  const keyError =
+    meta.requiresApiKey && trimmedKey.length > 0 && !keyValid
+      ? provider === 'anthropic'
+        ? 'Anthropic keys start with sk-ant- (at least 20 characters).'
+        : 'Enter a valid API key (at least 10 characters).'
+      : undefined;
   const modelValid = !meta.requiresModel || trimmedModel.length > 0;
   const baseUrlValid = provider !== 'custom' || trimmedBaseUrl.length > 0;
   const canSubmit = !busy && keyValid && modelValid && baseUrlValid;
@@ -144,7 +153,6 @@ export function LlmKeyForm({
                 setBaseUrl('');
                 clearError();
               }}
-              aria-label="LLM provider"
             >
               {providers.map((p) => (
                 <option key={p} value={p}>
@@ -159,15 +167,18 @@ export function LlmKeyForm({
           <Field
             label={meta.requiresApiKey ? 'API key' : 'API key (optional)'}
             labelStyle="sentence"
+            error={keyError}
           >
             <Input
               type="password"
-              value={apiKey}
-              onChange={(e) => setApiKey(e.target.value)}
+              value={effectiveKey}
+              onChange={(e) => {
+                if (providerFallback) setProvider('anthropic');
+                setApiKey(e.target.value);
+              }}
               onKeyDown={onEnter}
               placeholder={meta.keyPlaceholder}
               autoComplete="off"
-              aria-label={`${LLM_PROVIDER_LABELS[provider]} API key`}
             />
           </Field>
         </Stack>
@@ -182,12 +193,14 @@ export function LlmKeyForm({
             >
               <Input
                 type="url"
-                value={baseUrl}
-                onChange={(e) => setBaseUrl(e.target.value)}
+                value={effectiveBaseUrl}
+                onChange={(e) => {
+                  if (providerFallback) setProvider('anthropic');
+                  setBaseUrl(e.target.value);
+                }}
                 onKeyDown={onEnter}
                 placeholder={meta.baseUrlPlaceholder}
                 autoComplete="off"
-                aria-label="LLM base URL"
               />
             </Field>
           </Stack>
@@ -200,12 +213,14 @@ export function LlmKeyForm({
           >
             <Input
               type="text"
-              value={model}
-              onChange={(e) => setModel(e.target.value)}
+              value={effectiveModel}
+              onChange={(e) => {
+                if (providerFallback) setProvider('anthropic');
+                setModel(e.target.value);
+              }}
               onKeyDown={onEnter}
               placeholder={meta.modelPlaceholder}
               autoComplete="off"
-              aria-label="LLM model"
             />
           </Field>
         </Stack>

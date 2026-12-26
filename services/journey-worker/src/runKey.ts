@@ -4,7 +4,11 @@
 // the shared provider credentials and user BYO configs, and hands out the
 // resolved config run by run over the run's own service token.
 
-import type { ResolvedLlmConfig } from '../../../backend/lib/llmProvider.js';
+import {
+  LLM_PROVIDER_REGISTRY,
+  normalizeBaseUrl,
+  type ResolvedLlmConfig,
+} from '../../../backend/lib/llmProvider.js';
 import type { BackendClientWrapper } from './backendClient.js';
 import { describeError } from './errors.js';
 
@@ -24,18 +28,18 @@ export async function fetchRunKey(
     try {
       const res = await client.getAnthropicKeyForRun(runToken, runId);
       const provider = res.provider ?? 'anthropic';
+      const preset = LLM_PROVIDER_REGISTRY[provider];
       return {
         provider,
         apiKey: res.apiKey ?? '',
-        baseUrl: res.baseUrl ?? 'https://api.anthropic.com',
-        model: res.model ?? '',
+        baseUrl: normalizeBaseUrl(res.baseUrl || preset.defaultBaseUrl),
+        model: res.model ?? preset.defaultModel,
         explicitModel: res.explicitModel ?? false,
-        requiresApiKey: res.requiresApiKey ?? true,
-        configured: res.configured ?? Boolean(res.apiKey),
+        requiresApiKey: res.requiresApiKey ?? preset.requiresApiKey,
+        configured: res.configured ?? (!preset.requiresApiKey || Boolean(res.apiKey)),
         byoKey: res.byoKey,
         userSuppliedBaseUrl:
-          res.userSuppliedBaseUrl ??
-          Boolean(res.byoKey && (provider === 'ollama' || provider === 'custom')),
+          res.userSuppliedBaseUrl ?? Boolean(res.byoKey && preset.allowsCustomBaseUrlInByo),
       };
     } catch (err) {
       lastError = err;

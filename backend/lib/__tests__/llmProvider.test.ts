@@ -2,20 +2,22 @@ import assert from 'node:assert/strict';
 import http from 'node:http';
 import { describe, it } from 'node:test';
 import {
+  isLlmProviderName,
   resolveServerLlmConfig,
   resolveUserByoLlmConfig,
   serverLlmSummaryFromEnv,
   validateByoLlmInput,
 } from '../llmProvider';
 import {
+  readSseLines,
   sanitizeLlmErrorText,
   sanitizeSchemaForGemini,
   stripUnsignedThinkingBlocks,
   translateAnthropicRequestToOpenAI,
   translateOpenAISseToAnthropicEvents,
 } from '../llmTranslation';
-import { ssrfSafeFetch } from '../llmFetch';
-import { checkLlmBaseUrlForSsrf } from '../ssrfGuard';
+import { readBoundedText, ssrfSafeFetch } from '../llmFetch';
+import { checkLlmBaseUrlForSsrf, isMetadataHost, isPrivateHost } from '../ssrfGuard';
 
 describe('backend/lib/llmProvider', () => {
   it('auto-detects gemini and custom server providers', () => {
@@ -368,4 +370,134 @@ describe('backend/lib/llmFetch ssrfSafeFetch', () => {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
   });
+
+  it('rejects plain http:// to synthetic private hostnames that resolve to a public IP', async () => {
+    await assert.rejects(
+      () =>
+        ssrfSafeFetch(
+          'http://spoof.local:11434/v1/chat/completions',
+          { method: 'POST', body: '{}' },
+          { allowPrivate: true },
+          async () => [{ address: '93.184.216.34', family: 4 }],
+        ),
+      /plain HTTP is not allowed/,
+    );
+  });
+
+  it('truncates readBoundedText at maxBytes', async () => {
+    const res = new Response('abcdefghij');
+    const text = await readBoundedText(res, 4);
+    assert.equal(text, 'abcd');
+  });
 });
+
+describe('regression fixes for provider validation, schema sanitization, SSE, and IPv6 SSRF', () => {
+  it('rejects prototype-chain provider names and control characters in apiKey', () => {
+    assert.equal(isLlmProviderName('constructor'), false);
+    assert.equal(isLlmProviderName('__proto__'), false);
+    assert.equal(isLlmProviderName('toString'), false);
+
+    const protoCheck = validateByoLlmInput({ provider: 'constructor' }, {});
+    assert.equal(protoCheck.ok, false);
+    if (!protoCheck.ok) assert.equal(protoCheck.hint, 'unsupported-provider');
+
+    const crlfCheck = validateByoLlmInput(
+      { provider: 'openai', apiKey: 'sk-valid12345\r\nX-Injected: 1' },
+      {},
+    );
+    assert.equal(crlfCheck.ok, false);
+    if (!crlfCheck.ok) assert.equal(crlfCheck.hint, 'wrong-shape');
+  });
+
+  it('merges same-type enum and object unions and normalizes array types in sanitizeSchemaForGemini', () => {
+    const schema = sanitizeSchemaForGemini({
+      type: 'object',
+      properties: {
+        align: { anyOf: [{ const: 'left' }, { const: 'right' }] },
+        nullableStr: { type: ['string', 'null'] },
+        onlyNull: { anyOf: [{ type: 'null' }] },
+        variant: {
+          oneOf: [
+            { type: 'object', properties: { a: { type: 'string' } } },
+            { type: 'object', properties: { b: { type: 'number' } } },
+          ],
+        },
+      },
+    }) as Record<string, unknown>;
+    const props = schema.properties as Record<string, Record<string, unknown>>;
+    assert.equal(props.align.type, 'string');
+    assert.deepEqual(props.align.enum, ['left', 'right']);
+    assert.equal(props.nullableStr.type, 'string');
+    assert.equal('anyOf' in props.onlyNull, false);
+    assert.equal(props.variant.type, 'object');
+    assert.deepEqual(Object.keys(props.variant.properties as Record<string, unknown>).sort(), ['a', 'b']);
+  });
+
+  it('handles indexless parallel tool_calls, multi-line SSE data, and empty reasoning_content fallback', async () => {
+    async function* lines() {
+      yield 'data: {"choices":[{"delta":{"reasoning_content":"","reasoning":"step 1"}}]}';
+      yield 'data: {"choices":[{"delta":{"tool_calls":[{"id":"c1","function":{"name":"a","arguments":"{\\"x\\":1}"}}]}}]}';
+      yield 'data: {"choices":[{"delta":{"tool_calls":[{"id":"c2","function":{"name":"b","arguments":"{\\"y\\":2}"}}]}}]}';
+      yield 'data: {"choices":[';
+      yield 'data: {"finish_reason":"tool_calls"}]}';
+      yield '';
+      yield 'data: [DONE]';
+    }
+    const events: Array<Record<string, unknown>> = [];
+    for await (const ev of translateOpenAISseToAnthropicEvents(lines(), 'test-model')) {
+      events.push(ev);
+    }
+    const thinking = events.find(
+      (e) => e.type === 'content_block_delta' && (e.delta as Record<string, unknown>)?.type === 'thinking_delta',
+    );
+    assert.equal((thinking?.delta as Record<string, unknown>)?.thinking, 'step 1');
+
+    const toolStarts = events.filter(
+      (e) =>
+        e.type === 'content_block_start' &&
+        (e.content_block as Record<string, unknown>)?.type === 'tool_use',
+    );
+    assert.equal(toolStarts.length, 2);
+    assert.equal((toolStarts[0].content_block as Record<string, unknown>).name, 'a');
+    assert.equal((toolStarts[1].content_block as Record<string, unknown>).name, 'b');
+  });
+
+  it('cancels upstream stream on early readSseLines exit and enforces maxLineChars', async () => {
+    let cancelled = false;
+    const stream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        controller.enqueue(new TextEncoder().encode('data: line1\ndata: line2\n'));
+      },
+      cancel() {
+        cancelled = true;
+      },
+    });
+    for await (const line of readSseLines(stream)) {
+      assert.equal(line, 'data: line1');
+      break;
+    }
+    assert.equal(cancelled, true);
+
+    const hugeStream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode('x'.repeat(200)));
+        controller.close();
+      },
+    });
+    await assert.rejects(async () => {
+      for await (const _line of readSseLines(hugeStream, 50)) {
+        // should throw before yielding
+      }
+    }, /maximum length/);
+  });
+
+  it('blocks IPv6 multicast, site-local, RFC 2765 IPv4-translated, and 6to4 private/metadata addresses', () => {
+    assert.equal(isPrivateHost('ff02::1'), true);
+    assert.equal(isPrivateHost('fec0::1'), true);
+    assert.equal(isPrivateHost('::ffff:0:127.0.0.1'), true);
+    assert.equal(isPrivateHost('2002:0a00:0001::1'), true);
+    assert.equal(isMetadataHost('::ffff:0:169.254.169.254'), true);
+    assert.equal(isMetadataHost('2002:a9fe:a9fe::1'), true);
+  });
+});
+

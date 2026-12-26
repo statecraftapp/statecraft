@@ -37,9 +37,16 @@ export async function resolveWorkerAnthropicModel(
   if (llm.explicitModel && llm.model) {
     return llm.model;
   }
-  const explicitModel = process.env.LLM_MODEL?.trim();
-  if (explicitModel) {
-    return explicitModel;
+  if (!llm.byoKey) {
+    const explicitModel = configuredAnthropicModelFrom({
+      ANTHROPIC_MODEL: process.env.LLM_MODEL ?? process.env.ANTHROPIC_MODEL,
+    });
+    if (explicitModel) {
+      return explicitModel;
+    }
   }
-  return resolveAnthropicModel({ apiKey: llm.apiKey, env: process.env });
+  return resolveAnthropicModel({
+    apiKey: llm.apiKey,
+    env: llm.byoKey ? {} : process.env,
+  });
 }

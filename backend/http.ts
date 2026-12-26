@@ -859,7 +859,7 @@ http.route({
     }
 
     if (llm.provider === 'anthropic') {
-      const operatorEnv = { ANTHROPIC_MODEL: process.env.ANTHROPIC_MODEL };
+      const operatorEnv = llm.byoKey ? {} : { ANTHROPIC_MODEL: process.env.ANTHROPIC_MODEL };
       const model = llm.explicitModel
         ? llm.model
         : configuredAnthropicModelFrom(operatorEnv) ??
@@ -867,6 +867,11 @@ http.route({
           (await resolveAnthropicModel({ apiKey: llm.apiKey, env: operatorEnv }));
       const messages = stripUnsignedThinkingBlocks(body.messages as AnthropicMessageParam[]);
       const baseUrl = llm.baseUrl || LLM_PROVIDER_REGISTRY.anthropic.defaultBaseUrl;
+      const configuredMaxTokens = Number(process.env.LLM_MAX_TOKENS);
+      const maxTokens =
+        Number.isInteger(configuredMaxTokens) && configuredMaxTokens > 0
+          ? configuredMaxTokens
+          : EDITOR_CHAT_MAX_TOKENS;
 
       let upstream: Response;
       try {
@@ -879,7 +884,7 @@ http.route({
           },
           body: JSON.stringify({
             model,
-            max_tokens: EDITOR_CHAT_MAX_TOKENS,
+            max_tokens: maxTokens,
             // Explicit `summarized` so Opus 5 doesn't default to `omitted` (empty
             // thinking blocks in the UI). Matches worker loops; `editorAgentClient.ts`
             // echoes signed thinking blocks back across turns.
@@ -908,7 +913,11 @@ http.route({
 
       if (!upstream.ok || !upstream.body) {
         const text = await readBoundedText(upstream).catch(() => '');
-        return jsonResponse(upstream.status === 401 ? 502 : upstream.status, {
+        const status =
+          !upstream.ok && upstream.status >= 400 && upstream.status !== 401
+            ? upstream.status
+            : 502;
+        return jsonResponse(status, {
           error: `Anthropic error (${upstream.status})`,
           detail: sanitizeLlmErrorText(text, 500, llm.apiKey),
         });
@@ -944,12 +953,23 @@ http.route({
       stream: true,
     });
 
+    const upstreamController = new AbortController();
+    const onReqAbort = () => upstreamController.abort();
+    if (req.signal.aborted) {
+      upstreamController.abort();
+    } else {
+      req.signal.addEventListener('abort', onReqAbort, { once: true });
+    }
+    const cleanupAbort = () => {
+      req.signal.removeEventListener('abort', onReqAbort);
+    };
+
     const endpoint = `${llm.baseUrl}/chat/completions`;
     const reqInit = {
       method: 'POST',
       headers: buildProviderHeaders({ provider: llm.provider, apiKey: llm.apiKey }),
       body: JSON.stringify(openAiBody),
-      signal: req.signal,
+      signal: upstreamController.signal,
     };
 
     let upstream: Response;
@@ -960,15 +980,21 @@ http.route({
           })
         : await fetch(endpoint, { ...reqInit, redirect: 'error' });
     } catch (err) {
+      cleanupAbort();
       return jsonResponse(502, {
         error: `Upstream request failed: ${sanitizeLlmErrorText(err instanceof Error ? err.message : String(err), 500, llm.apiKey)}`,
       });
     }
 
     if (!upstream.ok || !upstream.body) {
+      cleanupAbort();
       const text = await readBoundedText(upstream).catch(() => '');
       const label = LLM_PROVIDER_REGISTRY[llm.provider].label;
-      return jsonResponse(upstream.status === 401 ? 502 : upstream.status, {
+      const status =
+        !upstream.ok && upstream.status >= 400 && upstream.status !== 401
+          ? upstream.status
+          : 502;
+      return jsonResponse(status, {
         error: `${label} error (${upstream.status})`,
         detail: sanitizeLlmErrorText(text, 500, llm.apiKey),
       });
@@ -988,7 +1014,7 @@ http.route({
           }
           controller.close();
         } catch (err) {
-          if (!req.signal.aborted) {
+          if (!upstreamController.signal.aborted) {
             const ev = {
               type: 'error',
               error: {
@@ -1011,10 +1037,13 @@ http.route({
           } catch {
             /* already closed */
           }
+        } finally {
+          cleanupAbort();
         }
       },
-      async cancel() {
-        await upstreamBody.cancel().catch(() => {});
+      cancel() {
+        upstreamController.abort();
+        cleanupAbort();
       },
     });
 
@@ -1030,7 +1059,14 @@ http.route({
       }),
     );
     };
-    const out = await respond();
+    let out: Response;
+    try {
+      out = await respond();
+    } catch (err) {
+      out = jsonResponse(500, {
+        error: sanitizeLlmErrorText(err instanceof Error ? err.message : String(err), 500),
+      });
+    }
     for (const [k, v] of Object.entries(cors)) out.headers.set(k, v);
     return out;
   }),

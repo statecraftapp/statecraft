@@ -97,17 +97,33 @@ function createOpenAICompatibleAnthropicAdapter(config: ResolvedLlmConfig): Anth
     });
 
     const endpoint = `${config.baseUrl}/chat/completions`;
+    const headersTimeoutMs = config.provider === 'ollama' ? 120_000 : 60_000;
     const reqInit = {
       method: 'POST',
       headers: buildProviderHeaders({ provider: config.provider, apiKey: config.apiKey }),
       body: JSON.stringify(body),
     };
 
-    const res = config.userSuppliedBaseUrl
-      ? await ssrfSafeFetch(endpoint, reqInit, {
-          allowPrivate: privateHostsAllowed(process.env),
-        })
-      : await fetch(endpoint, { ...reqInit, redirect: 'error' });
+    let res: Response;
+    if (config.userSuppliedBaseUrl) {
+      res = await ssrfSafeFetch(
+        endpoint,
+        { ...reqInit, headersTimeoutMs },
+        { allowPrivate: privateHostsAllowed(process.env) },
+      );
+    } else {
+      const controller = new AbortController();
+      const timer = setTimeout(() => {
+        controller.abort(
+          new Error(`LLM request timed out after ${headersTimeoutMs}ms waiting for response headers.`),
+        );
+      }, headersTimeoutMs);
+      try {
+        res = await fetch(endpoint, { ...reqInit, signal: controller.signal, redirect: 'error' });
+      } finally {
+        clearTimeout(timer);
+      }
+    }
 
     if (!res.ok) {
       const errText = await readBoundedText(res).catch(() => '');
@@ -136,7 +152,7 @@ function createOpenAICompatibleAnthropicAdapter(config: ResolvedLlmConfig): Anth
     }
 
     const rawJson = await readBoundedText(res, 2 * 1024 * 1024);
-    const json = JSON.parse(rawJson) as {
+    let json: {
       id?: string;
       model?: string;
       choices?: Array<{
@@ -152,6 +168,14 @@ function createOpenAICompatibleAnthropicAdapter(config: ResolvedLlmConfig): Anth
       }>;
       usage?: { prompt_tokens?: number; completion_tokens?: number };
     };
+    try {
+      json = JSON.parse(rawJson) as typeof json;
+    } catch {
+      const label = LLM_PROVIDER_REGISTRY[config.provider].label;
+      throw new Error(
+        `LLM provider "${label}" returned invalid JSON: ${sanitizeLlmErrorText(rawJson, 300, config.apiKey)}`,
+      );
+    }
 
     const choice = json.choices?.[0];
     const content: Array<Record<string, unknown>> = [];

@@ -157,7 +157,7 @@ export interface StoredUserLlmRecord {
 type Env = Record<string, string | undefined>;
 
 export function isLlmProviderName(value: string): value is LlmProviderName {
-  return value in LLM_PROVIDER_REGISTRY;
+  return Object.prototype.hasOwnProperty.call(LLM_PROVIDER_REGISTRY, value);
 }
 
 export function normalizeBaseUrl(raw: string): string {
@@ -314,6 +314,14 @@ export function validateByoLlmInput(
   const apiKey = input.apiKey?.trim() ?? '';
   const model = input.model?.trim() || undefined;
   const rawBaseUrl = input.baseUrl?.trim() || '';
+
+  if (apiKey && (/[\r\n\0]/.test(apiKey) || apiKey.length > 1024)) {
+    return {
+      ok: false,
+      hint: 'wrong-shape',
+      message: `That doesn't look like a valid ${preset.label} API key.`,
+    };
+  }
 
   if (preset.requiresApiKey) {
     if (!apiKey) {

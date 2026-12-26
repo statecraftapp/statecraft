@@ -235,6 +235,13 @@ export function sanitizeSchemaForGemini(
       }
       continue;
     }
+    if (key === 'type' && Array.isArray(value)) {
+      const nonNullTypes = value.filter((t): t is string => typeof t === 'string' && t !== 'null');
+      if (nonNullTypes.length === 1) {
+        out.type = nonNullTypes[0];
+      }
+      continue;
+    }
     if ((key === 'anyOf' || key === 'oneOf') && Array.isArray(value)) {
       const nonNull = value.filter(
         (v) => !(v && typeof v === 'object' && (v as Record<string, unknown>).type === 'null'),
@@ -243,24 +250,43 @@ export function sanitizeSchemaForGemini(
         const collapsed = sanitizeSchemaForGemini(nonNull[0], localDefs, seenRefs);
         if (collapsed && typeof collapsed === 'object') {
           Object.assign(out, collapsed as Record<string, unknown>);
-          continue;
         }
       } else if (nonNull.length > 1) {
-        const sanitizedBranches = nonNull.map((b) => sanitizeSchemaForGemini(b, localDefs, seenRefs));
+        const sanitizedBranches = nonNull
+          .map((b) => sanitizeSchemaForGemini(b, localDefs, seenRefs))
+          .filter((b): b is Record<string, unknown> => Boolean(b && typeof b === 'object' && !Array.isArray(b)));
         const allTypes = sanitizedBranches
-          .map((v) => (v && typeof v === 'object' ? (v as Record<string, unknown>).type : undefined))
+          .map((v) => v.type)
           .filter((t): t is string => typeof t === 'string');
         if (allTypes.length === sanitizedBranches.length && new Set(allTypes).size === 1) {
-          const first = sanitizedBranches[0];
-          if (first && typeof first === 'object') {
-            Object.assign(out, first as Record<string, unknown>);
-            continue;
+          const sharedType = allTypes[0];
+          const allEnums = sanitizedBranches.every((b) => Array.isArray(b.enum));
+          if (allEnums) {
+            const merged = new Set<unknown>();
+            for (const b of sanitizedBranches) {
+              for (const item of b.enum as unknown[]) merged.add(item);
+            }
+            out.type = sharedType;
+            out.enum = Array.from(merged);
+          } else if (sharedType === 'object') {
+            const mergedProps: Record<string, unknown> = {};
+            for (const b of sanitizedBranches) {
+              if (b.properties && typeof b.properties === 'object' && !Array.isArray(b.properties)) {
+                Object.assign(mergedProps, b.properties as Record<string, unknown>);
+              }
+            }
+            out.type = 'object';
+            if (Object.keys(mergedProps).length > 0) {
+              out.properties = mergedProps;
+            }
+          } else {
+            out.type = sharedType;
           }
         }
         // Mixed types (e.g. string | number | boolean): omit `type` so Gemini
         // accepts any primitive/JSON value rather than rejecting numbers/booleans.
-        continue;
       }
+      continue;
     }
     out[key] = sanitizeSchemaForGemini(value, localDefs, seenRefs);
   }
@@ -513,23 +539,18 @@ export async function* translateOpenAISseToAnthropicEvents(
     return { type: 'content_block_stop', index: idx };
   };
 
-  for await (const rawLine of sseLines) {
-    const line = rawLine.trim();
-    if (!line || !line.startsWith('data:')) continue;
-    const payload = line.slice(5).trim();
-    if (!payload) continue;
-    if (payload === '[DONE]') {
-      sawDone = true;
-      continue;
-    }
+  let nextSyntheticToolIndex = 0;
+  const pendingDataLines: string[] = [];
 
-    let chunk: OpenAIStreamChunk;
+  const parseChunk = (payload: string): OpenAIStreamChunk | null => {
     try {
-      chunk = JSON.parse(payload) as OpenAIStreamChunk;
+      return JSON.parse(payload) as OpenAIStreamChunk;
     } catch {
-      continue;
+      return null;
     }
+  };
 
+  function* processChunk(chunk: OpenAIStreamChunk): Generator<Record<string, unknown>, boolean> {
     if (chunk.error) {
       const errMsg =
         typeof chunk.error === 'string'
@@ -542,7 +563,7 @@ export async function* translateOpenAISseToAnthropicEvents(
           message: sanitizeLlmErrorText(errMsg, 500, activeApiKey),
         },
       };
-      return;
+      return true;
     }
 
     if (chunk.usage) {
@@ -558,16 +579,16 @@ export async function* translateOpenAISseToAnthropicEvents(
     }
 
     const choice = chunk.choices?.[0];
-    if (!choice) continue;
+    if (!choice) return false;
 
     if (choice.finish_reason) {
       finishReason = choice.finish_reason;
     }
 
     const delta = choice.delta;
-    if (!delta) continue;
+    if (!delta) return false;
 
-    const reasoning = delta.reasoning_content ?? delta.reasoning;
+    const reasoning = delta.reasoning_content || delta.reasoning;
     if (reasoning) {
       sawAnyContent = true;
       if (activeBlock !== 'thinking') {
@@ -610,7 +631,21 @@ export async function* translateOpenAISseToAnthropicEvents(
 
     if (delta.tool_calls && delta.tool_calls.length > 0) {
       for (const tc of delta.tool_calls) {
-        const tcIndex = tc.index ?? 0;
+        let tcIndex: number;
+        if (typeof tc.index === 'number') {
+          tcIndex = tc.index;
+          if (tcIndex >= nextSyntheticToolIndex) {
+            nextSyntheticToolIndex = tcIndex + 1;
+          }
+          // If a provider reuses an index (e.g. 0) for a distinct new tool call ID,
+          // allocate a fresh slot instead of corrupting the previous tool call.
+          const existing = bufferedTools.get(tcIndex);
+          if (existing && tc.id && existing.id && tc.id !== existing.id) {
+            tcIndex = nextSyntheticToolIndex++;
+          }
+        } else {
+          tcIndex = nextSyntheticToolIndex++;
+        }
         let entry = bufferedTools.get(tcIndex);
         if (!entry) {
           entry = {
@@ -635,6 +670,57 @@ export async function* translateOpenAISseToAnthropicEvents(
         if (tc.extra_content && typeof tc.extra_content === 'object') {
           entry.extra_content = { ...(entry.extra_content ?? {}), ...tc.extra_content };
         }
+      }
+    }
+    return false;
+  }
+
+  for await (const rawLine of sseLines) {
+    const line = rawLine.trim();
+    if (!line) {
+      if (pendingDataLines.length > 0) {
+        const joined = pendingDataLines.join('\n').trim();
+        pendingDataLines.length = 0;
+        if (joined === '[DONE]') {
+          sawDone = true;
+        } else if (joined) {
+          const parsed = parseChunk(joined);
+          if (parsed) {
+            const aborted = yield* processChunk(parsed);
+            if (aborted) return;
+          }
+        }
+      }
+      continue;
+    }
+    if (!line.startsWith('data:')) continue;
+    const payload = line.slice(5).trim();
+    if (!payload) continue;
+    if (payload === '[DONE]') {
+      pendingDataLines.length = 0;
+      sawDone = true;
+      continue;
+    }
+    pendingDataLines.push(payload);
+    const candidate = pendingDataLines.length === 1 ? payload : pendingDataLines.join('\n');
+    const parsed = parseChunk(candidate);
+    if (parsed) {
+      pendingDataLines.length = 0;
+      const aborted = yield* processChunk(parsed);
+      if (aborted) return;
+    }
+  }
+
+  if (pendingDataLines.length > 0) {
+    const joined = pendingDataLines.join('\n').trim();
+    pendingDataLines.length = 0;
+    if (joined === '[DONE]') {
+      sawDone = true;
+    } else if (joined) {
+      const parsed = parseChunk(joined);
+      if (parsed) {
+        const aborted = yield* processChunk(parsed);
+        if (aborted) return;
       }
     }
   }
@@ -706,14 +792,23 @@ export async function* translateOpenAISseToAnthropicEvents(
   yield { type: 'message_stop' };
 }
 
-export async function* readSseLines(body: ReadableStream<Uint8Array>): AsyncGenerator<string> {
+const MAX_SSE_LINE_CHARS = 2 * 1024 * 1024;
+
+export async function* readSseLines(
+  body: ReadableStream<Uint8Array>,
+  maxLineChars = MAX_SSE_LINE_CHARS,
+): AsyncGenerator<string> {
   const reader = body.getReader();
   const decoder = new TextDecoder();
   let buffer = '';
+  let finished = false;
   try {
     while (true) {
       const { value, done } = await reader.read();
-      if (done) break;
+      if (done) {
+        finished = true;
+        break;
+      }
       buffer += decoder.decode(value, { stream: true });
       let newlineIdx = buffer.indexOf('\n');
       while (newlineIdx !== -1) {
@@ -721,10 +816,23 @@ export async function* readSseLines(body: ReadableStream<Uint8Array>): AsyncGene
         buffer = buffer.slice(newlineIdx + 1);
         newlineIdx = buffer.indexOf('\n');
       }
+      if (buffer.length > maxLineChars) {
+        // Shared with journey-worker; throw a plain Error rather than BackendError.
+        // eslint-disable-next-line no-restricted-syntax
+        throw new Error(`SSE line exceeded maximum length (${maxLineChars} characters).`);
+      }
     }
     buffer += decoder.decode();
+    if (buffer.length > maxLineChars) {
+      // Shared with journey-worker; throw a plain Error rather than BackendError.
+      // eslint-disable-next-line no-restricted-syntax
+      throw new Error(`SSE line exceeded maximum length (${maxLineChars} characters).`);
+    }
     if (buffer) yield buffer;
   } finally {
+    if (!finished) {
+      await reader.cancel().catch(() => {});
+    }
     reader.releaseLock();
   }
 }

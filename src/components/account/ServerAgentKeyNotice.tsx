@@ -24,7 +24,7 @@ export function ServerAgentKeyNotice({
   desktopPath?: string;
   mcpPrompt?: string;
 }) {
-  const { allowPrivateBaseUrl } = useAnthropicKeyReady();
+  const { allowPrivateBaseUrl, loading } = useAnthropicKeyReady();
   const localMachine = canManageLocalMachine();
   const localMode = runtimeConfig().localMode;
   const mac = isMacPlatform();
@@ -50,7 +50,7 @@ export function ServerAgentKeyNotice({
             : `A web browser cannot launch Claude Code or Codex on your computer, so ${featureLabel} runs on this server and needs an LLM API key. Configure a provider below (keys are stored encrypted)${mac ? ', or open Statecraft in the macOS desktop app to use your local coding agent without a key' : ''}.`}
         </Text>
 
-        <LlmKeyForm allowPrivateBaseUrl={allowPrivateBaseUrl} compact />
+        {!loading ? <LlmKeyForm allowPrivateBaseUrl={allowPrivateBaseUrl} compact /> : null}
 
         {!localMachine && mac && desktopPath ? (
           <Row gap={2} wrap>

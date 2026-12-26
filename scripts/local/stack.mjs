@@ -106,8 +106,6 @@ const WORKER_OPERATOR_ENV = [
   'GITLAB_URL',
   'GITHUB_URL',
   'GITHUB_API_URL',
-  'STATECRAFT_BLOCK_PRIVATE_HOSTS',
-  'LLM_MAX_TOKENS',
 ];
 
 function generatedSecrets() {

@@ -81,6 +81,11 @@ export const setKey = action({
     ctx,
     args,
   ): Promise<{ last4: string | null; provider: LlmProviderName }> => {
+    const { userId } = await ctx.runQuery(
+      internal.users.requireAuthedUser,
+      {},
+    );
+
     const validated = validateByoLlmInput(args, process.env);
     if (!validated.ok) {
       throwAppError('VALIDATION', {
@@ -90,11 +95,6 @@ export const setKey = action({
       });
     }
     const { provider, apiKey, model, baseUrl } = validated.value;
-
-    const { userId } = await ctx.runQuery(
-      internal.users.requireAuthedUser,
-      {},
-    );
 
     let ciphertext: string | undefined;
     let iv: string | undefined;
@@ -153,9 +153,12 @@ export const getAnthropicKeyInfo = query({
         hasKey: false,
         last4: null,
         platformKeyConfigured,
-        serverLlm,
+        serverLlm: {
+          ...serverLlm,
+          baseUrl: '',
+        },
         userLlm: null,
-        allowPrivateBaseUrl,
+        allowPrivateBaseUrl: false,
       };
     }
     const row = await ctx.db

@@ -8,6 +8,7 @@ import { AppShell } from '../components/AppShell';
 import { ErrorBanner } from '../components/ErrorBanner';
 import { useErrorState } from '../hooks/useErrorState';
 import { IntegrationRow } from '../components/account/integrationRows';
+import { LLM_PROVIDER_LABELS } from '../components/account/llmProviderLabels';
 import { formatRelativeTime } from '../lib/relativeTime';
 import {
   Button,
@@ -691,15 +692,6 @@ function GithubAppSection({ status, editor }: { status: Status; editor: string }
     </SettingsSection>
   );
 }
-
-const LLM_PROVIDER_LABELS: Record<Status['shown']['llm']['provider'], string> = {
-  anthropic: 'Anthropic',
-  openai: 'OpenAI',
-  gemini: 'Google Gemini',
-  openrouter: 'OpenRouter',
-  ollama: 'Ollama',
-  custom: 'Custom',
-};
 
 const LLM_SETTINGS: SettingName[] = [
   'LLM_PROVIDER',

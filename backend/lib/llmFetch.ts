@@ -10,7 +10,12 @@ import dns from 'node:dns';
 import http from 'node:http';
 import https from 'node:https';
 import { Readable } from 'node:stream';
-import { checkLlmBaseUrlForSsrf, isBlockedHost, type SsrfOptions } from './ssrfGuard';
+import {
+  checkLlmBaseUrlForSsrf,
+  isBlockedHost,
+  isPrivateHost,
+  type SsrfOptions,
+} from './ssrfGuard';
 
 export interface SsrfSafeFetchInit {
   method?: string;
@@ -19,6 +24,8 @@ export interface SsrfSafeFetchInit {
   signal?: AbortSignal;
   /** Max time to wait for response headers (ms). Defaults to 30_000. */
   headersTimeoutMs?: number;
+  /** Max socket idle time (ms) after connecting. Defaults to 120_000. */
+  idleTimeoutMs?: number;
 }
 
 export type DnsLookupAll = (
@@ -29,7 +36,8 @@ const defaultLookupAll: DnsLookupAll = (hostname) =>
   dns.promises.lookup(hostname, { all: true, verbatim: true });
 
 const DEFAULT_HEADERS_TIMEOUT_MS = 30_000;
-const NULL_BODY_STATUSES = new Set([204, 205, 304]);
+const DEFAULT_IDLE_TIMEOUT_MS = 120_000;
+const NULL_BODY_STATUSES = new Set([204, 205]);
 
 /**
  * Read a Response body as UTF-8 text up to `maxBytes` (default 64 KB) to
@@ -64,7 +72,7 @@ export async function readBoundedText(res: Response, maxBytes = 64 * 1024): Prom
 
 /**
  * Perform an HTTP(S) request to a user-supplied LLM URL with socket-level DNS
- * pinning, redirect blocking, and headers timeout.
+ * pinning, redirect blocking, and headers/idle timeouts.
  */
 export async function ssrfSafeFetch(
   rawUrl: string,
@@ -114,6 +122,14 @@ export async function ssrfSafeFetch(
             callback(err, '');
             return;
           }
+          if (url.protocol === 'http:' && !isPrivateHost(rec.address)) {
+            const err = new Error(
+              `Blocked LLM endpoint ${hostname}: plain HTTP is not allowed for public addresses`,
+            ) as NodeJS.ErrnoException;
+            err.code = 'EACCES';
+            callback(err, '');
+            return;
+          }
         }
         const picked = records[0];
         if ((options as { all?: boolean } | undefined)?.all) {
@@ -147,6 +163,7 @@ export async function ssrfSafeFetch(
 
     const isHttps = url.protocol === 'https:';
     const transport = isHttps ? https : http;
+    const idleTimeoutMs = init.idleTimeoutMs ?? DEFAULT_IDLE_TIMEOUT_MS;
 
     const req = transport.request(
       url,
@@ -154,18 +171,22 @@ export async function ssrfSafeFetch(
         method: init.method ?? 'GET',
         headers: init.headers,
         signal: init.signal,
+        agent: false,
+        timeout: idleTimeoutMs,
         lookup: pinnedLookup as unknown as http.RequestOptions['lookup'],
       },
       (res) => {
         try {
           const status = res.statusCode ?? 502;
           if (status >= 300 && status < 400) {
-            res.resume();
+            res.destroy();
+            req.destroy();
             finishReject(new Error(`LLM endpoint returned an unexpected redirect (HTTP ${status}).`));
             return;
           }
           if (status < 200 || status > 599) {
-            res.resume();
+            res.destroy();
+            req.destroy();
             finishReject(new Error(`LLM endpoint returned an invalid HTTP status (${status}).`));
             return;
           }
@@ -214,6 +235,10 @@ export async function ssrfSafeFetch(
     const headersTimer = setTimeout(() => {
       req.destroy(new Error(`LLM request timed out after ${timeoutMs}ms waiting for response headers.`));
     }, timeoutMs);
+
+    req.on('timeout', () => {
+      req.destroy(new Error(`LLM request timed out after ${idleTimeoutMs}ms of socket inactivity.`));
+    });
 
     req.on('error', (err) => {
       finishReject(err);

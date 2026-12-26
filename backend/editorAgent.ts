@@ -1,9 +1,9 @@
-// Backend for the in-editor Claude chat panel. The agent loop itself runs in
+// Backend for the in-editor AI chat panel. The agent loop itself runs in
 // the browser (it must, because its tools mutate the active project's yjs doc
 // via ProjectContext); this module only provides:
 //
-//   1. The streaming Anthropic proxy's server-side gate and key resolution
-//      (`_gateEditorChat`, `_resolveEditorKey`). The httpAction
+//   1. The streaming LLM proxy's server-side gate and config resolution
+//      (`_gateEditorChat`, `_resolveEditorLlmConfig`). The httpAction
 //      `/api/editor-agent/stream` (backend/http.ts) wires them together.
 //   2. The chat-context query the panel reads to render its empty state
 //      (`getEditorChatContext`).
@@ -13,9 +13,9 @@
 //      multiple chats per project, and their restore checkpoints, survive a
 //      reload. `adoptLegacy` lazily migrates pre-threads single-chat rows.
 //
-// The Anthropic API key is never returned to the browser: `_resolveEditorKey`
-// runs only inside the httpAction's server scope. A user's own key wins; the
-// deployment's ANTHROPIC_API_KEY, if the operator set one, is the fallback.
+// API keys are never returned to the browser: `_resolveEditorLlmConfig` runs
+// only inside the httpAction's server scope. A user's own BYO config wins; the
+// deployment's server LLM config, if the operator set one, is the fallback.
 
 import { v } from '../server/runtime/values';
 import {
@@ -103,20 +103,6 @@ export const _gateEditorChat = internalQuery({
 
 // Resolve the LLM config for an editor chat turn: the user's BYO config (if
 // set, including keyless Ollama/custom), else the server's configured provider.
-export const _resolveEditorKey = internalAction({
-  args: { userId: v.id('users') },
-  handler: async (
-    ctx,
-    { userId },
-  ): Promise<{ apiKey: string | null; byoKey: boolean }> => {
-    const cfg = await ctx.runAction(
-      internal.agentKeys.getLlmConfigForUser,
-      { userId },
-    );
-    return { apiKey: cfg.apiKey || null, byoKey: cfg.byoKey };
-  },
-});
-
 export const _resolveEditorLlmConfig = internalAction({
   args: { userId: v.id('users') },
   handler: async (ctx, { userId }): Promise<ResolvedLlmConfig> => {

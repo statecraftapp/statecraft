@@ -88,11 +88,11 @@ as you can read them.
   The worker deletes it when the run finishes or times out. A run that has ended
   cannot get an API key or repository access. The token expires after 3 hours.
 - Shared server LLM API keys (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`,
-  `GEMINI_API_KEY`, `OPENROUTER_API_KEY`, `OLLAMA_API_KEY`, `LLM_API_KEY`) are
-  not in the worker's environment; the worker asks the backend for the run's
-  resolved provider config using its short-lived run token. User-supplied custom
-  LLM base URLs are validated with socket-level DNS pinning and redirect
-  blocking to prevent SSRF.
+  `GEMINI_API_KEY`, `GOOGLE_API_KEY`, `OPENROUTER_API_KEY`, `OLLAMA_API_KEY`,
+  `LLM_API_KEY`) are not in the worker's environment; the worker asks the
+  backend for the run's resolved provider config using its short-lived run
+  token. User-supplied custom LLM base URLs are validated with socket-level DNS
+  pinning and redirect blocking to prevent SSRF.
 - Design-system bundles, `additionalModules` and state code never run in the
   editor's origin (`editor.<domain>`). The canvas, single-frame previews
   (Play, the component palette and the design-system pages) and public

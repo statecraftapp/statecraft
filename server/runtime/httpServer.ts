@@ -353,33 +353,43 @@ export class StatecraftHttpBackend {
     if (!this.engine.hasHttpRoute(pathname, method)) {
       return false;
     }
-    const fetchReq = await this.toFetchRequest(req, url);
-    if (!fetchReq) {
-      if (!res.headersSent) {
-        res.writeHead(413, { 'Content-Type': 'application/json; charset=utf-8' });
-        res.end(JSON.stringify({ error: 'Request body too large' }));
+    const abortController = new AbortController();
+    const onClose = () => {
+      if (!res.writableEnded) abortController.abort();
+    };
+    res.once('close', onClose);
+    try {
+      const fetchReq = await this.toFetchRequest(req, url, abortController.signal);
+      if (!fetchReq) {
+        if (!res.headersSent) {
+          res.writeHead(413, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({ error: 'Request body too large' }));
+        }
+        return true;
       }
-      return true;
-    }
 
-    if (this.beforeHttpAction) {
-      try {
-        await this.beforeHttpAction(pathname);
-      } catch (err) {
-        this.onError?.('beforeHttpAction', err);
+      if (this.beforeHttpAction) {
+        try {
+          await this.beforeHttpAction(pathname);
+        } catch (err) {
+          this.onError?.('beforeHttpAction', err);
+        }
       }
+      const webRes = await this.engine.runHttpAction(fetchReq);
+      if (!webRes) {
+        return false;
+      }
+      await this.writeFetchResponse(webRes, res);
+      return true;
+    } finally {
+      res.off('close', onClose);
     }
-    const webRes = await this.engine.runHttpAction(fetchReq);
-    if (!webRes) {
-      return false;
-    }
-    await this.writeFetchResponse(webRes, res);
-    return true;
   }
 
   private async toFetchRequest(
     req: http.IncomingMessage,
     url: URL,
+    signal: AbortSignal,
   ): Promise<Request | null> {
     const method = (req.method ?? 'GET').toUpperCase();
     const headers = new Headers();
@@ -402,6 +412,7 @@ export class StatecraftHttpBackend {
     return new Request(url.toString(), {
       method,
       headers,
+      signal,
       ...(body !== undefined ? { body } : {}),
     });
   }
