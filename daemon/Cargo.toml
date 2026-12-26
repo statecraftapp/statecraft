@@ -65,7 +65,7 @@ image = { version = "0.25", default-features = false, features = ["png"] }
 command-group = { version = "5", features = ["with-tokio"] }
 # `fs` gives `fcntl::Flock` — the cross-process refresh lease over `auth.json`.
 # `signal` is the process-registry's.
-nix = { version = "0.29", features = ["signal", "fs", "resource"] }
+nix = { version = "0.31", features = ["signal", "fs", "resource"] }
 
 [profile.release]
 lto = "thin"
