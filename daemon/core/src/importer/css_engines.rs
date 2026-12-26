@@ -8,14 +8,8 @@ use std::path::Path;
 
 use crate::importer::bundler::Framework;
 
-/// Which frameworks a given engine's scratch wiring supports. Statecraft
-/// projects are single-framework per design system, and not every
-/// engine has both a React and a Vue integration: Compiled is React
-/// only, Pigment ships separate React and Vue Vite plugins, StyleX has
-/// a Babel plugin path that's React-shaped. When the user selects a
-/// project framework that doesn't match the engine's scope, the
-/// bundler hard-errors at preflight with a clean message rather than
-/// silently producing a broken bundle.
+/// Frameworks supported by an engine's scratch wiring. Mismatches fail at
+/// preflight.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FrameworkScope {
     React,
@@ -42,93 +36,53 @@ impl FrameworkScope {
     }
 }
 
-/// Optional pre-build codegen step (used by Panda CSS). The command runs
-/// from the install cwd before `vite build` so the generated
-/// `styled-system/` directory is on disk when Vite resolves the user's
-/// imports.
+/// Optional pre-build codegen step (e.g. Panda CSS). Runs from `install_cwd`
+/// before `vite build` so generated files exist before Vite resolves imports.
 #[derive(Debug, Clone, Copy)]
 pub struct CodegenSpec {
-    /// Bare executable name as it would resolve from the install cwd's
-    /// `node_modules/.bin` (e.g. `"panda"`). The bundler routes through
-    /// the same `sh -c` wrapper the workspace-build command uses, so
-    /// the user's package-manager binary on PATH resolves it.
+    /// Executable name resolved from `install_cwd`'s `node_modules/.bin` (e.g. `"panda"`).
     pub binary: &'static str,
-    /// Verb passed to the binary (e.g. `"codegen"`).
+    /// Subcommand passed to the binary (e.g. `"codegen"`).
     pub subcommand: &'static str,
-    /// When `true`, the bundler appends `--config <abs-path>` from the
-    /// sidecar's config field (see `requires_config_field` below).
-    /// Panda's CLI accepts this; future engines with different flag
-    /// shapes will need their own knob.
+    /// Append `--config <abs-path>` from the sidecar config field (`requires_config_field`).
     pub pass_config_flag: bool,
 }
 
-/// One engine's wiring instructions. Lives as a `&'static` literal so
-/// adding a new engine is a single addition to the [`lookup`] match arm.
+/// Scratch wiring specification for a CSS-in-JS engine.
 #[derive(Debug, Clone, Copy)]
 pub struct CssEngineSpec {
-    /// Stable id used in the sidecar, CLI flag, and tray select. Keep
-    /// kebab-case (matches the npm-package conventions).
+    /// Stable kebab-case id used in the sidecar, CLI, and tray.
     pub id: &'static str,
-    /// Display label surfaced in `_status.md` and the tray.
+    /// Display label for `_status.md` and the tray.
     pub display: &'static str,
-    /// devDependencies to add to the scratch `package.json` when this
-    /// engine is selected. Each tuple is `(package, semver-range)`.
-    /// Pinned to known-good as-of-write versions; bumped manually as
-    /// we test newer releases.
+    /// `(package, semver-range)` devDependencies added to the scratch `package.json`.
     pub npm_devdeps: &'static [(&'static str, &'static str)],
-    /// Raw `import …;` lines spliced into the top of the synthesised
-    /// `vite.config.mjs` (above the `defineConfig` block).
+    /// Raw `import ...;` lines spliced into the top of `vite.config.mjs`.
     pub vite_imports: &'static [&'static str],
-    /// Raw plugin-array entries spliced into the `plugins: [ ... ]`
-    /// list (e.g. `"vanillaExtractPlugin()"`). Comma + indentation are
-    /// added by the bundler.
+    /// Raw plugin entries spliced into `plugins: [ ... ]` (e.g. `"vanillaExtractPlugin()"`).
     pub vite_plugins: &'static [&'static str],
-    /// Babel plugin identifiers spliced into the `@vitejs/plugin-react`
-    /// `babel.plugins` array. Each entry is the raw JS form the
-    /// bundler emits inside a `[` ... `]` literal — either a bare
-    /// string (`"\"@compiled/babel-plugin\""`) or a `[name, options]`
-    /// pair for plugins that need configuration. The bundler swaps the
-    /// `react()` call's signature when this slice is non-empty.
+    /// Raw JS entries spliced into `@vitejs/plugin-react`'s `babel.plugins` array,
+    /// either a quoted string or a `[name, options]` pair.
     pub react_babel_plugins: &'static [&'static str],
-    /// PostCSS plugin package names to emit in `postcss.config.js`.
-    /// Each entry is the bare package name (e.g. `"@pandacss/postcss"`)
-    /// the bundler embeds as a string key in PostCSS's object-shape
-    /// plugins config — works in both ESM and CJS without an explicit
-    /// `import` / `require`. Combined with the Tailwind v3 PostCSS
-    /// plugin block when both are active.
+    /// Bare PostCSS plugin package names emitted in `postcss.config.js` (combined
+    /// with Tailwind v3 plugins when both are active).
     pub postcss_plugins: &'static [&'static str],
-    /// Raw side-effect import specifiers prepended to `bundle-entry.tsx`
-    /// (`import '<entry>';`). Non-empty for plugins that expose a fixed virtual
-    /// CSS module (StyleX → `virtual:stylex.css`, Windi → `virtual:windi.css`);
-    /// empty for self-discovery plugins, runtime engines, and Panda (whose CSS
-    /// path is user-supplied via `cssEngineImports` and appended at synthesis
-    /// time in `crate::importer::bundler::synthesise_local_entry`).
+    /// Side-effect import specifiers prepended to `bundle-entry.tsx` for plugins
+    /// that expose a fixed virtual CSS module (e.g. `virtual:stylex.css`). Empty
+    /// for self-discovery plugins, runtime engines, and Panda (which uses `cssEngineImports`).
     pub entry_imports: &'static [&'static str],
-    /// When `true`, this engine injects styles at render time via a
-    /// runtime library, with no build-time CSS extraction. A 0 KB CSS
-    /// bundle is the expected outcome and `_status.md` reports it as a
-    /// neutral note ("runtime CSS-in-JS") rather than the "Heads up:
-    /// bundle has 0 KB CSS" warning. Covers Emotion, styled-components, Stitches,
-    /// Goober, JSS, Theme UI, Fela, and Compiled (whose babel plugin
-    /// rewrites to `<CC>`/`<CS>` runtime components rather than a
-    /// `.css` file).
+    /// True when styles are injected at runtime with no build-time CSS output,
+    /// suppressing the 0 KB CSS warning.
     pub runtime: bool,
-    /// Pre-`vite build` codegen step. `None` for engines that need no
-    /// codegen prereq.
+    /// Optional pre-`vite build` codegen step.
     pub codegen: Option<CodegenSpec>,
-    /// When `Some(field_name)`, the build path requires a non-empty
-    /// path stored in that sidecar field (currently only
-    /// `"pandaConfig"`). The bundler surfaces a remediation hint
-    /// pointing at the relevant CLI flag when the field is empty.
+    /// Sidecar config field required to be non-empty when this engine is active
+    /// (currently `"pandaConfig"`).
     pub requires_config_field: Option<&'static str>,
-    /// Which project framework(s) this engine's scratch wiring
-    /// supports. The bundler hard-errors on mismatch (see
-    /// `FrameworkScope::permits`).
+    /// Supported project frameworks (checked via `FrameworkScope::permits`).
     pub framework: FrameworkScope,
-    /// Packages required in `<install_cwd>/node_modules/` (not the scratch)
-    /// when an engine's plugin anchors babel/require resolution at the demo
-    /// root (currently Macaron only). Verified pre-build; list only direct
-    /// transitives.
+    /// Direct transitive packages required in `<install_cwd>/node_modules/` when
+    /// an engine resolves Babel or CJS requires from the repo root.
     pub host_peer_deps: &'static [&'static str],
 }
 
@@ -162,8 +116,7 @@ const LINARIA: CssEngineSpec = CssEngineSpec {
         ("@babel/preset-typescript", "^7.24.0"),
     ],
     vite_imports: &["import wyw from '@wyw-in-js/vite';"],
-    // Pre-emptively include TS/JSX globs so the plugin transforms
-    // .tsx sources too (its default only catches .js/.ts unless told).
+    // Include TS/JSX globs; the plugin default only matches .js/.ts.
     vite_plugins: &[
         "wyw({ include: ['**/*.{js,jsx,ts,tsx}'], babelOptions: { presets: ['@babel/preset-typescript'] } })",
     ],
@@ -189,9 +142,7 @@ const PIGMENT_CSS: CssEngineSpec = CssEngineSpec {
     runtime: false,
     codegen: None,
     requires_config_field: None,
-    // Pigment ships `@pigment-css/vue-plugin` separately. Day-one
-    // support is React-only; a `pigment-css-vue` id can be registered
-    // alongside when a Vue user hits the gap.
+    // Pigment ships `@pigment-css/vue-plugin` separately; React-only for now.
     framework: FrameworkScope::React,
     host_peer_deps: &[],
 };
@@ -207,16 +158,8 @@ const STYLEX: CssEngineSpec = CssEngineSpec {
     vite_plugins: &["stylexPlugin()"],
     react_babel_plugins: &[],
     postcss_plugins: &[],
-    // `vite-plugin-stylex-dev` registers a virtual `virtual:stylex.css`
-    // module that aggregates every `stylex.create(...)` call's emitted
-    // CSS. The user (or any consumer of their components) has to import
-    // it for the CSS to land in the bundle. In a normal Vite app this
-    // happens in `src/main.tsx`; in Statecraft's bundle we only see
-    // the component-entry file the user named in `build.entry`, which
-    // typically doesn't import it. Prepending the import here closes
-    // the gap without forcing every StyleX demo to add a Statecraft-
-    // specific import to its source. The specifier is fixed: every
-    // StyleX project ships the same virtual module name.
+    // `vite-plugin-stylex-dev` aggregates emitted CSS into this fixed virtual
+    // module; component barrels typically do not import it themselves.
     entry_imports: &["virtual:stylex.css"],
     runtime: false,
     codegen: None,
@@ -232,18 +175,13 @@ const COMPILED: CssEngineSpec = CssEngineSpec {
         ("@compiled/babel-plugin", "^0.36.0"),
         ("@compiled/react", "^0.18.2"),
     ],
-    // Compiled doesn't ship a top-level Vite plugin; its babel plugin
-    // nests inside @vitejs/plugin-react. No vite imports / plugins;
-    // the bundler emits its babel entry via the React plugin's
-    // `babel.plugins` list.
+    // Compiled runs as a Babel plugin inside `@vitejs/plugin-react` rather than
+    // a standalone Vite plugin.
     vite_imports: &[],
     vite_plugins: &[],
     react_babel_plugins: &["\"@compiled/babel-plugin\""],
     postcss_plugins: &[],
-    // Compiled is runtime CSS-in-JS: the babel plugin rewrites
-    // `css()` / `styled.*` calls to `<CC>` / `<CS>` React components
-    // that inject `<style>` tags at render time. No build-time CSS
-    // extraction happens; a 0 KB CSS bundle is the expected outcome.
+    // Rewrites `css()`/`styled.*` to `<CC>`/`<CS>` components that inject `<style>` at runtime.
     entry_imports: &[],
     runtime: true,
     codegen: None,
@@ -268,13 +206,8 @@ const MACARON: CssEngineSpec = CssEngineSpec {
     codegen: None,
     requires_config_field: None,
     framework: FrameworkScope::Both,
-    // Macaron's pipeline resolves several lookups from the demo root
-    // (babel preset resolution + vanilla-extract eval of extracted
-    // .css.ts files via CJS require). For pnpm-installed demos those
-    // transitives live in `.pnpm/node_modules` rather than at the
-    // top-level. The `NODE_PATH` env var Statecraft sets when spawning
-    // vite (see `run_vite_build`) handles that, so we don't need a
-    // peer-presence check here.
+    // Babel preset and `.css.ts` CJS lookups from the repo root find pnpm
+    // transitives via `NODE_PATH` set in `run_vite_build`.
     host_peer_deps: &[],
 };
 
@@ -289,17 +222,7 @@ const WINDI_CSS: CssEngineSpec = CssEngineSpec {
     vite_plugins: &["WindiCSS()"],
     react_babel_plugins: &[],
     postcss_plugins: &[],
-    // `vite-plugin-windicss` registers a virtual `virtual:windi.css`
-    // module the same way Tailwind v3 expects `@tailwind` directives
-    // in a real CSS file. The user (or any consumer of their
-    // components) must import it for the generated utility CSS to
-    // land in the bundle. Same pattern as StyleX: the specifier is
-    // fixed across every Windi project.
-    //
-    // Windi CSS is in maintenance mode (succeeded by UnoCSS), but a
-    // non-trivial number of older codebases still ship with it.
-    // Registered for completeness; new projects should prefer UnoCSS
-    // via the dedicated `unocss.build` block.
+    // Fixed virtual module required for `vite-plugin-windicss` to emit utility CSS.
     entry_imports: &["virtual:windi.css"],
     runtime: false,
     codegen: None,
@@ -319,14 +242,8 @@ const KUMA_UI: CssEngineSpec = CssEngineSpec {
     vite_plugins: &["KumaUI()"],
     react_babel_plugins: &[],
     postcss_plugins: &[],
-    // Kuma UI is a hybrid engine: by default it injects styles at
-    // render time (runtime mode), and opt-in static-extract mode
-    // emits a CSS file via the same Vite plugin. The default mode is
-    // runtime-only, so we mark it as such here, and a 0 KB CSS bundle
-    // is the expected outcome for most Kuma projects. Users who
-    // enable static extraction in their `kuma.config.ts` and need
-    // the resulting CSS bundle to ship can declare the path via
-    // `cssEngineImports` in their `statecraft.yaml`.
+    // Defaults to runtime style injection (0 KB CSS expected); projects using
+    // opt-in static extraction supply the CSS path via `cssEngineImports`.
     entry_imports: &[],
     runtime: true,
     codegen: None,
@@ -404,9 +321,7 @@ const GOOBER: CssEngineSpec = CssEngineSpec {
     host_peer_deps: &[],
 };
 
-/// Aphrodite runtime CSS-in-JS (e.g. Khan Academy's `wonder-blocks`).
-/// Flushes `<style data-aphrodite>` into `document.head` at render, so a
-/// 0 KB `bundle.css` is expected.
+/// Flushes `<style data-aphrodite>` into `document.head` at render.
 const APHRODITE: CssEngineSpec = CssEngineSpec {
     id: "aphrodite",
     display: "Aphrodite",
@@ -482,15 +397,8 @@ const PANDA: CssEngineSpec = CssEngineSpec {
     vite_plugins: &[],
     react_babel_plugins: &[],
     postcss_plugins: &["@pandacss/postcss"],
-    // Panda's CSS hookup is a user-authored CSS file containing
-    // `@layer reset, base, tokens, recipes, utilities;` (or whatever
-    // subset of layers the project's panda.config enables). The
-    // `@pandacss/postcss` plugin substitutes those layers with
-    // generated CSS at build time. The file's path is user-defined
-    // (`src/styles/index.css` is the most common convention but not
-    // canonical) so there's no fixed default we can ship here. The
-    // CLI prompt makes `cssEngineImports` required for Panda, for the
-    // same reason `pandaConfig` is required.
+    // Panda's `@layer` CSS file lives at a user-defined path, so there is no
+    // fixed default here; `cssEngineImports` supplies it explicitly.
     entry_imports: &[],
     runtime: false,
     codegen: Some(CodegenSpec {
@@ -503,13 +411,8 @@ const PANDA: CssEngineSpec = CssEngineSpec {
     host_peer_deps: &[],
 };
 
-/// Every engine the registry knows how to wire. Order is the on-TTY
-/// prompt's select-list order: compile-time engines first (the ones
-/// that meaningfully change the scratch toolchain), then runtime
-/// CSS-in-JS engines (which need no plugin wiring; registration is
-/// for catalogue completeness so the validator accepts the id and
-/// `_status.md` reports "runtime — 0 KB CSS expected" instead of the
-/// missing-CSS warning).
+/// All registered CSS engines in picker display order: compile-time engines
+/// first, then hybrid, then runtime CSS-in-JS engines.
 pub const ALL: &[&CssEngineSpec] = &[
     // Compile-time, plugin-wired.
     &VANILLA_EXTRACT,
@@ -522,8 +425,7 @@ pub const ALL: &[&CssEngineSpec] = &[
     &PANDA,
     // Compile/runtime hybrid (defaults to runtime mode).
     &KUMA_UI,
-    // Pure-runtime CSS-in-JS: no plugin wiring needed, registered
-    // for picker completeness and `_status.md` accuracy.
+    // Pure-runtime CSS-in-JS (no plugin wiring).
     &EMOTION,
     &STYLED_COMPONENTS,
     &STITCHES,
@@ -534,20 +436,13 @@ pub const ALL: &[&CssEngineSpec] = &[
     &APHRODITE,
 ];
 
-/// Stable ids in display order, derived from [`ALL`].
-///
-/// This was a hand-kept parallel list, and by the time anyone looked it had
-/// drifted: it ordered `windi-css, panda, kuma-ui` where the CLI's own copy
-/// said `windi-css, kuma-ui, panda`, and the CLI never read it at all despite
-/// this doc comment saying it existed for exactly that. Three copies of one
-/// list is two too many, so there is now one and everything reads it.
+/// Stable engine ids in display order, derived from [`ALL`].
 pub fn engine_ids() -> Vec<&'static str> {
     ALL.iter().map(|e| e.id).collect()
 }
 
 /// Look up a registered engine by its `cssEngine` sidecar string. Returns
-/// `None` for `"none"`, the empty string, or any unrecognised value;
-/// callers treat those identically (no engine wired).
+/// `None` for `"none"`, empty strings, or unrecognised values.
 pub fn lookup(id: &str) -> Option<&'static CssEngineSpec> {
     let trimmed = id.trim();
     if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") {
@@ -558,10 +453,8 @@ pub fn lookup(id: &str) -> Option<&'static CssEngineSpec> {
         .find(|spec| spec.id.eq_ignore_ascii_case(trimmed))
 }
 
-/// Normalise a user-supplied CSS-engine id. Accepts any casing, trims
-/// whitespace, treats `"none"` / empty as "no engine" (returns
-/// `Ok(None)`). Anything else hard-errors so a typo at the CLI is
-/// rejected before it lands in the sidecar.
+/// Normalise a user-supplied CSS-engine id (trimmed, lowercase). Returns
+/// `Ok(None)` for `"none"` or empty, and `Err` for unknown ids.
 pub fn normalise_id(raw: &str) -> Result<Option<String>, String> {
     let trimmed = raw.trim().to_lowercase();
     if trimmed.is_empty() || trimmed == "none" {
@@ -576,12 +469,8 @@ pub fn normalise_id(raw: &str) -> Result<Option<String>, String> {
     Ok(Some(trimmed))
 }
 
-/// Conventional repo-relative paths the CLI / tray surface as hint
-/// text when asking where the user's `panda.config.*` lives.
-/// Mirrors the [`crate::importer::bundler::TAILWIND_CONFIG_CONVENTIONS`]
-/// pattern: the list never feeds a prompt default (the previous
-/// auto-pre-fill rabbit-holed users in monorepos), only orientation
-/// text printed above an empty input.
+/// Conventional repo-relative `panda.config.*` paths shown as hint text
+/// (never used as a prompt default).
 pub const PANDA_CONFIG_CONVENTIONS: &[&str] = &[
     "panda.config.ts",
     "panda.config.js",
@@ -589,10 +478,7 @@ pub const PANDA_CONFIG_CONVENTIONS: &[&str] = &[
     "panda.config.cjs",
 ];
 
-/// Collect every conventional `panda.config.*` path that exists on
-/// disk inside `repo_root`. Hint text only. The empty case is the
-/// caller's signal to print the full conventional list as "checked
-/// but not found" orientation.
+/// Conventional `panda.config.*` paths that exist inside `repo_root` (hint text only).
 pub fn existing_panda_config(repo_root: &Path) -> Vec<&'static str> {
     PANDA_CONFIG_CONVENTIONS
         .iter()
@@ -667,8 +553,6 @@ mod tests {
 
     #[test]
     fn vue_project_excludes_react_only_engines() {
-        // Compiled, Pigment and StyleX are React-only; confirm the
-        // framework gating fires.
         for id in ["compiled", "pigment-css", "stylex"] {
             let spec = lookup(id).unwrap();
             assert!(!spec.framework.permits(Framework::Vue), "engine={id}");
@@ -683,14 +567,11 @@ mod tests {
         assert!(spec.framework.permits(Framework::Vue));
     }
 
-    /// Panda 0.47 was the previous pin; the demo-suite CI surfaced that
-    /// its postcss plugin needs both factory-call emission and a 1.x
-    /// bump. Guard against an accidental downgrade.
+    /// Panda 0.47.x's PostCSS factory emission is broken; require `^1.x` or above.
     #[test]
     fn panda_pinned_to_v1_or_above() {
         let spec = lookup("panda").unwrap();
         for (pkg, range) in spec.npm_devdeps {
-            // Caret ranges only — pull the major out of "^X.Y.Z".
             let stripped = range.trim_start_matches('^');
             let major: u32 = stripped
                 .split('.')
@@ -704,11 +585,8 @@ mod tests {
         }
     }
 
-    /// StyleX and Windi CSS both register virtual-module entry imports
-    /// that the bundler prepends to the scratch entry. Without these,
-    /// the plugins emit CSS into a virtual module that nothing
-    /// consumes, giving a silent 0 KB CSS bundle and an unstyled
-    /// canvas. Guard the contract.
+    /// StyleX and Windi CSS emit CSS into fixed virtual modules that must be
+    /// prepended to the scratch entry.
     #[test]
     fn fixed_virtual_module_engines_declare_entry_imports() {
         let stylex = lookup("stylex").unwrap();
@@ -720,12 +598,8 @@ mod tests {
         assert!(!windi.runtime);
     }
 
-    /// Panda has no fixed `entry_imports` default, because the `@layer`
-    /// directive CSS lives at a user-defined path, so the CLI prompt
-    /// makes `cssEngineImports` required at import time. Guard
-    /// against a future "let's pick a default path" reflex (the
-    /// path varies enough across Panda projects that any default
-    /// would be wrong more often than right).
+    /// Panda's `@layer` CSS path is user-defined (`cssEngineImports`), so
+    /// `entry_imports` must remain empty.
     #[test]
     fn panda_has_no_fixed_entry_imports() {
         let panda = lookup("panda").unwrap();
@@ -737,15 +611,8 @@ mod tests {
         assert!(!panda.runtime);
     }
 
-    /// Runtime CSS-in-JS engines (Emotion, styled-components, Stitches,
-    /// Goober, JSS, Theme UI, Fela, Compiled) must be flagged
-    /// `runtime: true` so the `_status.md` 0-KB-CSS hint becomes a
-    /// neutral note instead of a "Heads up" warning. Self-discovery
-    /// compile-time engines stay `runtime: false`.
     #[test]
     fn runtime_engines_marked_runtime_true() {
-        // Derived from the registry rather than listed again: a fourth copy of
-        // this set is how the last one went stale.
         let runtime_ids: Vec<&str> =
             ALL.iter().filter(|e| e.runtime).map(|e| e.id).collect();
         assert!(runtime_ids.contains(&"aphrodite"), "got {runtime_ids:?}");
@@ -763,11 +630,8 @@ mod tests {
         }
     }
 
-    /// `@pigment-css/vite-plugin` tops out at 0.0.30 on npm. Caret on
-    /// 0.0.x requires exact-patch, so any pin above ^0.0.30 resolves to
-    /// zero versions and fails CI. Guard the literal so a future "bump
-    /// patch" reflex catches the registry-shape constraint at test time
-    /// rather than at publish time.
+    /// `@pigment-css/vite-plugin` tops out at `0.0.30` on npm; caret on `0.0.x`
+    /// requires an exact patch match.
     #[test]
     fn pigment_version_resolves() {
         let spec = lookup("pigment-css").unwrap();

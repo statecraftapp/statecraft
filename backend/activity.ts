@@ -21,12 +21,8 @@ export type ActivityKind =
   | 'component-import'
   | 'preview-build';
 
-// Normalized status bucket — drives the row's dot colour + CTA styling.
-//   running   — the agent is mid-flight (any non-terminal working status)
-//   awaiting  — finished a phase and is blocked on the user (pick / publish)
-//   done      — produced its result (terminal success or refinement-ready idle)
-//   failed    — terminal failure
-//   cancelled — user cancelled (request pending or applied)
+// Normalized status bucket for row dot color and CTA styling:
+// running (in progress), awaiting (blocked on user), done, failed, cancelled.
 export type ActivityBucket =
   | 'running'
   | 'awaiting'
@@ -37,9 +33,7 @@ export type ActivityBucket =
 export interface ActivityItem {
   id: string;
   kind: ActivityKind;
-  // Inbound (import into Statecraft), outbound (out to a repo / tracker), or
-  // internal — a run that neither enters nor leaves the workspace, so it belongs
-  // under "All" but under neither directional tab.
+  // 'in' (import), 'out' (export/proposal), or 'internal' (shown only under "All").
   direction: 'in' | 'out' | 'internal';
   title: string;
   // The source/target line, arrow included: "← acme/web · 8 states".
@@ -48,11 +42,7 @@ export interface ActivityItem {
   eyebrow: string;
   bucket: ActivityBucket;
   statusLabel: string;
-  // Contextual call-to-action label. The whole row links to the run's detail
-  // route (below); this label just previews what the user will find there.
-  // Empty means "no next action". A terminally-cancelled run has nothing to
-  // offer, and inventing a CTA for one made the feed promise "Review & publish"
-  // on runs that could not be published.
+  // Next-action preview label; empty string when there is no next action (e.g. cancelled).
   cta: string;
   createdAt: number;
   authorName: string | null;
@@ -76,15 +66,9 @@ const RUNNING_LABEL: Record<string, string> = {
   publishing_issue: 'Publishing…',
 };
 
-// A cancel is only acknowledged at the worker's next turn boundary, usually
-// within seconds, though a mid-install build can hold it for minutes. Past this
-// the worker is gone (killed machine, crashed poll) and the row will never move
-// again, so the run is reported as cancelled rather than "Cancelling…" forever.
+// Report cancel_requested as Cancelled once the worker has likely died without acknowledging.
 const CANCEL_STALE_MS = 10 * 60_000;
 
-// One cancel vocabulary, shared by all seven normalizers. A cancel still in
-// flight keeps a CTA (there's a live run to watch); a terminally-cancelled row
-// offers nothing, because there is no next action to preview.
 function cancelRequestedFields(updatedAt: number): {
   statusLabel: string;
   cta: string;
@@ -94,9 +78,7 @@ function cancelRequestedFields(updatedAt: number): {
     : { statusLabel: 'Cancelling', cta: 'View run →' };
 }
 
-// A trace's source, as one short line. The `client` (extension) and `url` kinds
-// carry a real address, so show its host; the full URL is unbounded and blows
-// out the row. Pasted HTML has no address at all.
+// Short source label for a trace (host only, to avoid unbounded URLs).
 function captureLabel(capture: RunOf<'trace'>['capture']): string {
   if (capture.kind === 'html') return 'Pasted HTML';
   const raw = capture.sourceUrl ?? capture.url;
@@ -136,10 +118,7 @@ function repoLabel(repo?: string | null, path?: string | null, repoPath?: string
   return 'repo';
 }
 
-// -----------------------------------------------------------------------------
-// Per-kind normalizers. Each returns the ActivityItem fields specific to its
-// run shape; `createdAt`/`authorName`/`id` are stitched on by the caller.
-// -----------------------------------------------------------------------------
+// Per-kind normalizers; id, createdAt, and author fields are attached by the caller.
 
 function normalizeJourney(
   run: RunOf<'journeyImport'>,
@@ -316,8 +295,7 @@ function normalizeFigmaImport(
       cta = run.projectId ? 'Open project →' : 'View run →';
       break;
     case 'failed':
-      // A user-initiated stop lands in `failed` too (see `cancelRunRow`),
-      // so reading `status` alone would file a deliberate cancel under Failed.
+      // `cancel` fails a run no worker was holding, with phase `cancelled`.
       if (run.currentPhase === 'cancelled') {
         bucket = 'cancelled';
         statusLabel = 'Cancelled';
@@ -332,8 +310,7 @@ function normalizeFigmaImport(
       bucket = 'cancelled';
       ({ statusLabel, cta } = cancelRequestedFields(run.updatedAt));
       break;
-    // Explicit rather than a fall-through to RUNNING_LABEL: that maps
-    // `surveying` to "Surveying repo", and a Figma import has no repo.
+    // Override RUNNING_LABEL, which maps 'surveying' to "Surveying repo".
     case 'surveying':
       bucket = 'running';
       statusLabel = 'Reading the file';
@@ -367,8 +344,7 @@ function normalizeTrace(
   project: Doc<'projects'> | null,
 ): Omit<ActivityItem, 'id' | 'createdAt' | 'authorName' | 'authorEmail' | 'authorImageUrl'> {
   const source = captureLabel(run.capture);
-  // Trace is push-only from the extension now; the url/html kinds only appear
-  // on rows predating that (see `ARCHITECTURE.md`).
+  // url/html kinds only appear on legacy rows.
   const provider =
     run.capture.kind === 'client'
       ? 'Extension'
@@ -381,9 +357,7 @@ function normalizeTrace(
   let statusLabel: string;
   let cta: string;
   switch (run.status) {
-    // Like journey-import (and unlike a DS import), `idle` means the frame
-    // landed and the agent is standing by for refinement. It counts as done
-    // rather than blocked.
+    // Idle means the frame is ready for optional refinement.
     case 'idle':
       bucket = 'done';
       statusLabel = 'Ready';
@@ -428,7 +402,6 @@ function normalizeTrace(
   };
 }
 
-// Inbound component edit: reads a component's source and produces variant frames.
 function normalizeComponentImport(
   run: RunOf<'componentImport'>,
 ): Omit<ActivityItem, 'id' | 'createdAt' | 'authorName' | 'authorEmail' | 'authorImageUrl'> {
@@ -483,9 +456,7 @@ function normalizeComponentImport(
   };
 }
 
-// `direction: 'internal'` because preview builds only produce a Statecraft-only
-// bundle from a scratch copy and never write to the user's repo or third parties.
-// Shown under "All" only, not under Imports or Exports.
+// Preview builds only produce an internal bundle, so direction is 'internal'.
 function normalizePreviewBuild(
   run: RunOf<'previewBuild'>,
 ): Omit<ActivityItem, 'id' | 'createdAt' | 'authorName' | 'authorEmail' | 'authorImageUrl'> {
@@ -692,8 +663,7 @@ function normalizeExport(
       cta = 'Watch run →';
   }
 
-  // A folder run has no PR number and no meaningful base branch, so reporting
-  // "· main" for a run that never touched git would be noise.
+  // Folder runs have no PR or git branch.
   const componentDetail = cc?.length ? ` · ${cc.map((c) => c.componentName).join(', ')}` : '';
   const targetDetail = isFolder
     ? componentDetail +
@@ -720,9 +690,7 @@ function normalizeExport(
   };
 }
 
-// Batch-resolve the projects and users referenced by the merged run set, so we
-// never re-fetch the same row (a survey + its children share a project; one
-// author owns many runs).
+// Batch-resolve referenced projects and authors without duplicate fetches.
 async function resolveRefs(
   ctx: QueryCtx,
   projectIds: Set<Id<'projects'>>,
@@ -763,15 +731,12 @@ export const listWorkspaceActivity = query({
     limit: v.optional(v.number()),
   },
   handler: async (ctx, { workspaceId, limit }) => {
-    // Non-throwing membership — this is a reactively-subscribed list query, so
-    // a mid-session membership loss should degrade to empty, not throw (see
-    // `hasMembership` in backend/workspaces.ts).
+    // Reactive list query: degrade to empty on membership loss instead of throwing.
     if (!(await hasMembership(ctx, workspaceId))) return { items: [] };
 
     const total = Math.min(limit ?? 60, 200);
     const perTable = Math.min(total, 100);
 
-    // One query per kind, so each list keeps its own arm's fields.
     const [journeys, dsImports, figmaImports, traces, proposals, exports, componentImports, previewBuilds] =
       await Promise.all([
       listWorkspaceRuns(ctx, workspaceId, 'journeyImport', perTable),
@@ -791,15 +756,13 @@ export const listWorkspaceActivity = query({
       userIds.add(r.userId);
     }
     for (const r of dsImports) userIds.add(r.userId);
-    // No `projectIds.add` — the row carries its own title and frame count, so
-    // resolving the project would cost a `db.get` per run for nothing.
+    // Figma runs carry their own title and frame count, so no project lookup is needed.
     for (const r of figmaImports) userIds.add(r.userId);
     for (const r of traces) {
       if (r.projectId) projectIds.add(r.projectId);
       userIds.add(r.userId);
     }
-    // A collective component handoff has no single source project, so both
-    // guard like journey/trace rows above rather than assuming one.
+    // Collective component handoffs have no single source project.
     for (const r of proposals) {
       if (r.sourceProjectId) projectIds.add(r.sourceProjectId);
       userIds.add(r.userId);

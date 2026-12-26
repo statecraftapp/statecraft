@@ -118,16 +118,14 @@ export interface NodeBuiltinImport {
 
 export interface FreeIdentifierScan {
   /**
-   * Names referenced outright, and the actionable ones: the code runs
-   * `ElMessage(...)`, and if nothing supplies `ElMessage` that line throws.
+   * Unconditional references (e.g. `ElMessage(...)`, which throws if undefined).
    * Sorted by reference count, descending.
    */
   free: FreeIdentifier[];
   /**
    * Names only ever read behind `typeof X === 'undefined'`. Feature detection
-   * is legal on an undefined name, so these are noise unless something else
-   * points at them. They are reported separately rather than hidden. A name in
-   * both lists appears in `free`, because at least one read is unguarded.
+   * is legal on an undefined name. Reported separately; a name in both lists
+   * appears in `free` because at least one read is unguarded.
    */
   guardedOnly: string[];
   /**
@@ -153,9 +151,8 @@ export interface FreeIdentifierScan {
    */
   runtimeVerified?: boolean;
   /**
-   * Names the static scan flagged that turned out to exist once the bundle
-   * had run, because the bundle defines them itself. Kept rather than
-   * discarded so the reason a name vanished is visible in the logs.
+   * Names the static scan flagged that existed on the realm after the bundle
+   * ran. Kept for diagnostic logging.
    */
   clearedByRuntime?: string[];
 }
@@ -186,20 +183,16 @@ export function applyRuntimeProbe(
 // `setImmediate`/`clearImmediate` are absent in browsers and throw on canvas.
 const PLATFORM_GLOBALS = PLATFORM_GLOBAL_NAMES;
 
-// Names a module wrapper introduces rather than the source, in two groups with
-// two different justifications.
+// Names introduced by module wrappers rather than user source.
 const WRAPPER_NAMES = new Set([
-  // A UMD prelude tests these to decide which module system it is in, and
-  // `arguments` is bound by the language, not by a declaration Babel can see.
+  // UMD preludes test these to detect the module system; `arguments` is
+  // implicitly bound by JS functions.
   'define',
   'exports',
   'module',
   'require',
   'arguments',
-  // Nothing in our Vite browser build binds these, but `@rollup/plugin-commonjs`,
-  // which Vite uses for CJS dependencies, rewrites them inside CJS modules.
-  // Reporting them would be a standing false positive on any design system with
-  // a CJS dep, costing the agent an attempt chasing a non-bug.
+  // Rewritten by `@rollup/plugin-commonjs` inside CJS dependencies.
   '__dirname',
   '__filename',
 ]);
@@ -207,12 +200,9 @@ const WRAPPER_NAMES = new Set([
 // Caps so a pathological code-split bundle degrades to a partial scan instead
 // of blowing the build timeout.
 const MAX_CHUNKS = 400;
-// How far up from a reference we look for its `typeof` guard. A guard is
-// always a few nodes away (`typeof X !== 'undefined' && X.y.z`); anything
-// further is a different expression.
+// Max AST depth to walk up looking for a `typeof` guard (e.g. `typeof X !== 'undefined' && X.y.z`).
 const GUARD_ANCESTOR_LIMIT = 8;
-// What `'X' in <here>` has to be tested against for the test to count as a
-// feature detection rather than an ordinary property check.
+// Global objects recognized in `'X' in <obj>` feature-detection guards.
 const GLOBAL_OBJECT_NAMES = new Set(['window', 'globalThis', 'self', 'global']);
 const MAX_TOTAL_BYTES = 64 * 1024 * 1024;
 
@@ -220,7 +210,7 @@ const MAX_TOTAL_BYTES = 64 * 1024 * 1024;
  * Walk the emitted bundle starting at `entryJsAbs` and report unresolved
  * identifiers, bare external imports, and Node built-in imports.
  *
- * Follows static and dynamic relative imports rather than scanning the
+ * Follows static and dynamic relative imports instead of scanning the
  * directory (since `entryJsAbs` sits inside the user's repo). Never throws:
  * parse or I/O faults resolve to a skipped scan.
  */
@@ -269,15 +259,9 @@ export async function scanFreeIdentifiers(
   const nodeImports: NodeBuiltinImport[] = [];
   const entryDir = path.dirname(entryJsAbs);
 
-  // Two queues rather than one, and the static queue is drained completely
-  // first.
-  //
-  // Reachability from the entry by static import separates a name that throws
-  // the moment the canvas loads the bundle from one that throws when a lazy
-  // route is opened, and the two get different verdicts. Draining static first
-  // makes the classification independent of discovery order. A chunk in the
-  // static closure is always visited as static, even when a dynamic edge to it
-  // was queued earlier.
+  // Drain the static-import queue before the dynamic queue so any chunk
+  // reachable via static imports is classified as static (load-fatal), even if
+  // a dynamic import() edge queued it earlier.
   const staticQueue: string[] = [entryJsAbs];
   const dynamicQueue: string[] = [];
   let bytesRead = 0;
@@ -302,32 +286,26 @@ export async function scanFreeIdentifiers(
       try {
         code = await readFile(file, 'utf8');
       } catch {
-        // No entry file at all means `--emit-bundle` didn't run (an old CLI).
-        // Report that as skipped: an empty result here must never be read as
-        // "scanned it, found nothing".
+        // Missing entry file means `--emit-bundle` did not run (old CLI); mark
+        // skipped so callers do not treat an empty result as a clean scan.
         if (file === entryJsAbs) return done({ skipped: 'no_bundle_emitted' });
-        // A chunk the entry imports but the daemon didn't mirror. Count it:
-        // a partial scan that reports no free identifiers is not a clean
-        // bundle, and the caller has to be able to tell those apart.
+        // Count missing imported chunks so callers can detect a partial scan.
         missingChunks += 1;
         continue;
       }
       bytesRead += code.length;
       chunksScanned += 1;
 
-      // `unambiguous` rather than `module`: the daemon builds `format: 'es'`,
-      // but a scan that silently mis-scopes a CJS chunk would report the
-      // wrapper's own names as free. `errorRecovery` so one odd chunk yields a
-      // partial AST rather than taking the whole scan down.
+      // Use `unambiguous` so CJS chunks are scoped properly, and `errorRecovery`
+      // so a single malformed chunk produces a partial AST instead of aborting.
       const ast = parse(code, {
         sourceType: 'unambiguous',
         errorRecovery: true,
         plugins: ['importAttributes'],
       });
 
-      // A chunk reached only through `import()` cannot make anything fatal at
-      // load, so all of its edges, static or dynamic, stay in the dynamic
-      // queue.
+      // Chunks reached only via `import()` cannot be load-fatal, so their
+      // outgoing edges stay in the dynamic queue.
       const followStatic = staticFromEntry ? staticQueue : dynamicQueue;
 
 
@@ -391,13 +369,12 @@ export async function scanFreeIdentifiers(
       };
 
       traverse(ast, {
-        // Babel's virtual type: identifiers in value position. Excludes
-        // property keys, member-expression properties, and declaration names,
-        // which is exactly the set we want.
+        // Babel virtual type matching identifiers in value position (excludes
+        // property keys, member properties, and declarations).
         ReferencedIdentifier(p: NodePath<t.Identifier | t.JSXIdentifier>) {
           const name = (p.node as t.Identifier).name;
           if (!name) return;
-          if (p.scope.getBinding(name)) return; // declared somewhere up the chain
+          if (p.scope.getBinding(name)) return;
           const guarded = isTypeofGuarded(p, name);
           const entry = seen.get(name) ?? {
             unguarded: 0,
@@ -408,10 +385,8 @@ export async function scanFreeIdentifiers(
           entry.total += 1;
           if (!guarded) {
             entry.unguarded += 1;
-            // Only an unguarded module-scope read is fatal. A
-            // `typeof X !== 'undefined' && X` at module scope is legal on a
-            // name nothing defines, and is what most of a minified bundle's
-            // feature detection looks like.
+            // Only unguarded module-scope reads are fatal (`typeof X !== 'undefined' && X`
+            // is legal feature detection).
             if (isModuleScopeEvaluated(p)) {
               entry.moduleScope = true;
               if (staticFromEntry) entry.loadFatal = true;
@@ -432,13 +407,11 @@ export async function scanFreeIdentifiers(
             selfAssigned.add(left.property.value);
           }
         },
-        // Follow the chunk graph. Static imports/re-exports…
         ImportDeclaration(p: NodePath<t.ImportDeclaration>) {
           const spec = p.node.source.value;
           enqueueRelative(spec, file, followStatic);
-          // A bundler moves every import to the top of the chunk, outside the
-          // code of the file that wrote it. The first use of an imported name
-          // is still inside that file's code, so it is tried after the import.
+          // Bundlers hoist imports to the top of the chunk, outside the
+          // originating file's code; try the first reference after the import.
           const importSites = [
             p.node,
             ...p.node.specifiers.map((sp) => p.scope.getBinding(sp.local.name)?.referencePaths[0]?.node ?? {}),
@@ -465,8 +438,7 @@ export async function scanFreeIdentifiers(
           noteExternal(
             p.node.source.value,
             p.node.specifiers.flatMap((sp) =>
-              // `local` is the name in the source module, which is what
-              // `vue` has to provide for `export { ref } from 'vue'`.
+              // `local` is the name in the source module (e.g. `ref` in `export { ref } from 'vue'`).
               sp.type === 'ExportSpecifier' ? [sp.local.name] : ['*'],
             ),
             [p.node],
@@ -475,12 +447,9 @@ export async function scanFreeIdentifiers(
         ExportAllDeclaration(p: NodePath<t.ExportAllDeclaration>) {
           enqueueRelative(p.node.source.value, file, followStatic);
           noteNodeImport(p.node.source.value, false, [p.node]);
-          // `export * from 'vue'` asks for no name in particular, so there is
-          // nothing here that a module can fail to provide.
+          // `export * from` requests no specific named exports.
           noteExternal(p.node.source.value, ['*'], [p.node]);
         },
-        // …and `import('./chunk.js')`, which is how most of a code-split
-        // build's chunks are actually reached.
         Import(p: NodePath<t.Import>) {
           const call = p.parentPath;
           if (!call?.isCallExpression()) return;
@@ -488,9 +457,7 @@ export async function scanFreeIdentifiers(
           if (arg && arg.type === 'StringLiteral') {
             enqueueRelative(arg.value, file, dynamicQueue);
             noteNodeImport(arg.value, true, [call.node]);
-            // A dynamic import binds no names at parse time. Whatever the
-            // caller destructures off the namespace is an ordinary property
-            // read, which the browser does not refuse. Recorded as `*`.
+            // Dynamic imports bind no names at parse time; record as `*`.
             noteExternal(arg.value, ['*']);
           }
         },
@@ -511,10 +478,8 @@ export async function scanFreeIdentifiers(
     if (declaredDefines.has(name)) continue;
     if (counts.unguarded === 0) guardedOnly.push(name);
     else {
-      // A name the bundle assigns to a property somewhere is defined by the
-      // time anything reads it bare, so it is never load-fatal. It stays in
-      // `free`: only the agent's runtime probe removes it entirely, and this
-      // must not do the probe's job on a weaker signal.
+      // Names assigned as properties elsewhere in the bundle are not marked
+      // load-fatal, but stay in `free` until cleared by the runtime probe.
       const planted = selfAssigned.has(name);
       free.push({
         name,
@@ -706,7 +671,7 @@ function isModuleScopeEvaluated(p: NodePath): boolean {
 }
 
 /**
- * Returns true if this reference is guarded by a `typeof <name>` check — either
+ * Returns true if this reference is guarded by a `typeof <name>` check: either
  * directly (`typeof X`) or within a nearby conditional (`typeof X !== 'undefined' && X.y`,
  * ternary, or `if`), walking up at most `GUARD_ANCESTOR_LIMIT` ancestors and
  * stopping at the enclosing function.
@@ -790,7 +755,6 @@ function testsTypeof(node: t.Node | null | undefined, name: string): boolean {
   return false;
 }
 
-/** Queue a sibling chunk if the specifier is a relative path. */
 function enqueueRelative(spec: string, fromFile: string, queue: string[]): void {
   if (!spec.startsWith('./') && !spec.startsWith('../')) return;
   queue.push(path.resolve(path.dirname(fromFile), spec));

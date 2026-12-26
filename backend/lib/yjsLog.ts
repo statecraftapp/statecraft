@@ -25,19 +25,11 @@ export type YjsBytesRow = {
   bytes: ArrayBuffer;
 };
 
-/**
- * Defensive ceiling on total bytes returned by one byte-read call.
- *
- * Callers chunk their id lists (8 ids per call — `src/collab/chunk.ts`,
- * `daemon/core/src/backend_client.rs`) and each body is up to `MAX_ROW_BYTES`
- * (12 MiB), so 128 MiB comfortably accommodates a full 8-row chunk while still
- * bounding an unchunked caller to a re-fetchable response.
- */
+/** Max total bytes per byte-read call (fits an 8-row chunk of MAX_ROW_BYTES each). */
 export const YJS_BYTES_BUDGET = 128 * 1024 * 1024;
 
 /**
  * Ceiling on a compacted row (12 MiB).
- *
  * Exceeds the daemon's `MAX_APPEND_BYTES` (8 MiB, `daemon/core/src/sync_engine.rs`)
  * so large daemon appends can still be merged with neighbours during compaction.
  */
@@ -52,27 +44,14 @@ export const COMPACT_TRIGGER_ROWS = 64;
 /** `clientId` of a merged row. No client may use it, because clients skip their own rows. */
 export const COMPACTED = 'server:compact';
 
-/**
- * Sampling rate for the append-time compaction trigger: roughly one check per
- * this many appends. Sampling rather than a denormalised row count on the
- * `projects` row, which would patch a hot document on every append and produce
- * OCC conflicts on the interactive editing path.
- */
+/** Check compaction roughly once per N appends to avoid patching the projects row on every write. */
 export const TRIGGER_SAMPLE_RATE = 64;
 
-// These live here rather than in `backend/yjsCompaction.ts` so the append path
-// can read them without the two modules importing each other. `yjsCompaction`
-// re-exports them.
+// Defined here (re-exported by `backend/yjsCompaction.ts`) to avoid circular imports.
 
 /**
- * Append one update to a project's log.
- *
- * Writes the metadata row and its body as one transaction, and records
- * `byteLength` on the metadata row so readers can budget without touching a
- * blob. Returns the metadata id, which is the log's stable identity: clients
- * hold these ids across calls (`getBytes({ids})`) and the ids must survive
- * compaction, which is why the durable ids live on the metadata table rather
- * than the body table.
+ * Append an update and its body in one transaction, returning the metadata id.
+ * Metadata ids are the stable row identity across compaction and `getBytes({ids})` calls.
  */
 export async function appendYjsRow(
   ctx: MutationCtx,
@@ -89,9 +68,8 @@ export async function appendYjsRow(
     kind: args.kind,
     byteLength: args.bytes.byteLength,
   });
-  // A component edit records when its content changed on its own row. The
-  // log's times do not do: compaction merges rows into the oldest one. Only
-  // component edits are patched, so other projects' rows stay cold.
+  // Track contentChangedAt on component-import projects because compaction
+  // merges rows into the oldest timestamp. Other project types stay unpatched.
   // includes-trash: a room may still be saving.
   const project = await ctx.db.get(args.projectId);
   if (project?.source === 'component-import') {
@@ -106,19 +84,7 @@ export async function appendYjsRow(
   return updateId;
 }
 
-/**
- * Occasionally check whether this project's log needs compacting.
- *
- * Sampled rather than checked on every append: the check is cheap but not free,
- * and the alternative, a denormalised row count on the `projects` row, would
- * patch a hot document on every keystroke-driven append and produce OCC
- * conflicts on the interactive editing path.
- *
- * `Math.random()` is deterministic per execution in Backend and legal in a
- * mutation (verified). Sampling only delays compaction; the cron in
- * `backend/crons.ts` is the backstop for a project that stops being edited just
- * under the sample rate.
- */
+/** Sampled compaction trigger; `backend/crons.ts` is the backstop for quiet projects. */
 async function maybeScheduleCompaction(
   ctx: MutationCtx,
   projectId: Id<'projects'>,
@@ -128,13 +94,7 @@ async function maybeScheduleCompaction(
   await ctx.scheduler.runAfter(0, internal.yjsCompaction.compactProject, { projectId });
 }
 
-/**
- * Does this project's log have any rows at all?
- *
- * The seed paths use this to decide whether to write a bootstrap snapshot, so it
- * runs on projects whose log may be enormous. `.first()` reads one metadata row
- * and nothing else, which holds only because the bytes left the row.
- */
+/** True if the project has any log rows (reads a single metadata row). */
 export async function hasYjsRows(
   ctx: QueryCtx,
   projectId: Id<'projects'>,
@@ -147,13 +107,8 @@ export async function hasYjsRows(
 }
 
 /**
- * Metadata for a project's log, oldest first.
- *
- * `since` is an exclusive lower bound on `_creationTime`; the `by_project` index
- * doubles as `(projectId, _creationTime)` under Backend's auto-append rule, so
- * the same index serves both the bounded and unbounded scan. Sorted explicitly
- * because apply order is causal order, which `snapshot`-then-`update`
- * sequencing depends on.
+ * Metadata for a project's log, sorted oldest first for causal apply order.
+ * `since` is an exclusive lower bound on `_creationTime`.
  */
 export async function readYjsMetasForProject(
   ctx: QueryCtx,
@@ -182,13 +137,7 @@ export async function readYjsMetasForProject(
   }));
 }
 
-/**
- * The body row for an update id, or null.
- *
- * The single place either table is addressed by update id. Compaction needs the
- * row itself (it patches the bytes in place), everything else needs only the
- * bytes, so both spellings exist rather than one caller reaching past the other.
- */
+/** Return the body document for an update id (used by compaction to patch in place). */
 export async function readYjsBodyRow(
   ctx: QueryCtx,
   updateId: Id<'yjsUpdates'>,
@@ -199,14 +148,7 @@ export async function readYjsBodyRow(
     .unique();
 }
 
-/**
- * The bytes for one update id.
- *
- * Returns null when the body row does not exist, either a row mid-write or one
- * a missed delete site orphaned. Callers skip nulls rather than throwing: a
- * short read is already the contract (every caller re-requests unreturned ids),
- * whereas a throw would take down the whole project load.
- */
+/** Return bytes for an update id, or null if missing (callers skip nulls and re-request). */
 export async function readYjsBodyById(
   ctx: QueryCtx,
   updateId: Id<'yjsUpdates'>,
@@ -216,16 +158,9 @@ export async function readYjsBodyById(
 }
 
 /**
- * Bytes for a batch of ids, budget-enforced.
- *
- * `filter` scopes the batch. Callers that know which project the ids must
- * belong to pass a predicate, so a caller mixing in another project's ids gets
- * them dropped rather than served.
- *
- * The budget is checked against `byteLength` on the metadata row before the body
- * is read, so an oversized batch costs metadata reads rather than blobs. Rows
- * predating the backfill have no `byteLength` and fall back to measuring the
- * body after reading it, which is what the old code did for every row.
+ * Read update bodies for a batch of ids up to `YJS_BYTES_BUDGET`.
+ * Checks `byteLength` on metadata before reading blobs (falling back to body size
+ * on legacy rows). Always serves at least one row so oversized rows remain readable.
  */
 export async function readYjsBytesByIds(
   ctx: QueryCtx,
@@ -238,11 +173,6 @@ export async function readYjsBytesByIds(
     const row = await ctx.db.get(id);
     if (!row) continue;
     if (filter && !(await filter(row))) continue;
-    // Stop before we'd exceed the budget, using the metadata row's size hint so
-    // an oversized batch costs metadata reads rather than blobs. Callers treat
-    // unreturned ids as "not yet fetched" and re-request them on a later poll.
-    // Never truncate to nothing: one oversized row must still be served, or it
-    // could never be read at all.
     if (
       results.length > 0 &&
       row.byteLength !== undefined &&
@@ -252,8 +182,7 @@ export async function readYjsBytesByIds(
     }
     const bytes = await readYjsBodyById(ctx, row._id);
     if (!bytes) continue;
-    // Rows predating the `byteLength` backfill have no hint, so fall back to
-    // measuring after the read, as every row used to do.
+    // Legacy rows without byteLength: enforce budget after reading.
     if (results.length > 0 && total + bytes.byteLength > YJS_BYTES_BUDGET) break;
     total += bytes.byteLength;
     results.push({
@@ -300,16 +229,8 @@ export async function deleteYjsMetasForProject(
 }
 
 /**
- * Collect body rows whose metadata row is gone, one bounded page per call.
- *
- * A body is garbage exactly when its parent is gone, so this needs no "except
- * these ids" argument. `rebaseFramework` deletes the old metadata and inserts a
- * fresh seed in the same transaction, and the seed's body is kept because the
- * seed's metadata row exists.
- *
- * Paginated rather than repeatedly `.take()`-ing, because live bodies are
- * skipped rather than deleted, so a take-based loop would re-read the same live
- * prefix forever.
+ * Delete one page of orphaned body rows (those whose metadata row no longer exists).
+ * Uses pagination because live rows are skipped and `.take()` would stall on them.
  */
 export async function sweepOrphanBodies(
   ctx: MutationCtx,
@@ -331,13 +252,7 @@ export async function sweepOrphanBodies(
   return { done: page.isDone, cursor: page.continueCursor, deleted };
 }
 
-/**
- * Is this project's log over `limit` rows?
- *
- * `.take(limit + 1)` rather than a count: Backend has no count, and this must not
- * degrade into the full scan the split exists to avoid. Metadata rows are ~150
- * bytes, so even a large limit is cheap.
- */
+/** True if the project's log has more than `limit` rows (bounded `.take(limit + 1)`). */
 export async function yjsRowCountAtLeast(
   ctx: QueryCtx,
   projectId: Id<'projects'>,
@@ -369,14 +284,9 @@ export async function lastChangeBefore(
 }
 
 /**
- * The log's generation: the id of its oldest metadata row, or null when empty.
- *
- * Compaction merges rows into a surviving head row and never deletes the
- * oldest row, so the generation is stable across compaction. A reset
- * (`rebaseFramework`, or anything that drops the whole log and reseeds it)
- * replaces the oldest row, so the generation changes. Clients record the
- * generation they hydrated from, and writes stamped with an older generation
- * are refused, so content from before a reset can never be merged back in.
+ * Log generation: id of the oldest metadata row, or null when empty.
+ * Stable across compaction (which keeps the oldest row) and changes on full
+ * resets (e.g. `rebaseFramework`), allowing writes from stale generations to be rejected.
  */
 export async function readYjsGeneration(
   ctx: QueryCtx,
@@ -432,17 +342,14 @@ export async function loadProjectDoc(
   return doc;
 }
 
-/** Which changes `doc` holds, as bytes that can be stored. */
 export function stateVectorOf(doc: Y.Doc): ArrayBuffer {
   return new Uint8Array(Y.encodeStateVector(doc)).buffer;
 }
 
 /**
- * Replace the log with `doc` as it is now, so text deleted from it is gone from
- * the database. Merging rows keeps deleted text, and encoding the document does
- * not. The first row keeps its ID, because a new one tells clients that the
- * project was reset. The new last row holds everything, so a client that had
- * not read the removed rows still gets them.
+ * Rewrite the log from `doc`'s current state so deleted content is purged from storage.
+ * Keeps the first row's id (emptied) to preserve the log generation, and appends the
+ * encoded state as a new row so lagging clients still receive it.
  */
 export async function rewriteYjsLog(
   ctx: MutationCtx,

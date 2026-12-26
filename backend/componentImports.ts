@@ -54,22 +54,13 @@ import {
 import { bundleUrlsForWorker } from './lib/bundlePeers';
 import { getLiveProject, liveComponentProject } from './lib/liveProject';
 
-// This module is the facade for `runs` rows with `kind: 'componentImport'`.
-// Function names are unchanged; every run id is checked to be this kind.
 const KIND = 'componentImport' as const;
 const runIdArg = v.id('runs');
 
-// Guard rails on persisted text. `baseSource` is a whole source file, so it gets
-// real headroom — but not unbounded: it rides a Backend doc (1 MB cap) alongside
-// the rest of the row, and a component file large enough to trip this is one the
-// inline step was never going to handle well anyway.
+// Caps on persisted text (baseSource rides a 1 MB Backend doc alongside the rest of the row).
 const MAX_BASE_SOURCE_CHARS = 400_000;
 const MAX_COMPONENT_NAME_CHARS = 200;
 const MAX_SOURCE_PATH_CHARS = 1_000;
-
-// -----------------------------------------------------------------------------
-// Shared lookups
-// -----------------------------------------------------------------------------
 
 /**
  * Enforces one project per component and backs the Edit-vs-Open branch
@@ -118,22 +109,14 @@ export function assertComponentInlineable(ds: Doc<'designSystems'>): void {
       message: `"${ds.name}" has no repository on record, so there's nothing to read the component's source from. Re-import it to enable component editing.`,
     });
   }
-  // Both React and Vue have render-verification harnesses, so no framework gate is needed.
 }
 
-/**
- * Preview-build gate: runs `assertComponentInlineable` first (a system that cannot
- * be inlined cannot have pending edits to preview), plus any preview-only checks.
- */
+/** Preview-build gate: runs `assertComponentInlineable` plus any preview-only checks. */
 export function assertComponentPreviewable(ds: Doc<'designSystems'>): void {
   assertComponentInlineable(ds);
 }
 
-/**
- * Refuse a component the build found the bundle re-exports from an installed
- * npm package, such as `Button` from `@usememos/ui`. Its source is not in the
- * repository, so a run could only fail at "Find the component".
- */
+/** Reject components re-exported from an installed npm package (not editable in the repo). */
 export function assertComponentInRepository(ds: Doc<'designSystems'>, componentName: string): void {
   const fromPackage = componentPackage(ds.packageExports, componentName);
   if (fromPackage) {
@@ -145,21 +128,14 @@ export function assertComponentInRepository(ds: Doc<'designSystems'>, componentN
   }
 }
 
-// -----------------------------------------------------------------------------
-// User-facing: create / cancel / refine + reads
-// -----------------------------------------------------------------------------
-
 export const create = mutation({
   args: {
     workspaceId: v.id('workspaces'),
     designSystemId: v.id('designSystems'),
     componentName: v.string(),
-    // The name of the user's coding agent, when it carries out the model
-    // part in place of an Anthropic key. See `localAgentTasks.ts`.
+    // Coding agent name when a local agent runs the model step instead of an Anthropic key.
     codingAgent: v.optional(v.string()),
-    // The label of the folder this machine has connected for the design
-    // system, when the editor found one. A coding-agent run in Local mode
-    // reads that folder. The design system's stored source is not changed.
+    // Connected local folder label for Local-mode coding-agent runs; does not mutate the DS row.
     connectedFolderLabel: v.optional(v.string()),
   },
   handler: async (ctx, { workspaceId, designSystemId, componentName, codingAgent, connectedFolderLabel }) => {
@@ -185,8 +161,7 @@ export const create = mutation({
     assertComponentInlineable(ds!);
     assertComponentInRepository(ds!, name);
 
-    // Edit-vs-Open, enforced server-side rather than trusted from the UI: a
-    // double-click races two `create` calls past any client-side check.
+    // Enforce one project per component server-side to prevent duplicate projects on concurrent clicks.
     const existing = await findComponentProject(ctx, designSystemId, name);
     if (existing) {
       return { alreadyEditing: true as const, projectId: existing._id, runId: null, readsFolder: false };
@@ -205,8 +180,7 @@ export const create = mutation({
       designSystemId,
       componentName: name,
       framework: ds!.framework ?? 'react',
-      // Snapshotted rather than read live at build time, so a re-import of the
-      // system mid-flight can't redirect an in-flight clone.
+      // Snapshot repoSource so a mid-flight DS re-import cannot redirect the clone.
       repoSource: folder ?? ds!.repoSource!,
       ...(folder && ds!.repoSource
         ? { prBase: { repo: ds!.repoSource.repo, ref: ds!.repoSource.ref } }
@@ -218,8 +192,7 @@ export const create = mutation({
     if (codingAgent) {
       await openLocalAgentHandoff(ctx, { runId, userId: member.userId, workspaceId, agentName: codingAgent });
     }
-    // `readsFolder`: the run reads a folder on this machine, so the editor
-    // asks the daemon to record it before the worker claims the run.
+    // True when the run reads a local folder, signaling the editor to register it with the daemon.
     return { alreadyEditing: false as const, projectId: null, runId, readsFolder: folder !== null };
   },
 });
@@ -259,8 +232,6 @@ export const getById = query({
     if (!run) return null;
     const member = await requireMembership(ctx, run.workspaceId);
     if (!member) return null;
-    // How many frames the component's project has, so a run that failed
-    // can say whether it built anything.
     const project = run.projectId ? await getLiveProject(ctx, run.projectId) : null;
     return { ...run, frameCount: project?.statesCount ?? 0 };
   },
@@ -269,10 +240,7 @@ export const getById = query({
 export const listForWorkspace = makeRunListAllForWorkspace(KIND);
 export const listTurns = makeRunListTurns(KIND);
 
-// -----------------------------------------------------------------------------
-// Worker-facing. Every function here is service-token gated, not user-auth
-// gated, since the worker has no user session.
-// -----------------------------------------------------------------------------
+// Worker-facing endpoints (service-token gated).
 
 export const update = mutation({
   args: {
@@ -299,11 +267,7 @@ export const update = mutation({
     await requireRunToken(ctx, serviceToken, runId, 'journey:run');
     const row = await requireRunOfKind(ctx, runId, KIND);
 
-    // Same transition guard the outbound families use. A cancel that lands
-    // mid-run flips the row to `cancel_requested`; the next bare phase update
-    // trips the second branch, which the worker classifies via
-    // `isCancelStateError` (hint `cancel-state-transition`) to finalize a
-    // clean cancelled state, so do not reword that hint.
+    // Keep the 'cancel-state-transition' hint stable; the worker matches it via isCancelStateError.
     if (patch.status !== undefined) {
       if (isTerminal(row.status)) {
         throwAppError('CONFLICT', {
@@ -370,10 +334,7 @@ export const getRunStatus = query({
     await peekRunToken(ctx, serviceToken, runId, 'journey:run');
     const run = await getRunOfKind(ctx, runId, KIND);
     if (!run) return { ...VANISHED_RUN_STATUS, attemptId: undefined, projectId: null };
-    // `queuedCount` is required: the shared agent loop polls it to notice a
-    // refinement the user queued mid-run. Without it the loop reads `undefined`,
-    // concludes nothing is waiting, and silently drops the refinement. That is
-    // why this mirrors traceRuns rather than inventing its own shape.
+    // Keep `queuedCount` in sync with traceRuns; the shared agent loop polls it for mid-run refinements.
     return {
       status: run.status,
       queuedCount: run.queuedUserPrompts.filter((p) => p.consumedAt === undefined).length,
@@ -394,9 +355,7 @@ export const getDsForRun = query({
     await peekRunToken(ctx, serviceToken, runId, 'journey:run');
     const run = await requireRunOfKind(ctx, runId, KIND);
     const ds = await ctx.db.get(run.designSystemId);
-    // Throw rather than return null: the shared loop's client types this as
-    // non-nullable (a run always has a design system), and a null here would
-    // surface as an opaque property access far from the cause.
+    // Shared loop client expects a non-null design system.
     if (!ds) throwAppError('NOT_FOUND', { resource: 'design-system' });
     const { bundleJsUrl, bundleCssUrl } = await bundleUrlsForWorker(ctx.storage, ds);
     const dsBody = await readDesignSystemBody(ctx, ds);
@@ -414,14 +373,7 @@ export const getDsForRun = query({
   },
 });
 
-/**
- * Least-privilege GitHub token for cloning the design system's repo.
- *
- * `contents: 'read'` and nothing else — this half never writes to the repo. The
- * PR is the outbound agent's job, and handing a prompt-injectable inline loop
- * write capability it has no use for is exactly the kind of ambient authority
- * agent-security.md exists to prevent.
- */
+/** Mint a read-only (`contents: 'read'`) repo credential for cloning the design system. */
 export const getRepoCredentialForRun = action({
   args: { serviceToken: v.string(), runId: runIdArg },
   handler: async (ctx, { serviceToken, runId }): Promise<RepoCredential | null> => {
@@ -441,8 +393,7 @@ export const _resolveRunForRepoCredential = internalQuery({
   handler: async (ctx, { serviceToken, runId }) => {
     await peekLiveRunToken(ctx, serviceToken, runId, 'journey:run');
     const run = await requireRunOfKind(ctx, runId, KIND);
-    // `toRepoRef` returns null for folder sources, which are served over the
-    // folder relay and need no credential.
+    // Returns null for folder sources, which use the folder relay.
     return { userId: run.userId, repoRef: toRepoRef(run.repoSource) };
   },
 });
@@ -456,12 +407,7 @@ export const mintProjectForRun = mutation({
     name: v.string(),
     goal: v.string(),
     description: v.string(),
-    // Optional, and normally absent. The shared `ProjectMutator.init` is generic
-    // across every run family and passes only name, goal and description, so
-    // requiring this here would make the mutator unusable for component runs.
-    // The worker persists the located path onto the run row before minting, so
-    // it is read from there instead. The argument stays for direct callers (dev
-    // helpers, future tooling) and wins when supplied.
+    // Optional because ProjectMutator.init is generic; falls back to run.componentSourcePath.
     componentSourcePath: v.optional(v.string()),
   },
   handler: async (
@@ -483,17 +429,13 @@ export const mintProjectForRun = mutation({
       });
     }
 
-    // Re-check uniqueness at mint time, not just at create time. Two runs can
-    // race past `create`'s check if they were queued before either minted, and
-    // the loser must adopt the winner's project rather than mint a second one.
+    // Re-check uniqueness at mint time in case two queued runs raced past create().
     const existing = await findComponentProject(ctx, run.designSystemId, run.componentName);
     if (existing) {
       await patchRun(ctx, runId, KIND, { projectId: existing._id, updatedAt: Date.now() });
       return { projectId: existing._id };
     }
 
-    // Prefer the explicit arg; otherwise the path the worker recorded on the
-    // run when it located the component.
     const sourcePath = componentSourcePath ?? run.componentSourcePath;
     if (!sourcePath) {
       throwAppError('VALIDATION', {
@@ -518,9 +460,7 @@ export const mintProjectForRun = mutation({
       createdBy: run.userId,
       updatedAt: Date.now(),
       framework: run.framework,
-      // Deliberately omit `shareSlug`: component projects are uncommitted DS
-      // internals, not shareable work. `play.resolveProjectBySlug` also refuses
-      // them as a second guard.
+      // Omit shareSlug: component projects are internal DS edits (also blocked in play.resolveProjectBySlug).
       source: 'component-import',
       componentContext: {
         designSystemId: run.designSystemId,
@@ -612,14 +552,10 @@ export const createLocalEdit = mutation({
         hint: 'cross-workspace',
       });
     }
-    // Same gate as the in-app path. A CLI caller isn't a reason to relax it:
-    // the github/builtin clauses are about whether the result can ever be
-    // handed off at all.
     assertComponentInlineable(ds!);
     assertComponentInRepository(ds!, name);
 
-    // Idempotent: re-adopt an existing component project rather than minting a
-    // second one for the same component.
+    // Reuse existing component project if already open.
     const existing = await findComponentProject(ctx, designSystemId, name);
     if (existing) {
       const context = replacedSourcePath(existing.componentContext, sourcePath, replaceSourcePath === true);
@@ -652,7 +588,7 @@ export const createLocalEdit = mutation({
       createdBy: member.userId,
       updatedAt: Date.now(),
       framework: ds!.framework ?? 'react',
-      // No `shareSlug` — see `mintProjectForRun` for why.
+      // Omit shareSlug (see mintProjectForRun).
       source: 'component-import',
       componentContext: {
         designSystemId,

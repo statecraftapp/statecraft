@@ -68,17 +68,11 @@ pub(crate) async fn cmd_design_system_create(args: DsCreateArgs) -> Result<()> {
 
     let client = signed_in_client()?;
     let ws = resolve_workspace_for_create(&client, args.workspace.as_deref()).await?;
-    // Only send framework to Backend when it isn't the implicit React
-    // default — matches the pattern used by init-live (see
-    // `daemon/core/src/live_source/init.rs` `framework_for_backend`).
+    // Only send framework when it is not the implicit React default.
     let framework_for_backend = if framework == "react" { None } else { Some(framework.as_str()) };
-    // `design-system create` has no `--slug` flag — the slug is always derived
-    // from the name server-side, so pass `None`. (Only `init-live`, which does
-    // take `--slug`, pins an explicit slug — see init.rs.)
+    // `design-system create` has no `--slug` flag; the server derives it from
+    // the name. No folder label since stubs have no local repo.
     let created = client
-        // No folder label: `design-system create` makes a stub targeting an npm
-        // package, ESM URL or CSS framework, with no local repo behind it.
-        // That is what distinguishes it from `import` (live).
         .create_design_system(&ws.id, trimmed_name, &yaml, framework_for_backend, None, None)
         .await?;
     println!(
@@ -106,19 +100,11 @@ pub(crate) fn ensure_unset(flag: &str, value: &Option<String>) -> Result<()> {
     Ok(())
 }
 
-// -----------------------------------------------------------------------------
-// Component editing (issue #164, decision 5)
-// -----------------------------------------------------------------------------
-
-/// `design-system connect` — record where a design system's source lives.
+/// `design-system connect`: record where a design system's source lives.
 ///
-/// The folder arm writes both halves, and the order matters. Validate locally
-/// first so a mistyped path costs nothing, then the server (the gate component
-/// editing reads), then this machine's registry (what actually serves the
-/// files). A row that says a source exists while no machine knows where it is
-/// fails later with `folder_connect_failed`, by which point the cause is no
-/// longer visible, so a failed local write is reported loudly rather than as
-/// success.
+/// For `--folder`, validate locally first, then update the server, then write
+/// this machine's registry. A failed local write returns an error so the user
+/// does not hit an unexplained `folder_connect_failed` later.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn cmd_design_system_connect(
     ds_ref: &str,
@@ -149,9 +135,7 @@ pub(crate) async fn cmd_design_system_connect(
                     root.display()
                 );
             }
-            // A label rather than the path: the server records a display name
-            // so a teammate can see that it is folder-backed without learning
-            // anything about this machine's filesystem.
+            // Send only the directory name so the server does not store local paths.
             let label = root
                 .file_name()
                 .map(|s| s.to_string_lossy().to_string())
@@ -199,8 +183,7 @@ pub(crate) async fn cmd_design_system_connect(
         (None, Some(spec)) => {
             let spec = spec.trim();
             validate_repo_spec(spec, host)?;
-            // Issue #207: `--host` picks the credential-holding arm. Without it
-            // this is the GitHub App path, unchanged.
+            // `--host` selects generic git with credentials; otherwise use the GitHub App path.
             let mut source = match host {
                 Some(h) => serde_json::json!({ "kind": "git", "host": h, "repoPath": spec }),
                 None => serde_json::json!({ "kind": "github", "repo": spec }),
@@ -417,12 +400,9 @@ pub(crate) async fn cmd_design_system_rm(ds_ref: &str, yes: bool) -> Result<()> 
         ws_slug, ds.slug
     );
 
-    // If this DS was a registered live source, tear down its
-    // per-machine registry entry too. Deleting only the Backend
-    // row leaves the registration orphaned, which caused the slug divergence on
-    // a later re-import (#183 Bug C). Most design systems are not live sources,
-    // so a missing registry entry is a harmless no-op; `unregister_live` is
-    // called only when an entry matches, since it errors on no-match.
+    // Remove any matching live-source registry entry so re-importing does not
+    // collide with an orphaned registration. Check first because `unregister_live`
+    // errors if no entry exists.
     let is_live_source = registry::for_workspace(&ds.workspace_id)
         .map(|entries| entries.iter().any(|e| e.slug == ds.slug))
         .unwrap_or(false);
@@ -432,8 +412,7 @@ pub(crate) async fn cmd_design_system_rm(ds_ref: &str, yes: bool) -> Result<()> 
                 println!("Removed live-source registration for {}/{}.", ws_slug, ds.slug);
             }
             Err(err) => {
-                // Raced with another caller, or a corrupt registry — non-fatal;
-                // the Backend row is already gone, so don't fail the command.
+                // Non-fatal: the Backend row is already deleted.
                 eprintln!(
                     "Note: live-source teardown for {}/{} did not complete: {err:#}",
                     ws_slug, ds.slug,
@@ -455,16 +434,8 @@ pub(crate) struct InstallPromptInputs<'a> {
     pub(crate) non_interactive: bool,
 }
 
-/// Build an [`InstallConfig`] from CLI flags, optionally prompting for
-/// missing fields when stdin is a TTY (and the user didn't pass
-/// `--non-interactive`). Per the "ask, don't detect" memo we never walk
-/// the filesystem looking for a workspace root or guess at the user's
-/// intent — every prompt's default is just "today's behaviour", which the
-/// user explicitly confirms or overrides.
-///
-/// In non-interactive mode (no TTY, or `--non-interactive`) the function
-/// returns whatever the flags supply (or all-defaults when nothing is
-/// passed) so existing scripted callers behave exactly as before.
+/// Build an [`InstallConfig`] from CLI flags, prompting for missing fields when
+/// stdin is a TTY and no flags or `--non-interactive` were passed.
 pub(crate) fn collect_install_config(inputs: InstallPromptInputs<'_>) -> Result<InstallConfig> {
     use dialoguer::{theme::ColorfulTheme, Confirm, Input};
     use std::io::IsTerminal;
@@ -479,9 +450,6 @@ pub(crate) fn collect_install_config(inputs: InstallPromptInputs<'_>) -> Result<
         !inputs.non_interactive && std::io::stdin().is_terminal() && !any_flag_supplied;
 
     if !interactive {
-        // Either non-interactive mode, no TTY, or the user already supplied
-        // some flags (in which case we skip prompts to avoid blocking on
-        // stdin in scripts). Whatever they passed is what they get.
         if inputs.install_command.is_some()
             && (inputs.package_manager.is_some() || inputs.skip_install)
         {
@@ -490,10 +458,7 @@ pub(crate) fn collect_install_config(inputs: InstallPromptInputs<'_>) -> Result<
                  will be ignored at build time."
             );
         }
-        // The package manager comes from --package-manager or the
-        // `packageManager` field in package.json. Nothing else is read, and
-        // there is no default. When neither names one, say what to add: a
-        // build that installs fails until one is set.
+        // Package manager comes from --package-manager or package.json; warn if neither is set.
         let package_manager = inputs.package_manager.clone();
         if package_manager.is_none() && inputs.install_command.is_none() && !inputs.skip_install {
             let probe = match inputs.install_cwd.as_deref() {
@@ -527,7 +492,6 @@ pub(crate) fn collect_install_config(inputs: InstallPromptInputs<'_>) -> Result<
         "  (Enter accepts the shown default. Press ctrl-c to abort and re-run with flags.)"
     );
 
-    // 1. Where to run install from.
     let cwd_default = ".".to_string();
     let install_cwd_str: String = Input::with_theme(&ColorfulTheme::default())
         .with_prompt(format!(
@@ -547,7 +511,6 @@ pub(crate) fn collect_install_config(inputs: InstallPromptInputs<'_>) -> Result<
         Some(install_cwd_str.trim().to_string())
     };
 
-    // 2. Optional verbatim install command (advanced).
     let install_command_str: String = Input::with_theme(&ColorfulTheme::default())
         .with_prompt("Custom install command (advanced; leave blank to choose a package manager next)")
         .default(String::new())
@@ -559,11 +522,8 @@ pub(crate) fn collect_install_config(inputs: InstallPromptInputs<'_>) -> Result<
         if t.is_empty() { None } else { Some(t) }
     };
 
-    // 3. Package manager — only relevant when install_command isn't set.
-    //    The default is the `packageManager` field in package.json, when
-    //    there is one. Otherwise there is no default and the user must pick.
-    //    Lockfiles are not read. Whatever the user picks is written to the
-    //    manifest, so every build uses the same package manager.
+    // Package manager (skipped when install_command is set). Defaults to
+    // package.json's `packageManager` field; lockfiles are not read.
     let package_manager = if install_command.is_some() {
         None
     } else {
@@ -594,7 +554,6 @@ pub(crate) fn collect_install_config(inputs: InstallPromptInputs<'_>) -> Result<
         Some(parse_package_manager_flag(&pm_str).map_err(anyhow::Error::msg)?)
     };
 
-    // 4. Skip install. Only relevant when install_command isn't set.
     let skip_install = if install_command.is_some() {
         false
     } else {
@@ -611,11 +570,7 @@ pub(crate) fn collect_install_config(inputs: InstallPromptInputs<'_>) -> Result<
         );
     }
 
-    // 5. Optional workspace build command — same "advanced" flavour as the
-    //    install command above. We don't try to detect the right value
-    //    (each monorepo uses a different runner — pnpm -r build, turbo,
-    //    nx, custom scripts); the user names it themselves or leaves
-    //    blank to skip the post-install build step.
+    // Optional post-install workspace build command for monorepos.
     let workspace_build_command_str: String = Input::with_theme(&ColorfulTheme::default())
         .with_prompt(
             "Workspace build command (advanced; for monorepos that need to build siblings first)",
@@ -1222,7 +1177,6 @@ pub(crate) async fn cmd_design_system_update(ds_ref: &str, wait: bool) -> Result
         anyhow::bail!("{LOCAL_MODE_UPDATE_REFUSAL}");
     }
     let (ws_slug, ds) = resolve_design_system(&client, ds_ref).await?;
-    // A server that refuses explains why. The error carries its message.
     client
         .mutation("repoUpdates:requestRepoUpdate", serde_json::json!({ "designSystemId": ds.id }))
         .await?;

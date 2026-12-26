@@ -26,15 +26,12 @@ const BIN = process.env.STATECRAFT_BIN ?? 'statecraft';
 
 // Manifest keys that a CLI older than `since` silently ignores
 // (`daemon/core/src/live_source/manifest.rs` has no `deny_unknown_fields`).
-// Gated per-key rather than globally so deploying the worker ahead of a CLI
-// release only blocks runs that actually need the new key. Bump when adding keys.
+// Gated per-key so deploying the worker ahead of a CLI release only blocks
+// runs that need the new key. Bump when adding keys.
 const VERSION_GATED_KEYS: Array<{ key: string; since: string; needs: (c: ProposedConfigPatch) => boolean }> = [
   {
-    // A 3.7.0 or older binary has no `install.registry`. It is not in that
-    // binary's known-key list either, so it warns rather than going silent —
-    // but the build still installs from the registry the repo's `.npmrc`
-    // names, which is the one we have no token for, so it fails at install
-    // with an auth error that says nothing about the key being dropped.
+    // Binaries <= 3.7.0 lack `install.registry` and fall back to the repo's
+    // `.npmrc` registry, failing install with an uninformative auth error.
     key: 'install.registry',
     since: '3.7.1',
     needs: (c) => c.registry != null && Object.keys(c.registry).length > 0,
@@ -58,31 +55,20 @@ const VERSION_GATED_KEYS: Array<{ key: string; since: string; needs: (c: Propose
       Object.keys(c.extraPackages).length > 0,
   },
   {
-    // A 3.6.4 binary has `peers` in SERVER_OWNED_KEYS and drops the key with
-    // no warning. Since issue #280 inlining a private copy is the NORMAL
-    // outcome for a live build, so that is no longer the harm; the harm is
-    // narrower and still real. A peer names a package the repo does not
-    // itself resolve — that is now the only reason to write one — so on a
-    // 3.6.4 binary it is neither externalised nor inlinable and the build
-    // fails to resolve it. Note also that the two binaries produce DIFFERENT
-    // bundles from the same manifest: identity-only externals is not a
-    // manifest key, so it cannot be gated and ships with the binary.
+    // 3.6.4 drops `peers` without warning, causing builds with unresolved
+    // external peers to fail.
     key: 'peers',
     since: '3.6.5',
     needs: (c) => (c.peers?.length ?? 0) > 0,
   },
   {
-    // An older binary's `AliasRaw` has a required `path`, so it fails with a
-    // serde "missing field `path`" rather than dropping the key. That is loud
-    // but names the wrong thing. Gate it so the message says what is wrong.
+    // Older binaries require `AliasRaw.path` and fail with a misleading serde error.
     key: 'aliases[].source',
     since: '3.6.3',
     needs: (c) => c.aliases?.some((a) => a.source != null) ?? false,
   },
   {
-    // Same shape: an older binary's `BuildRaw.entry` is required, so it fails
-    // with a serde error naming `entry` rather than explaining that the key
-    // this config needs is new.
+    // Older binaries require `BuildRaw.entry` and fail with a misleading serde error.
     key: 'build.entrySource',
     since: '3.6.3',
     needs: (c) => c.entrySource != null,
@@ -123,16 +109,8 @@ async function readCliVersion(): Promise<string | null> {
   return cliVersionCache;
 }
 
-// 20 minutes, which covers full pnpm-workspace installs on large monorepos
-// (dub: ~2.7GB node_modules across apps/* + packages/* + packages/embeds/*,
-// 12-15min on shared-cpu-2x with a cold pnpm store) plus the Vite build
-// itself. Smaller DSes finish in <2min so the cap is rarely hit; it covers the
-// case where the agent is verifying against something genuinely big. The
-// daemon's internal vite-build cap stays at 10 min, while this outer cap covers
-// install + build + I/O together.
-// Overridable so the containment behaviour (SIGTERM ladder + orphan sweep) can
-// be exercised in seconds rather than twenty minutes. Not something to set in
-// production.
+// 20-minute outer cap covering install + build + I/O (the daemon's internal
+// vite-build cap is 10 minutes). Overridable via `DS_BUILD_TIMEOUT_MS` for tests.
 const BUILD_TIMEOUT_MS = Number(process.env.DS_BUILD_TIMEOUT_MS ?? 20 * 60 * 1000);
 
 export const STAGED_DIR_NAME = '_statecraft_import_staged';
@@ -307,10 +285,7 @@ export interface DryBuildOutcome {
    * `processRun` uploads it on `finalize` when `buildConfigHash` still matches.
    */
   stagedBuild?: StagedBuildArtifact;
-  // Free-form fields the agent might want to see in the tool_result. Phase
-  // 1's stub returned a fixed shape, and we keep it stable so the agent's
-  // prompts do not need rewording each time the underlying binary's JSON
-  // shape evolves.
+  // Stable tool_result shape for the agent, decoupled from the CLI's JSON output.
   payload: {
     ok: boolean;
     phase: 'install' | 'build' | 'publish' | 'done';
@@ -328,18 +303,11 @@ export interface DryBuildOutcome {
     // "not checked" for "all clean". See renderHarness.renderDsComponents.
     renderResults?: ComponentRenderResult[];
     renderSkipped?: boolean;
-    // Set when the render check failed at the bundle level: the bundle could
-    // not be evaluated, typically because of an externalized peer the worker
-    // runtime cannot resolve. One shared cause for all components rather than
-    // N independent render errors, so the agent and the gate treat it as a
-    // build blocker rather than advisory per-component noise.
+    // Set when the bundle itself could not be evaluated (e.g. an externalized
+    // peer missing from the worker runtime). Treated as a single build blocker.
     renderBundleError?: string;
-    // The design system's own source that threw, as `file:line:col`, mapped
-    // back through the build's source maps (issue #257). A module-scope side
-    // effect that needs an installed plugin, such as a Pinia store call or a
-    // router construction, throws while the module graph evaluates, and the
-    // message alone names neither a file nor a library. Absent when the bundle
-    // carries no maps.
+    // Source-mapped `file:line:col` for a module-scope evaluation throw.
+    // Absent when the bundle carries no source maps.
     renderBundleModule?: string;
     // Static scan of the emitted bundle for identifiers nothing defines. The
     // render check structurally cannot see this class, because a free variable
@@ -384,11 +352,7 @@ export async function runDryBuild(opts: {
 }): Promise<DryBuildOutcome> {
   const startedAtMs = Date.now();
 
-  // The manifest only needs the build + cssEngine + tailwind + styleCache +
-  // scope fields; the daemon's manifest loader ignores everything else. We
-  // render a minimal valid shape rather than re-using the editor-side full
-  // YAML because (a) the build path does not need source: / providers: / etc
-  // and (b) the shorter file is faster to debug if the build fails.
+  // Emit a minimal manifest with only the fields `load_manifest` reads.
   const manifestRel = '_statecraft_import.yaml';
   const outDir = opts.buildDir ?? opts.repoRoot;
   if (opts.buildDir) await fs.mkdir(opts.buildDir, { recursive: true });
@@ -478,15 +442,9 @@ export async function runDryBuild(opts: {
     if (localScratch) await ignoreLocalScratch(opts.repoRoot, localScratch).catch(() => false);
 
     if (result.kind === 'timeout') {
-      // Surface the tail of stderr so the agent (and the user) can see
-      // where the build was stuck. Install hangs are otherwise invisible.
-      //
-      // stderr alone is not enough. The daemon buffers its subprocess output
-      // and only writes `<scratch>/install.log` on a non-zero exit, and a kill
-      // is neither, so every timed-out build in production reported "(no
-      // subprocess stderr captured)" and the agent had nothing to iterate on.
-      // We also read whatever the daemon managed to flush to its scratch logs,
-      // which the SIGTERM grace window above gives it a chance to write.
+      // Surface stderr tail plus any scratch logs flushed during the SIGTERM
+      // grace window (the daemon buffers subprocess output and only writes
+      // `<scratch>/install.log` on exit).
       const stderrTail = tailLines(stripAnsi(result.stderr), 50);
       const scratchLogs = tree.toSourceText(
         await readBuildLogs(
@@ -599,15 +557,9 @@ export async function runDryBuild(opts: {
         ? (payload.warnings as Array<{ code: string; message: string }>)
         : [];
 
-      // Render-validation: mount each included component against the bytes
-      // we just built. Runs while the emitted bundle still exists (the
-      // `finally` below deletes it). Wrapped so a harness fault never turns
-      // a successful build into a failure, since render results are advisory.
-      // The static free-identifier scan runs first, because its candidate
-      // names are what the render check then probes for at runtime. The two
-      // halves answer different questions: the scan finds names nothing writes
-      // down, and the probe finds which of those the bundle defines itself as
-      // it evaluates. Neither is trustworthy alone.
+      // Run the static free-identifier scan before the render check so the
+      // render harness can probe which flagged names the bundle defines at
+      // runtime. Wrapped so harness faults never turn a passing build into a failure.
       const {
         staticScan,
         renderResults,
@@ -817,41 +769,22 @@ export function renderMinimalManifest(
   lines.push('  live: true');
   lines.push('');
 
-  // build: / install: / tailwind.build: / cssEngine: / resolveConditions: /
-  // aliases: / scssShared: / defines: are emitted by the shared
-  // `renderCiBuildBlocks` (manifest.ts), so this try_build manifest and the
-  // durable statecraft.yaml cannot drift on field shape. That is also what
-  // makes Tailwind work here: the helper nests `tailwind.build:`, the only
-  // shape the Rust daemon parses. A prior local flat `tailwind:\n  mode:`
-  // block parsed as TailwindMode::None and shipped 0-byte-CSS bundles.
+  // Shared build blocks (`build:`, `install:`, `tailwind.build:`, `cssEngine:`,
+  // `resolveConditions:`, `aliases:`, `scssShared:`, `defines:`) from
+  // `renderCiBuildBlocks` so try_build and durable statecraft.yaml stay in sync.
   lines.push(...renderCiBuildBlocks(config));
   lines.push('');
 
-  // styleCache has to be emitted here for the daemon's styleCache mismatch
-  // gate (run_ci_publish in daemon/core/src/publish.rs) to see the agent's
-  // declared kind. Without it the daemon's `read_declared_kind` reads no
-  // styleCache block and treats the manifest as `kind: none`, so the gate
-  // fires every time regardless of what the agent proposed.
-  //
-  // A real publish takes the editor-format dsYaml via `--yaml-for-row`;
-  // try_build's `--build-only` does not, so the manifest itself has to carry
-  // styleCache for the gate to clear. The schema accepts both the bare
-  // `kind: ...` form here and the editor-format `{ kind, key?, version? }`
-  // discriminated union elsewhere.
+  // Emit `styleCache` so `run_ci_publish`'s mismatch gate sees the declared
+  // kind (`--build-only` does not pass `--yaml-for-row`).
   if (config.styleCache && config.styleCache !== 'none') {
     lines.push('styleCache:');
     lines.push(`  kind: ${config.styleCache}`);
     lines.push('');
   }
 
-  // `peers:` likewise, and for the same class of reason: the daemon reads it
-  // (issue #276) to externalise each specifier AND to tell the bundle-load
-  // check not to measure that specifier against the host pin's export table.
-  // Omitting it here would make try_build refuse exactly the bundles the
-  // durable manifest builds fine — a v6 styled-components library failing on
-  // `does not provide an export named 'styled'` after the agent had already
-  // written the correct fix. Emitted by hand rather than through
-  // `renderCiBuildBlocks` because `peers` is a shared key, not a CI-only one.
+  // Emit `peers` so the daemon externalizes each specifier and skips checking
+  // it against the host pin's export table.
   if (config.peers && config.peers.length > 0) {
     lines.push('peers:');
     for (const peer of config.peers) {
@@ -861,14 +794,8 @@ export function renderMinimalManifest(
     lines.push('');
   }
 
-  // Scope can be empty; the daemon does not require it. An empty scope skips
-  // the export/scope diff warning.
-  // Curated component names become the scope list. Empty when the agent has
-  // not called propose_components yet (early-iteration try_build). The
-  // daemon's `extract_named_exports` diff fires when scope is non-empty and
-  // surfaces "name in scope not in bundle exports" as a warning the worker
-  // forwards to the agent, so the agent can catch typos or exports renamed on
-  // the source side but not in the barrel before the real publish.
+  // Curated component names become `scope:`. Empty when `propose_components`
+  // has not run yet (skips the daemon's scope-vs-exports diff warning).
   const includedNames = components.filter((c) => c.included).map((c) => c.name);
   if (includedNames.length === 0) {
     lines.push('scope: []');
@@ -892,27 +819,12 @@ function buildCliArgs(
   bundleJsAbs: string,
   bundleCssAbs: string,
 ): string[] {
-  // `--build-only` runs the full install and bundle build but skips the
-  // Backend upload and slug-resolve. Renamed 2026-05 from `--dry-run`, which
-  // now means "schema-validate the manifest only". The agent's try_build tool
-  // needs the real build outcome to iterate on config (tailwind mode,
-  // cssEngine, install-cwd), so it always wants the expensive verifier here
-  // rather than the cheap validator.
-  // The manifest the worker just wrote (renderMinimalManifest) is the single
-  // source of truth for the build: install config, aliases, tailwind,
-  // cssEngine, resolveConditions and defines all live in it (issue #49). The
-  // publish CLI dropped its per-field build flags accordingly. The only
-  // override left is `--skip-install`, which we forward when the agent set it
-  // (redundant with the manifest's `install.skipInstall`, but harmless and
-  // explicit about CI intent).
+  // `--build-only` runs the full install and bundle build without uploading.
+  // All build settings live in the manifest; `--skip-install` is forwarded
+  // explicitly when set.
   const args = ['publish', '--build-only', '--manifest', manifestAbs];
   if (config.skipInstall) args.push('--skip-install');
-  // Emit the built bytes so we can headless-render each component after the
-  // build (render-validation feedback loop). An older CLI that does not know
-  // `--emit-bundle` would reject the unknown flag, but the worker's Dockerfile
-  // pins the CLI version, so by the time this flag ships the binary
-  // understands it. If the file ends up absent post-build anyway, the render
-  // check skips rather than false-alarms.
+  // Emit built bundle files for post-build static and headless-render checks.
   args.push('--emit-bundle', bundleJsAbs, '--emit-css', bundleCssAbs);
   return args;
 }
@@ -921,9 +833,8 @@ function buildCliArgs(
 // stable strings, mapped here onto the agent's narrower phase enum.
 function classifyPhase(title: string): 'install' | 'build' | 'publish' | 'done' {
   const lower = title.toLowerCase();
-  // Statecraft's own Vite-toolchain install (the npm rollup-native bug path)
-  // is an install-phase failure even though the title does not lead with
-  // "install" in a way the generic substring check guarantees.
+  // Statecraft's own Vite-toolchain install is an install-phase failure even
+  // when the title does not match the generic substring check.
   if (lower.includes('toolchain')) {
     return 'install';
   }
@@ -981,10 +892,8 @@ function withSourcePaths(result: BuildResult, toSourceText: (text: string) => st
 }
 
 // The daemon's CI build scratch, `<repo>/.statecraft-ci-build/<slug>/`
-// (publish.rs). We do not know the slug here, because the minimal try_build
-// manifest does not carry one, so glob a level. Best-effort throughout: on a
-// timeout these files are the only post-mortem there is, but a missing one is
-// not itself an error.
+// (publish.rs). Minimal try_build manifests omit `slug`, so `readBuildLogs`
+// checks one level down. Best-effort only.
 const CI_SCRATCH_DIR = '.statecraft-ci-build';
 
 /**
@@ -1011,17 +920,17 @@ function scratchDirs(repoRoot: string, installCwd?: string): string[] {
 export const FOLDER_SETUP_NEEDED_TITLE = 'Folder needs setting up';
 
 /**
- * CLI arguments that build the user's folder in place. Relative manifest paths
- * resolve against the folder, the scratch is the one `localScratchDir` names,
- * and the build runs no install, workspace build or codegen in the folder.
- */
-/**
  * Tells `statecraft publish` the repository is a clone or copy the worker
  * made. The CLI then records each finished install there and installs again
  * when the record is missing. Never passed for the user's own folder.
  */
 export const STATECRAFT_CLONE_FLAG = '--statecraft-clone';
 
+/**
+ * CLI arguments that build the user's folder in place. Relative manifest paths
+ * resolve against the folder, the scratch is the one `localScratchDir` names,
+ * and the build runs no install, workspace build or codegen in the folder.
+ */
 export function localFolderArgs(repoRoot: string, scratch: string): string[] {
   return ['--repo-root', repoRoot, '--scratch-dir', scratch, '--leave-repo-unchanged'];
 }

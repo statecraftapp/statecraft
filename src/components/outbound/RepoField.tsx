@@ -7,27 +7,15 @@ import { RepoCombobox } from '../github/RepoCombobox';
 import { canListProjects, useGitlabProjects } from '../git/useGitlabProjects';
 import { Field, Input, Select, Stack } from '../../ui';
 
-// The Handoff modal's repo picker, across hosts (issue #207 Phase 2).
+// Repo picker for the Handoff modal across GitHub, GitLab, and generic git hosts.
+// Wraps `GithubRepoField` because GitHub uses an App installation gate and
+// install-scoped repo list rather than stored git credentials.
 //
-// Wraps `GithubRepoField` rather than absorbing it: the GitHub half is a
-// genuinely different thing — an App install gate, an install-scoped repo list,
-// and a "install the App on that account" CTA that has no analogue elsewhere.
-// Folding the two into one component would mean a soup of conditionals over two
-// unrelated auth models.
-//
-// Which hosts are offered is decided by the DESTINATION, not by what the user
-// happens to have connected:
-//   pull-request  → GitHub only. A GitLab project cannot receive a pull
-//                   request, so offering it would be a choice you can make and
-//                   then can't submit.
-//   merge-request → GitLab only, for the mirror-image reason.
-//   github-issue  → GitHub or GitLab: it writes to the repo's own tracker, and
-//                   only those two have a REST API we can post to.
-//   plan destinations (Markdown/Linear/Notion) → any readable host, generic
-//                   'Other git host' connections (Bitbucket, Gitea, self-hosted)
-//                   included. The repo is only ever cloned to ground the plan —
-//                   nothing is written to it — so a clone-only credential is
-//                   enough. This is what closes the issue #207 read gap.
+// Allowed hosts are determined by destination:
+//   pull-request  -> GitHub only
+//   merge-request -> GitLab only
+//   github-issue  -> GitHub or GitLab
+//   plan destinations (Markdown/Linear/Notion) -> any readable host (including clone-only generic hosts)
 
 export type RepoFieldProvider = 'github' | 'gitlab' | 'generic';
 
@@ -46,7 +34,7 @@ export function RepoField({
   onReadyChange,
 }: {
   allowed: RepoFieldProvider[];
-  /** The GitHub `owner/name`. Unused when the active provider is gitlab. */
+  /** GitHub `owner/name`. Unused when the active provider is gitlab. */
   value: string;
   onChange: (v: string) => void;
   gitSource: GitSourceValue | null;
@@ -58,9 +46,7 @@ export function RepoField({
     () => (gitConnections ?? []).filter((c) => c.provider === 'gitlab' && !c.requiresReconnect),
     [gitConnections],
   );
-  // 'generic' = a stored credential for any other HTTPS git host — Bitbucket,
-  // Gitea, self-hosted. Clone-only, which is exactly why it's offered only for
-  // the plan destinations (see the destination table above / `allowedHosts`).
+  // Stored credentials for other HTTPS git hosts (Bitbucket, Gitea, self-hosted); clone-only.
   const genericConnections = useMemo(
     () => (gitConnections ?? []).filter((c) => c.provider === 'generic' && !c.requiresReconnect),
     [gitConnections],
@@ -70,8 +56,7 @@ export function RepoField({
   const canGitlab = allowed.includes('gitlab') && gitlabConnections.length > 0;
   const canGeneric = allowed.includes('generic') && genericConnections.length > 0;
 
-  // Ordered so the default and the clamp both prefer GitHub, then GitLab, then a
-  // generic host — the same preference the old two-branch clamp encoded.
+  // Prefer GitHub, then GitLab, then generic.
   const availableProviders = useMemo<RepoFieldProvider[]>(() => {
     const list: RepoFieldProvider[] = [];
     if (canGithub) list.push('github');
@@ -82,18 +67,14 @@ export function RepoField({
 
   const [provider, setProvider] = useState<RepoFieldProvider>(availableProviders[0] ?? 'github');
 
-  // Keep the active provider inside what this destination allows. Without this,
-  // switching destination while the modal is open could leave a GitLab project
-  // selected for a pull request.
+  // Clamp active provider when switching destinations.
   useEffect(() => {
     if (availableProviders.length > 0 && !availableProviders.includes(provider)) {
       setProvider(availableProviders[0]);
     }
   }, [provider, availableProviders]);
 
-  // Exactly one shape is live at a time — a GitHub `owner/name` string or a
-  // `gitSource`. Clearing the git one when GitHub is active stops a stale value
-  // riding along to the create mutation. GitLab and generic both fill it.
+  // Clear gitSource when switching to GitHub so stale values aren't submitted.
   useEffect(() => {
     if (provider === 'github') onGitSourceChange(null);
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -127,10 +108,8 @@ export function RepoField({
   );
 }
 
-// One field for every credential-holding host — GitLab and the generic hosts
-// (Bitbucket, Gitea, self-hosted) alike. gitlab.com is the only one that can
-// autocomplete its projects; everything else falls back to a plain path input,
-// which is all a clone-only credential can support anyway.
+// Shared field for GitLab and generic git hosts. Only gitlab.com supports
+// project autocomplete; other hosts use a plain path input.
 function GitSourceField({
   connections,
   value,
@@ -155,22 +134,16 @@ function GitSourceField({
   const [repoPath, setRepoPath] = useState(value?.repoPath ?? '');
 
   const connection = connections.find((c) => c.id === connectionId) ?? connections[0] ?? null;
-  // `canListProjects` is why this is gated rather than just "is it GitLab":
-  // `listGitlabProjects` addresses gitlab.com directly, so a self-hosted GitLab
-  // connection — or any generic host — got an empty dropdown that read as "no
-  // projects". Those fall through to the plain path input below.
+  // `listGitlabProjects` only supports gitlab.com; self-hosted GitLab and
+  // generic hosts fall back to the plain path input.
   const listable = !!connection && canListProjects(connection);
   const projects = useGitlabProjects(listable ? connection.id : null, repoPath);
 
-  // A generic host doesn't speak GitLab's nested-group vocabulary, so name the
-  // field for what it is (a repository, at owner/repo) rather than a project.
   const isGitlab = connection?.provider === 'gitlab';
   const pathLabel = isGitlab ? 'Project' : 'Repository';
   const pathPlaceholder = isGitlab ? 'group/project (nested groups are fine)' : 'owner/repo';
 
-  // The field is "ready" once a project path is typed or picked. Unlike GitHub
-  // there is no install to gate on — a connected GitLab account either reaches
-  // the project or it doesn't, and that surfaces as a clone error.
+  // Ready as soon as a connection exists and a path is entered (no install gate).
   useEffect(() => {
     onReadyChange?.(!!connection && repoPath.trim().length > 0);
   }, [connection, repoPath, onReadyChange]);

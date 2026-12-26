@@ -47,12 +47,11 @@ pub struct WatcherHealth {
     pub alive: bool,
     /// The sync root this watcher was started over.
     pub root: PathBuf,
-    /// Since the debouncer callback last ran, for *any* reason. A healthy
+    /// Since the debouncer callback last ran, for any reason. A healthy
     /// watcher never exceeds ~`CANARY_INTERVAL + CANARY_TIMEOUT`, because the
     /// canary's own event refreshes it.
     pub last_event_age: Duration,
     /// Panics contained by [`guard_panic`] over this watcher's lifetime.
-    /// Non-zero means something is repeatedly exploding on a real file.
     pub panics: u64,
     /// The canary can't be written (sync root missing, read-only, disk full),
     /// so `last_event_age` proves nothing and must not be read as a stall.
@@ -64,7 +63,7 @@ pub struct WatcherHealth {
 /// Pure and total so the decision can be unit-tested without a filesystem, and
 /// shared verbatim between the tray's supervisor and the CLI daemon's.
 ///
-/// `grace` should be a multiple of [`CANARY_INTERVAL`] — see `STALL_GRACE` at
+/// `grace` should be a multiple of [`CANARY_INTERVAL`]. See `STALL_GRACE` at
 /// the call sites.
 pub fn needs_restart(
     health: Option<&WatcherHealth>,
@@ -80,10 +79,9 @@ pub fn needs_restart(
     if h.root != desired_root {
         return Some("watching a stale sync root");
     }
-    // Deliberately last, and gated: when the canary can't be written the age is
-    // meaningless and climbs forever. Restarting on it would mean an infinite
-    // rebuild storm against a folder that isn't there — a different condition,
-    // which the caller reports as "sync folder is missing" instead.
+    // Checked last and gated on canary health: if the canary cannot be written,
+    // `last_event_age` grows indefinitely and restarting would loop against a
+    // missing or read-only folder.
     if !h.canary_failing && h.last_event_age > grace {
         return Some("stalled");
     }
@@ -94,9 +92,8 @@ pub struct RootWatcher {
     /// Held behind `Arc<Mutex>` so the liveness loop can swap in a fresh
     /// debouncer on stall recovery while this struct keeps the canonical handle.
     _debouncer: SharedDebouncer,
-    /// Aborted on drop. A bare `JoinHandle` only *detaches* the task in tokio,
-    /// so we abort explicitly — otherwise the loop would keep writing the
-    /// canary after the watcher is meant to be torn down.
+    /// Aborted on drop (a bare `JoinHandle` only detaches in tokio, leaving
+    /// the canary loop running after teardown).
     liveness: tokio::task::JoinHandle<()>,
     /// What this watcher is watching. Lets a supervisor notice the sync folder
     /// changed underneath it without threading the root separately.
@@ -117,7 +114,7 @@ impl RootWatcher {
     /// Watch `sync_root` recursively with a single FSEvents stream, routing each
     /// event to the engine in `routes` whose `project_folder` is the longest
     /// prefix of the event path. `routes` is owned by the caller (the tray) and
-    /// mutated as projects come and go — the OS watch never changes.
+    /// mutated as projects come and go; the OS watch never changes.
     pub fn start(sync_root: PathBuf, routes: EngineRoutes) -> Result<Self> {
         let last_event_at = Arc::new(AtomicU64::new(now_ms()));
         let panics = Arc::new(AtomicU64::new(0));
@@ -150,19 +147,17 @@ impl RootWatcher {
         })
     }
 
-    /// The sync root this watcher was started over.
     pub fn root(&self) -> &Path {
         &self.sync_root
     }
 
-    /// Whether the liveness loop is still running. It loops forever, so a
-    /// finished task means it panicked — which used to be invisible, since the
-    /// `JoinHandle` is never awaited and tokio swallows the panic into it.
+    /// Whether the liveness loop is still running. Because the loop is infinite
+    /// and the `JoinHandle` is never awaited, a finished task indicates a panic
+    /// or abort.
     pub fn is_alive(&self) -> bool {
         !self.liveness.is_finished()
     }
 
-    /// How long since the debouncer callback last ran.
     pub fn last_event_age(&self) -> Duration {
         Duration::from_millis(now_ms().saturating_sub(self.last_event_at.load(Ordering::Relaxed)))
     }
@@ -218,8 +213,8 @@ fn build_debouncer(
         Duration::from_millis(150),
         None,
         move |res: Result<Vec<DebouncedEvent>, Vec<notify::Error>>| {
-            // Any delivery — even an error batch or ignored dotfile — proves
-            // the watcher is still alive. Record it before inspecting payload.
+            // Any delivery (including error batches or ignored dotfiles) proves
+            // the watcher is alive. Record it before inspecting the payload.
             last_event_at.store(now_ms(), Ordering::Relaxed);
             let events = match res {
                 Ok(e) => e,
@@ -321,7 +316,6 @@ async fn liveness_loop(
     loop {
         sleep(CANARY_INTERVAL).await;
         let before = last_event_at.load(Ordering::Relaxed);
-        // Touch the canary to generate a filesystem event.
         if let Err(err) = std::fs::write(&canary, now_ms().to_string().as_bytes()) {
             // Record failure so supervisors distinguish a missing/read-only sync
             // root from a stalled watcher (avoiding an infinite rebuild loop).
@@ -336,7 +330,6 @@ async fn liveness_loop(
         canary_failures.store(0, Ordering::Relaxed);
         sleep(CANARY_TIMEOUT).await;
         if last_event_at.load(Ordering::Relaxed) != before {
-            // Watcher delivered the canary event — healthy.
             continue;
         }
         warn!(
@@ -372,7 +365,6 @@ fn recover_stalled(
     for engine in engines {
         engine.check_files();
     }
-    // Then try to restore low-latency syncing by rebuilding the stream.
     match build_debouncer(
         Arc::clone(routes),
         Arc::clone(last_event_at),
@@ -386,8 +378,7 @@ fn recover_stalled(
                 );
                 return;
             }
-            // Swap the fresh debouncer in; the old one drops here, stopping
-            // its (dead) thread.
+            // Swap in the fresh debouncer; dropping the old one stops its thread.
             *lock_recover(debouncer) = fresh;
             // Count the recreate as a fresh heartbeat so the next probe
             // measures the new watcher rather than re-firing immediately.
@@ -430,7 +421,6 @@ fn maybe_inject_panic(path: &Path) {
 
 fn handle_path(engine: &SyncEngine, path: &Path) -> Result<()> {
     maybe_inject_panic(path);
-    // Skip .tmp / dotfiles.
     if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
         if name.starts_with('.') || name.ends_with(".tmp") {
             return Ok(());
@@ -509,9 +499,8 @@ mod tests {
         );
     }
 
-    /// The restart-storm guard. When the canary can't be written the age is
-    /// meaningless and grows without bound; restarting on it would rebuild the
-    /// watcher every tick forever against a folder that isn't there.
+    /// A failing canary means `last_event_age` is unreliable and must not trigger
+    /// a stall restart loop against a missing folder.
     #[test]
     fn a_failing_canary_is_not_a_stall() {
         let mut h = health("/sync");
@@ -520,8 +509,7 @@ mod tests {
         assert_eq!(needs_restart(Some(&h), Path::new("/sync"), GRACE), None);
     }
 
-    /// ...but a failing canary must not mask the conditions we *can* still
-    /// judge, or a missing folder would pin a genuinely dead watcher alive.
+    /// A failing canary must not mask dead-task or stale-root checks.
     #[test]
     fn a_failing_canary_still_reports_death_and_staleness() {
         let mut h = health("/sync");
@@ -541,8 +529,8 @@ mod tests {
         );
     }
 
-    /// A panic contained by `guard_panic` is reported but is not on its own a
-    /// reason to rebuild — the watcher is still delivering events.
+    /// A contained panic is reported, but does not force a restart while the
+    /// watcher is still delivering events.
     #[test]
     fn contained_panics_do_not_force_a_restart() {
         let mut h = health("/sync");
@@ -559,13 +547,10 @@ mod tests {
         assert!(guard_panic(&panics, "boom", || panic!("deliberate")));
         assert_eq!(panics.load(Ordering::Relaxed), 1);
 
-        // Still usable afterwards.
         assert!(!guard_panic(&panics, "fine again", || {}));
         assert_eq!(panics.load(Ordering::Relaxed), 1);
     }
 
-    /// End-to-end on the real struct: a watcher whose liveness task has died
-    /// reports itself dead, and `needs_restart` acts on it.
     #[tokio::test]
     async fn aborted_liveness_is_visible_through_health() {
         let dir = std::env::temp_dir().join("statecraft-watcher-liveness-test");
@@ -595,7 +580,6 @@ mod tests {
         let b = root.join("acme").join("settings");
         let folders = vec![a.clone(), b.clone()];
 
-        // A state file routes to its owning project.
         assert_eq!(
             longest_prefix(folders.iter(), &a.join("states/idle.jsx")),
             Some(&a),

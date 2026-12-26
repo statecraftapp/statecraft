@@ -148,13 +148,8 @@ export async function renderStates(args: {
       return { results: [], ok: true, skipped };
     }
   } catch (err) {
-    // Bundle load failed, so the harness can't render anything. Returning
-    // `ok: true` per-state with a `fatal` annotation reads as "no
-    // refinement needed" to the agent's refinement loop in `index.ts`,
-    // which used to hide real failures (e.g. `requireShim` not recognising
-    // `clsx`) behind a green checkmark. This surfaces the load failure as
-    // a per-state error instead, so the agent gets concrete feedback and a
-    // refinement pass.
+    // Surface bundle load failure as a per-state error so the refinement loop
+    // does not treat a failed load as passing.
     const message = err instanceof Error ? err.message : String(err);
     const stack = err instanceof Error && err.stack ? clampStack(err.stack) : undefined;
     const module = moduleOfError(err);
@@ -228,11 +223,9 @@ export async function renderDsComponents(args: {
   bundleJsPath: string;
   components: { name: string; snippet: string }[];
   /**
-   * Names the static free-identifier scan flagged. After the bundle has run
-   * we report which of them actually exist on the realm. A bundle can define
-   * its own globals as it evaluates (a vendored Prism ends with
-   * `global.Prism = Prism`), and no amount of reading the source shows that,
-   * so this is what separates a real missing name from a false alarm.
+   * Names flagged by the static free-identifier scan to probe on the realm
+   * after the bundle runs (clears globals defined dynamically during eval,
+   * such as `global.Prism = Prism`).
    */
   probeGlobals?: string[];
   /**
@@ -278,9 +271,7 @@ export async function renderDsComponents(args: {
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     const stack = err instanceof Error && err.stack ? clampStack(err.stack) : undefined;
-    // `module` is why this path is reported separately: one cause fans out to N
-    // identical per-component errors, and without it none of them says what
-    // threw.
+    // Attach the throwing module so callers can report the shared root cause.
     const module = moduleOfError(err);
     return {
       results: args.components.map((c) => ({
@@ -300,10 +291,8 @@ export async function renderDsComponents(args: {
       outcome.ok ? { name: c.name, ok: true } : { name: c.name, ok: false, error: outcome.error },
     );
   }
-  // Probed after the renders rather than straight after load: rendering a
-  // component can pull in a lazily-imported chunk whose module body defines the
-  // name. Still not exhaustive, since a chunk no component here reaches never
-  // runs, so a surviving name is reported rather than treated as proof.
+  // Probe after rendering so lazily-imported chunks have had a chance to
+  // define globals. Unreached chunks are not covered.
   const definedGlobals = args.probeGlobals
     ? args.probeGlobals.filter((name) => realm[name] !== undefined)
     : undefined;
@@ -312,11 +301,7 @@ export async function renderDsComponents(args: {
 
 // ------ Internal helpers --------------------------------------------------
 
-/**
- * Render one snippet against the loaded bundle scope, dispatching on framework.
- * The single seam between the two paths: everything either side of it (bundle
- * loading, error classification, result shapes) is shared.
- */
+/** Render one snippet against the loaded bundle scope, dispatching on framework. */
 function renderSnippet(
   framework: 'react' | 'vue',
   source: string,
@@ -331,7 +316,7 @@ function renderSnippet(
 
 /**
  * Babel-transform a JSX snippet into an element, then render it through the
- * canvas provider stack. Returns a tagged result rather than throwing.
+ * canvas provider stack. Returns a tagged result instead of throwing.
  * Shared by state renders and DS component renders.
  */
 function renderReactSnippet(
@@ -339,7 +324,6 @@ function renderReactSnippet(
   scope: Record<string, unknown>,
   runtime: ReactRuntime,
 ): { ok: true } | { ok: false; error: RenderError } {
-  // Babel-transform the JSX into a React.createElement call expression.
   let transformedCode: string;
   try {
     const wrapped = `(() => (${jsx}))`;
@@ -353,9 +337,6 @@ function renderReactSnippet(
     return { ok: false, error: { message, category: 'parse_error' } };
   }
 
-  // Build the element tree. The wrapper produces a thunk; calling it once
-  // gives us the React element to render. Any thrown error inside the
-  // component's body (synchronous render) propagates here.
   try {
     const fn = makeThunkFn(transformedCode, scope, runtime.React);
     const element = fn() as React.ReactElement;
@@ -394,32 +375,22 @@ function renderWithProviders(
     typeof FrameComponent === 'function'
       ? React.createElement(FrameComponent, null, routed)
       : routed;
-  // renderToStaticMarkup will throw if any descendant throws during render.
   runtime.renderToStaticMarkup(wrapped);
 }
 
 /**
  * Convert the Babel-transformed thunk source into an executable function
- * that closes over `React` plus the bundle scope. Uses a real
- * `new Function` rather than `vm` for simplicity; the scope object is
- * fully controlled by us, and the JSX has already passed the static check
- * by the time renderHarness runs on it.
+ * that closes over `React` plus the bundle scope. Uses `new Function` since
+ * the scope is controlled and JSX has already passed static validation.
  */
 function makeThunkFn(
   transformedCode: string,
   scope: Record<string, unknown>,
   React: ReactRuntime['React'],
 ): () => unknown {
-  // The wrapped form is `(() => (...))`: Babel returns this as the
-  // expression result. We want to extract it as a value, so we wrap in
-  // `return` and pass React + the scope as arguments.
   const scopeKeys = Object.keys(scope);
-  // These names come from a design system's own YAML `scope:`, which nothing
-  // validates as JavaScript. A `class` or `2col` entry is a bare SyntaxError
-  // from `new Function` naming neither the design system nor the key. Throw
-  // with the name instead of dropping it, because a silently dropped scope
-  // entry resurfaces as a `ReferenceError` inside the snippet with nothing
-  // pointing at the cause.
+  // Reject invalid JS identifiers from YAML `scope:` upfront; otherwise
+  // `new Function` throws a bare SyntaxError that does not name the key.
   const unbindable = scopeKeys.filter((k) => !isBindableIdentifier(k));
   if (unbindable.length > 0) {
     throw new Error(
@@ -431,11 +402,8 @@ function makeThunkFn(
     );
   }
   const scopeValues = scopeKeys.map((k) => scope[k]);
-  // `transformedCode` ends in a trailing semicolon for the expression
-  // statement; turn it back into a return statement.
+  // Strip trailing semicolon so the expression can be returned.
   const body = `return ${transformedCode.replace(/;\s*$/, '')};`;
-  // First two params are React + Fragment (always-in-scope identifiers),
-  // remaining are the DS scope binding names.
   const fn = new Function('React', 'Fragment', ...scopeKeys, body) as (
     ...args: unknown[]
   ) => unknown;
@@ -445,23 +413,15 @@ function makeThunkFn(
 
 
 /**
- * Name we bind `import.meta` to inside the bundle wrapper.
- *
- * The bundle body runs via `new Function`, where `import.meta` is a hard
- * SyntaxError. Babel's CJS transform leaves it alone, so any bundle
- * containing it failed to evaluate at all, taking every component in the run
- * with it and reporting a cause that named neither the design system nor the
- * module. Vite-built libraries increasingly emit it (`import.meta.url` for
- * asset URLs, `import.meta.env` for mode flags), and Nuxt UI is one.
+ * Identifier bound to `import.meta` inside the bundle wrapper.
+ * `import.meta` is a SyntaxError inside `new Function` / `compileFunction`
+ * and Babel's CJS transform leaves it intact, so `importMetaPlugin` rewrites it.
  */
 const IMPORT_META_BINDING = '__scImportMeta';
 
 /**
- * Babel plugin rewriting `import.meta` to that binding.
- *
- * Deliberately a rewrite rather than a shim on the realm. `import.meta` is
- * syntax rather than a global, so there is nothing to attach it to; the only way
- * to make it evaluable inside a function body is to replace it before parsing.
+ * Babel plugin rewriting `import.meta` to `IMPORT_META_BINDING` (`import.meta`
+ * is syntax and cannot be shimmed as a global).
  */
 function importMetaPlugin({ types: t }: { types: typeof import('@babel/types') }) {
   return {
@@ -776,14 +736,8 @@ class BundleEvalError extends Error {
 /**
  * Wrap a module-evaluation throw once, keeping the original stack.
  *
- * A bundle-level throw fails every component in the run from one shared
- * cause, and the only thing that says which cause is the frame inside the
- * bundle where it threw. Replacing the error wholesale threw that away and
- * left the agent with a message it could not act on.
- *
- * Idempotent: a chunk's throw is wrapped where it happens, so that the frame
- * naming the chunk is still on the stack, and passes through the entry's catch
- * unchanged rather than collecting a second prefix.
+ * Idempotent: chunks wrap throws at their eval site to preserve the chunk
+ * frame, and the entry catch passes `BundleEvalError` through unchanged.
  */
 function asBundleEvalError(
   err: unknown,
@@ -794,8 +748,7 @@ function asBundleEvalError(
   const message = err instanceof Error ? err.message : String(err);
   const stack = err instanceof Error && err.stack ? clampStack(err.stack) : undefined;
   const wrapped = new BundleEvalError(`Bundle evaluation threw: ${message}`, { cause: err });
-  // Attribution is extra information rather than a precondition: a malformed
-  // map or an unrecognisable stack leaves the message as it was.
+  // Best-effort source-map attribution; ignore malformed maps.
   try {
     wrapped.module = attributeStack(
       err instanceof Error ? err.stack : undefined,
@@ -1011,9 +964,8 @@ function loadBundleScopeOnce(
   }
 
   // Inert shims for browser APIs missing from jsdom 25.x that component
-  // libraries touch at module scope or in `setup()` during SSR. Deliberately
-  // inert (no layout exists in jsdom; `CSS.supports` returns `false` so
-  // libraries take their conservative fallback).
+  // libraries touch at module scope or in `setup()` during SSR (`CSS.supports`
+  // returns `false` so libraries take their conservative fallback).
   class InertObserver {
     observe(): void {}
     unobserve(): void {}
@@ -1039,10 +991,7 @@ function loadBundleScopeOnce(
       removeEventListener: () => {},
       dispatchEvent: () => false,
     }),
-    // Overlay/positioning code (menus, dialogs, tooltips) reads the visual
-    // viewport to decide where to place itself. Zeroed rather than guessed:
-    // this pass has no viewport, and a made-up one would place things
-    // according to a window that doesn't exist.
+    // Zeroed visualViewport for overlay/positioning code (no real viewport in jsdom).
     visualViewport: {
       width: 0,
       height: 0,
@@ -1052,9 +1001,7 @@ function loadBundleScopeOnce(
       addEventListener: () => {},
       removeEventListener: () => {},
     },
-    // Text-measuring code creates one when it loads. `getContext` returns
-    // null, as jsdom's own `<canvas>` does without the `canvas` package, so
-    // code written for a missing context takes that path.
+    // `getContext` returns null to match jsdom's `<canvas>` without the `canvas` package.
     OffscreenCanvas: class OffscreenCanvas {
       width: number;
       height: number;
@@ -1077,15 +1024,10 @@ function loadBundleScopeOnce(
     if (win && win !== realm) win[name] = browserShims[name];
   }
 
-  // Shims first, then the derived forwards. `resolveForwardedGlobals` ran
-  // before the shims were installed, so the two sets are disjoint by
-  // construction. The Set guards against a future edit reordering them,
-  // since the failure mode is a SyntaxError on every design system rather than
-  // anything subtle.
+  // Deduplicate in case a future edit reorders shims and forwarded globals
+  // (duplicate parameters would cause a strict-mode SyntaxError).
   const injectedNames = [...new Set([...shimNames, ...forwarded.names])];
-  // Values snapshotted once, alongside the names. `evalModule` runs per chunk
-  // (128 on a real code-split design system), and re-reading per call would let
-  // a chunk observe a different global set than the entry did.
+  // Snapshot values once so all chunks observe the same global set as the entry.
   const injectedValues = injectedNames.map((name) => realm[name]);
 
   // `import.meta` is rewritten to this identifier by `importMetaPlugin`.
@@ -1185,12 +1127,8 @@ function loadBundleScopeOnce(
       );
     }
     const chunkDir = dirname(abs);
-    // A chunk throwing while its body evaluates is the same failure class as
-    // the entry throwing, and it must be reported as one. Babel's CJS output
-    // turns `import('./x')` into a deferred `require`, so a lazy chunk
-    // evaluates during a component's mount, where, untagged, it read as an
-    // ordinary render error against whichever component happened to pull it
-    // in first.
+    // Wrap chunk eval throws as `BundleEvalError` so deferred `require` calls
+    // during component mount are still attributed as bundle-eval errors.
     try {
       evalModule(
         chunkCjs,
@@ -1216,30 +1154,19 @@ function loadBundleScopeOnce(
   try {
     evalModule(cjsCode, exportsObj, moduleObj, requireShim, entryFilename);
   } catch (err) {
-    // Keep the original stack. A bundle-level throw fails every component in
-    // the run from one shared cause, and the only thing that says which cause
-    // is the frame inside the bundle where it threw. `Cannot read properties
-    // of undefined (reading 'defineComponent')` names neither the design
-    // system nor the module. Replacing the error wholesale threw that away and
-    // left the agent with a message it could not act on.
     const wrapped = asBundleEvalError(err, moduleMaps, baseDir);
     wrapped.realm = realm;
     throw wrapped;
   }
 
   // Some bundles assign exports to `module.exports` (replaces the object);
-  // others mutate `exports`. Merge both, prefer module.exports if it
-  // looks like a populated object distinct from the original.
+  // others mutate `exports`. Prefer `module.exports` if it was replaced.
   const final =
     moduleObj.exports && moduleObj.exports !== exportsObj
       ? (moduleObj.exports as Record<string, unknown>)
       : exportsObj;
-  // The realm goes back with the scope so a caller can ask what the bundle put
-  // on the global object while it was evaluating. `evalModule` passes `realm` as
-  // `globalThis` and `realm.window` as `window`, so a library footer like
-  // Prism's `global.Prism = Prism` lands here. That is the only way to tell a
-  // genuinely missing name from one the bundle supplies at runtime. See
-  // `dsImport/freeIdentifiers.ts`.
+  // Return `realm` so callers can inspect globals defined by the bundle
+  // during evaluation (see `dsImport/freeIdentifiers.ts`).
   const runtime =
     framework === 'react' && baseDir ? loadOwnReactRuntime(baseDir, loadChunk) : undefined;
   const ownVue = framework === 'vue' && baseDir ? loadOwnVueRuntime(baseDir, loadChunk) : undefined;

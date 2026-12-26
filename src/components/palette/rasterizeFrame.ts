@@ -1,33 +1,22 @@
 /**
- * Turns a booted preview iframe's current render into a PNG.
- *
- * The only module in the app that imports `html-to-image`. It works by cloning
- * the DOM with every computed style inlined, wrapping the clone in an SVG
- * <foreignObject>, and painting that through an <img> onto a canvas — so the
- * clone is rendered by an isolated document with no access to the original
- * page's stylesheets or fonts. Everything the component needs has to travel
- * inside the clone. That is what most of this file is about.
+ * Rasterizes a booted preview iframe into a PNG using `html-to-image`.
+ * Because `html-to-image` renders a cloned DOM inside an isolated SVG
+ * `<foreignObject>`, all required fonts and styles must be inlined into the clone.
  */
 
 import { toCanvas, getFontEmbedCSS } from 'html-to-image';
 
-/** 1×1 transparent PNG. Stands in for an image whose fetch failed, so one
- *  cross-origin avatar can't abort a whole capture. */
+/** 1x1 transparent PNG fallback so a failed cross-origin image doesn't abort capture. */
 const TRANSPARENT_1PX =
     'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=';
 
 /* ------------------------------------------------------------------ fonts */
 
 /**
- * Drops @font-face blocks whose `unicode-range` excludes U+0041 (Latin "A").
- *
- * Every preview frame loads Inter (latin and latin-ext subsets) and JetBrains
- * Mono, and design-system fonts from Google Fonts split each weight into ~5
- * unicode-range subsets (latin, latin-ext, cyrillic, greek, vietnamese). All of them get base64'd
- * into the CSS, and that CSS is prepended to *every* capture's SVG. Untrimmed
- * that is several hundred KB per component, encodeURIComponent'd, N times.
- *
- * A face with no `unicode-range` covers everything and is always kept.
+ * Drops `@font-face` blocks whose `unicode-range` excludes U+0041 (Latin "A").
+ * Google Fonts splits each weight into multiple unicode-range subsets; omitting
+ * non-Latin subsets avoids embedding hundreds of KB per component SVG.
+ * Faces without `unicode-range` are always kept.
  */
 export function trimToLatinFaces(css: string): string {
     if (!css) return css;
@@ -52,7 +41,7 @@ export function trimToLatinFaces(css: string): string {
 
 function faceCoversLatin(block: string): boolean {
     const m = /unicode-range\s*:\s*([^;}]+)/i.exec(block);
-    if (!m) return true; // no restriction declared -> covers everything
+    if (!m) return true;
     const A = 0x41;
     for (const raw of m[1].split(',')) {
         const spec = raw.trim();
@@ -74,38 +63,34 @@ function faceCoversLatin(block: string): boolean {
 }
 
 /**
- * Build inlined `@font-face` CSS once per capture session for `fontEmbedCSS`.
+ * Builds inlined `@font-face` CSS once per capture session for `fontEmbedCSS`.
  *
- * Three passes:
- * 1. `getFontEmbedCSS(root)` (discarded) triggers html-to-image to fetch
- *    cross-origin `<link>` sheets and `insertRule()` inlined data: URIs into
- *    the frame's first inline stylesheet so they become readable.
- * 2. Enumerate all declared font families via `doc.fonts` (fallback: styleSheets).
- * 3. Re-run against a single probe node carrying ALL families on its own inline
- *    `font-family` — NOT one child per family, because `getUsedFonts()` descends
- *    via `child instanceof HTMLElement`, which is false across iframe realms.
+ * 1. Call `getFontEmbedCSS(root)` (discarded) so `html-to-image` fetches
+ *    cross-origin `<link>` stylesheets and inserts inlined rules into the frame.
+ * 2. Collect declared font families from `doc.fonts` and `doc.styleSheets`.
+ * 3. Run `getFontEmbedCSS` on a single probe node listing all families in its
+ *    inline `font-family` (not child nodes, since `getUsedFonts()` checks
+ *    `child instanceof HTMLElement`, which is false across iframe realms).
  *
- * Returns `''` (never `undefined`) when no webfonts exist so html-to-image's
- * `if (cssText)` guard skips per-capture font discovery.
+ * Returns `''` when no webfonts exist so `html-to-image` skips per-capture discovery.
  */
 export async function primeFontEmbedCss(doc: Document, root: HTMLElement): Promise<string> {
     const opts = { preferredFontFormat: 'woff2' as const, cacheBust: false };
     try {
-        // Pass 1 — for the side effect only.
+        // Pass 1: trigger stylesheet inlining side effect.
         await getFontEmbedCSS(root, opts);
     } catch {
-        /* A frame with no readable sheets is fine; pass 3 just finds nothing. */
+        /* ignore frames with no readable stylesheets */
     }
 
     const families = collectDeclaredFamilies(doc);
     if (families.length === 0) return '';
 
-    // Pass 3 — one probe node whose own font-family names every declared family.
+    // Pass 3: single probe node naming every declared family.
     const probe = doc.createElement('div');
     probe.setAttribute('aria-hidden', 'true');
     probe.style.cssText = 'position:absolute;left:-99999px;top:0;width:0;height:0;overflow:hidden;';
-    // Quote each family: a name with spaces ("JetBrains Mono") is otherwise
-    // read as two families and matches neither.
+    // Quote family names so multi-word names like "JetBrains Mono" match.
     probe.style.fontFamily = families.map(f => `"${f.replace(/"/g, '')}"`).join(',');
     probe.textContent = 'A';
     root.appendChild(probe);
@@ -128,9 +113,8 @@ function collectDeclaredFamilies(doc: Document): string[] {
     };
     try {
         const set = (doc as Document & { fonts?: Iterable<FontFace> }).fonts;
-        // FontFaceSet is iterable and includes CSS-connected faces.
         if (set) for (const f of Array.from(set)) add(f.family);
-    } catch { /* not iterable in this engine; fall through to the sheet walk */ }
+    } catch { /* fall through to stylesheet walk */ }
     try {
         for (const sheet of Array.from(doc.styleSheets)) {
             let rules: CSSRuleList;
@@ -151,34 +135,23 @@ export interface RasterResult {
     blob: Blob;
     width: number;
     height: number;
-    /** True when the image is a flat field of one colour — nothing rendered. */
+    /** True when the image is a single flat color (nothing rendered). */
     blank: boolean;
-    /** Fraction of sampled pixels differing from the modal colour. Logged, and
-     *  the number to look at when calibrating the blank threshold. */
+    /** Fraction of sampled pixels differing from the modal corner color. */
     diffRatio: number;
 }
 
 /**
- * Fraction of sampled pixels below which an image counts as blank.
- *
- * Calibrate against real captures, never by reasoning: the shape that decides
- * this is a bordered Card on a matching background, where the only non-modal
- * pixels are a 1px hairline around the perimeter. At 256x96 sampled every 4th
- * pixel that is roughly (2*64 + 2*24)/6144 ~ 2.8% — an order of magnitude above
- * this, which is the margin we want.
+ * Fraction of sampled pixels below which an image is considered blank.
+ * A 1px bordered Card on a matching background at 256x96 (step 4) has
+ * ~2.8% non-modal pixels, well above this threshold.
  */
 const BLANK_DIFF_RATIO = 0.002;
 
 /**
- * Reads the canvas back and decides whether anything actually rendered.
- *
- * Sampled at full resolution rather than by downscaling first. A 1px
- * `#e5e7eb`-on-white border survives at full res but averages away under a 10x
- * downscale, and a bordered Card on a white background is by far the most
- * likely false blank in a component palette.
- *
- * Throws are the caller's problem to classify: a SecurityError here means a
- * tainted canvas, which is a capture failure, not a blank image.
+ * Samples the canvas at full resolution to detect blank captures (downscaling
+ * averages away faint 1px borders). Throws `SecurityError` if tainted; callers
+ * handle that as a capture failure.
  */
 export function analyzeCanvas(c: HTMLCanvasElement): { blank: boolean; diffRatio: number } {
     const ctx = c.getContext('2d', { willReadFrequently: true });
@@ -191,10 +164,7 @@ export function analyzeCanvas(c: HTMLCanvasElement): { blank: boolean; diffRatio
         const i = (y * W + x) * 4;
         return [data[i], data[i + 1], data[i + 2], data[i + 3]] as const;
     };
-    // Modal colour from the four corners: whatever at least two of them agree
-    // on is the background. A component that fills its slot edge to edge has no
-    // background to find, but it also has plenty of variation, so it is never
-    // at risk of reading blank.
+    // Modal background color from the four corners.
     const corners = [px(0, 0), px(W - 1, 0), px(0, H - 1), px(W - 1, H - 1)];
     const keyOf = (p: readonly number[]) => p.join(',');
     const tally = new Map<string, number>();
@@ -205,8 +175,7 @@ export function analyzeCanvas(c: HTMLCanvasElement): { blank: boolean; diffRatio
         const n = tally.get(keyOf(c0)) ?? 0;
         if (n > best) { best = n; modal = c0; }
     }
-    // Step 4 in both axes: ~6100 samples at 256x96 @2x, ~1ms, and fine enough
-    // to catch a hairline.
+    // Step 4 in both axes: ~6100 samples at 256x96 @2x, fine enough for 1px borders.
     let diff = 0;
     let total = 0;
     for (let y = 0; y < H; y += 4) {
@@ -216,8 +185,7 @@ export function analyzeCanvas(c: HTMLCanvasElement): { blank: boolean; diffRatio
             const d =
                 Math.abs(p[0] - modal[0]) + Math.abs(p[1] - modal[1]) +
                 Math.abs(p[2] - modal[2]) + Math.abs(p[3] - modal[3]);
-            // 12 across four channels tolerates subpixel AA and PNG rounding
-            // without tolerating a real (if faint) border.
+            // Threshold 12 across RGBA tolerates antialiasing/rounding while catching faint borders.
             if (d > 12) diff++;
         }
     }
@@ -226,12 +194,9 @@ export function analyzeCanvas(c: HTMLCanvasElement): { blank: boolean; diffRatio
 }
 
 /**
- * Rasterizes the preview frame's body into a PNG blob at the tile's slot size.
- *
- * `body` rather than `#frame-root`: the component is placed by a transform on
- * #frame-root inside a slot-sized, overflow-hidden body, so body is what
- * carries the framing. Capturing #frame-root would capture the component's
- * natural bounds and lose the centering and the clip.
+ * Rasterizes the preview frame's `body` into a PNG blob at the tile's slot size.
+ * Captures `body` (not `#frame-root`) to preserve the slot's overflow clip and
+ * centering transform.
  */
 export async function rasterizeFrame(args: {
     body: HTMLElement;
@@ -247,17 +212,15 @@ export async function rasterizeFrame(args: {
         canvasWidth: width,
         canvasHeight: height,
         pixelRatio,
-        // Primed once per rig. An empty string is the honest "no webfonts" value
-        // and short-circuits the library's font path — see primeFontEmbedCss.
+        // Empty string short-circuits html-to-image's per-capture font discovery.
         fontEmbedCSS,
-        // Keeps the module-level data-URL cache hot across all N captures, which
-        // is most of why the second component is faster than the first.
+        // Keep html-to-image's module-level data-URL cache hot across captures.
         cacheBust: false,
-        // 512x192 at 2x can never approach the 16k canvas cap; skip the check.
+        // 512x192 at 2x is well below the 16k canvas cap.
         skipAutoScale: true,
-        // A failed cross-origin image leaves a hole rather than aborting.
+        // Fallback for failed cross-origin images.
         imagePlaceholder: TRANSPARENT_1PX,
-        // Deliberately unset:
+        // Left unset:
         // - `backgroundColor`: keep PNG transparent so the tile chrome paints the DS background.
         // - `skipFonts`: cloned SVG <img> has no access to parent fonts; skipping breaks webfonts.
         // - `includeStyleProperties`: cached at module scope by html-to-image once passed.

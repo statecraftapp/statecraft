@@ -2,22 +2,13 @@ import { z } from 'zod';
 import YAML from 'yaml';
 import { HOST_PEERS, isLockedPeerSpecifier } from './hostPeers';
 
-// Exact semver required for every version pin (source + additionalModules).
-// Ranges like "^1.2.3" let esm.sh pick whatever the latest matching publish
-// is at render time, so a package compromised on npm gets pulled in
-// automatically with no code change on our side. Exact pins turn that into a
-// manual bump. Declared at the top of
-// the module so every schema below can reference it without hitting the
-// temporal dead zone during module evaluation.
+// Exact semver required for all version pins so esm.sh never resolves moving
+// ranges at render time. Declared at module top for schemas below.
 const EXACT_SEMVER = /^\d+\.\d+\.\d+(-[\w.-]+)?(\+[\w.-]+)?$/;
 const EXACT_SEMVER_MESSAGE =
   'version must be an exact semver like "1.2.3" — ranges ("^1.0.0", "~1.2.0", "*") are rejected so a compromised npm publish cannot silently propagate to every viewer';
 
-// Token categories the PropertiesPanel knows how to surface as quick-pick
-// dropdowns. Used by `type: token` props to target a specific list from the
-// design system's `tokens.<category>`. The three appearance-specific kinds
-// (`color`, `spacing`, `radii`) are kept as-is since the CSS property rows
-// already reference them by those names.
+// Token categories surfaced as quick-pick dropdowns by PropertiesPanel for `type: token` props.
 const TokenKindZ = z.enum([
   'color',
   'spacing',
@@ -38,12 +29,9 @@ const TokenKindZ = z.enum([
 
 const PropSchemaZ = z.object({
   name: z.string().min(1),
-  // `color` renders a native color picker plus the design system's color
-  // token dropdown. `token` pairs with `tokenKind` and renders a free-text
-  // input with a typed dropdown (spacing / fontSize / shadow / …). `icon`
-  // pairs with `iconSource` and renders a grid of live icon components
-  // sourced from an additionalModule's namespace. The existing low-level
-  // types stay for cases that don't want a specialized picker.
+  // `color`: color picker + color token dropdown.
+  // `token`: free-text + typed dropdown (paired with `tokenKind`).
+  // `icon`: live icon grid from an additionalModule namespace (paired with `iconSource`).
   type: z.enum([
     'string',
     'number',
@@ -57,27 +45,14 @@ const PropSchemaZ = z.object({
   /** Required when `type: token`; ignored otherwise. */
   tokenKind: TokenKindZ.optional(),
   /**
-   * When true, the properties panel wraps this prop's editor in a breakpoint
-   * tab strip. Each tab edits the value for one breakpoint (from
-   * `tokens.breakpoints`). A single value serialises as a scalar (`p="4"`);
-   * multiple tabs serialise as an object literal (`p={{ initial: "4", md: "8" }}`).
-   * The first breakpoint in `tokens.breakpoints` is treated as the implicit
-   * base — its value alone collapses back to scalar form.
+   * Wraps the prop editor in a breakpoint tab strip (from `tokens.breakpoints`).
+   * A single base-breakpoint value serializes as a scalar; multiple tabs serialize
+   * as an object literal (e.g. `p={{ initial: "4", md: "8" }}`).
    */
   responsive: z.boolean().optional(),
-  /**
-   * For `type: icon` — scope key where icon components live. Usually matches
-   * an additionalModule's `scopeNamespace` (e.g. "Icons" for
-   * @radix-ui/react-icons). When set, the picker writes
-   * `<Icons.HeartIcon />`; when omitted, icons are looked up in the
-   * top-level scope and the picker writes `<HeartIcon />`.
-   */
+  /** For `type: icon`: scope key holding icon components (e.g. "Icons"). Omit for top-level scope. */
   iconSource: z.string().optional(),
-  /**
-   * For `type: icon` — only show icons with these names. Omit to list every
-   * capitalised-name export in `iconSource`. Use to narrow a large icon
-   * pack down to a curated set for a specific prop.
-   */
+  /** For `type: icon`: allowlist of icon names to show. Omit to list all capitalized exports. */
   iconNames: z.array(z.string().min(1)).optional(),
   options: z
     .array(
@@ -95,9 +70,6 @@ const PropSchemaZ = z.object({
 });
 
 // Maps a component onto an HTML element + classes when `source: { css: true }`.
-// The resolver synthesises a React wrapper for `cssMapping.tag`, merging
-// variant classes (boolean string or enum map) with `className` and spreading
-// remaining props. Components without a mapping fall through to native HTML.
 const CssMappingZ = z.object({
   tag: z.string().min(1),
   defaultClass: z.string().optional(),
@@ -123,29 +95,18 @@ const ComponentZ = z.object({
   tagName: z.string().min(1),
   category: z.string().min(1),
   snippet: z.string().min(1),
-  // Optional authoring metadata. Surfaces in the insertion menu and the
-  // properties-panel header so the component has context at the point of use.
   description: z.string().optional(),
-  // Longer Markdown usage prose handed to the design agents (chat, journey
-  // worker, on-disk CLI reference): when to reach for this component rather
-  // than another, gotchas, and do's/don'ts. Unlike `description` (a terse
-  // one-liner for menus), this is not clipped, so keep it bounded or it bloats
-  // the always-injected prompt.
+  // Markdown usage guide injected into design agent prompts; keep bounded.
   usage: z.string().optional(),
   docsUrl: z.string().url().optional(),
-  /** Tag names that must be present higher in the tree or somewhere in the
-   *  project for this component to work (e.g. `['TooltipProvider']`). Not
-   *  enforced today; surfaces as a hint so authors can avoid footguns. */
+  /** Tag names required higher in the tree (e.g. `['TooltipProvider']`). Advisory hint only. */
   requires: z.array(z.string().min(1)).optional(),
   props: z.array(PropSchemaZ).default([]),
   /** CSS-first rendering spec; only consulted when `source.kind === 'css'`. */
   cssMapping: CssMappingZ.optional(),
 });
 
-// One declared text style for the `typography:` block. `snippet` is the JSX
-// the Text tool drops and the inspector applies: a single root element with
-// "Text" as its content (e.g. `<Heading size="7">Text</Heading>`). The editor
-// validates the snippet shape at use; the schema only requires it be present.
+// Declared text style for `typography:` (single root element with "Text" content).
 const TypographyStyleZ = z.object({
   label: z.string().min(1),
   snippet: z.string().min(1),
@@ -154,16 +115,9 @@ const TypographyStyleZ = z.object({
 
 const TokenMapZ = z.record(z.string(), z.string());
 
-// Every token category is a flat `Record<string, string>`. Values flow two
-// directions:
-//   1. PropertiesPanel — typed pickers dispatch on `tokenKind` to surface the
-//      right category as a quick-pick dropdown on the matching CSS property.
-//   2. Iframe — the resolver emits every category as CSS custom properties
-//      (`--color-*`, `--space-*`, `--font-size-*`, …) so JSX snippets can
-//      reach them via `var(--…)`.
-// `colorsDark` is a parallel override: same names as `colors`, emitted under
-// `[data-theme="dark"]` for runtime theme-toggle support (wired fully in a
-// later phase).
+// Flat `Record<string, string>` token maps. Surfaced in PropertiesPanel pickers
+// and emitted as CSS custom properties (`--color-*`, `--space-*`, etc.) in the iframe.
+// `colorsDark` overrides `colors` under `[data-theme="dark"]`.
 const TokensZ = z
   .object({
     colors: TokenMapZ.optional(),
@@ -201,8 +155,7 @@ const ProviderZ = z.object({
   siblings: z.array(SiblingZ).default([]),
 });
 
-// `tailwind.render` — runtime config consumed by the iframe's Tailwind Play CDN.
-// `config` is an object (theme/plugins) inlined into `window.tailwind.config`.
+// Runtime config for the iframe's Tailwind Play CDN (`window.tailwind.config`).
 const TailwindRenderZ = z
   .object({
     enabled: z.boolean().default(false),
@@ -211,11 +164,8 @@ const TailwindRenderZ = z
   })
   .default({ enabled: false, config: {}, customCss: '' });
 
-// `tailwind.build` — build-time spec consumed by `statecraft design-system publish` /
-// the live-source daemon. `config` is a string path into the user's repo.
-// The editor does not act on these fields; defined here only so row YAML
-// validation tolerates a `tailwind.build` block being present (lossless
-// copy-paste between the CI manifest and the editor's YAML view).
+// Build-time Tailwind spec for `statecraft design-system publish` and the daemon.
+// Ignored at runtime; accepted here so CI manifests validate without stripping.
 const TailwindBuildZ = z
   .object({
     mode: z.enum(['v3', 'v4', 'none']).optional(),
@@ -232,14 +182,8 @@ const TailwindZ = z
   })
   .default({});
 
-// Optional CSS-in-JS engine hint. Used downstream by `engineHint` /
-// `styleCacheKind` consumers in the resolver to mount a matching cache
-// wrapper around the rendered tree so DS styles flow into the iframe's
-// `<head>` cleanly. Externalising the engine's packages is now unconditional
-// (see `computeBaseExternals` / `HOST_PEERS`): every CSS-in-JS peer in the
-// manifest is externalised so the library's bare imports resolve via the
-// iframe importmap to one shared instance, matching the daemon's
-// `REACT_IDENTITY_EXTERNALS`. `kind` is the only field.
+// Optional CSS-in-JS engine hint so the resolver mounts the matching style cache
+// wrapper in the iframe. Engine packages are externalized unconditionally via `HOST_PEERS`.
 const StyleCacheZ = z
   .discriminatedUnion('kind', [
     z.object({ kind: z.literal('none') }),
@@ -252,7 +196,7 @@ const StyleCacheZ = z
   .default({ kind: 'none' });
 
 // Singleton peers shared between host and preview iframe that cannot be
-// overridden via `peers:`: React/scheduler (host→iframe portal bridge for
+// overridden via `peers:`: React/scheduler (host->iframe portal bridge for
 // selection/hover/inline-edit) and routing libraries (shared context with the
 // canvas's no-op router wrapper). Derived from `HOST_PEERS` (`locked: true`).
 export const LOCKED_PEER_SPECIFIERS: readonly string[] = HOST_PEERS.react
@@ -271,10 +215,7 @@ const PeerZ = z.object({
       message:
         '`specifier` cannot override a locked host peer (React, Vue and their runtime aliases, plus the routing primitives) — these must stay singletons with the host, or the frame gets two React/Vue copies and the portal/ref bridge stops working',
     }),
-  // Peer URLs are constrained to esm.sh, because the rest of the resolver
-  // pipeline already assumes esm.sh-resolved peer bundles (externals contract,
-  // CORS, versioning). The CSP also only allow-lists esm.sh in `script-src`,
-  // so anything else would 404 at render time anyway.
+  // Restricted to esm.sh to match the resolver pipeline and iframe CSP.
   url: z
     .string()
     .url()
@@ -284,12 +225,8 @@ const PeerZ = z.object({
     }),
 });
 
-// Fonts loaded into each preview iframe. Two URL shapes are supported:
-//   1. A stylesheet URL (Google Fonts, Fontshare, etc.) — rendered as
-//      `<link rel="stylesheet">` so its `@font-face` rules apply.
-//   2. A direct font file URL (.woff2/.woff/.ttf/.otf) — wrapped in an
-//      `@font-face` rule using the declared family/weight/style/display.
-// The `family` field doubles as a friendly label for the Properties panel.
+// Fonts loaded into preview iframes: stylesheet URLs (`<link rel="stylesheet">`)
+// or direct font files (.woff2/.woff/.ttf/.otf, wrapped in `@font-face`).
 const FontZ = z.object({
   family: z.string().min(1),
   url: z.string().url(),
@@ -298,10 +235,7 @@ const FontZ = z.object({
   display: z.string().optional(),
 });
 
-// `npm` may be a bare package ("@radix-ui/themes", "lucide-react") or a
-// subpath import ("@mui/material/styles", "@emotion/react/css"). The resolver
-// needs the base package name for esm.sh URL building + version pinning, and
-// the subpath (if any) so it can fetch the right entry point.
+// Split a bare package ("@radix-ui/themes") or subpath ("@mui/material/styles").
 function splitPackageSubpath(npm: string): { pkg: string; subpath?: string } {
   if (npm.startsWith('@')) {
     const firstSlash = npm.indexOf('/');
@@ -315,15 +249,10 @@ function splitPackageSubpath(npm: string): { pkg: string; subpath?: string } {
   return { pkg: npm.slice(0, slash), subpath: npm.slice(slash) };
 }
 
-// Peer deps pinned on esm.sh via the `deps=` query param. Unblocks libraries
-// that expect a specific version of a peer (e.g. Mantine → `@mantine/hooks`,
-// Chakra v3 → `@emotion/is-prop-valid`) and would otherwise 404.
+// Peer deps pinned on esm.sh via `deps=`.
 const DepsZ = z.record(z.string().min(1), z.string().min(1));
 
-// Extra externals added to esm.sh's `external=` param on top of react/react-dom
-// and style-cache externals. Lets libraries that share a runtime (e.g. an icon
-// pack that imports from its parent component library) resolve through the
-// host importmap instead of bundling a second copy.
+// Extra esm.sh `external=` specifiers resolved through the host importmap.
 const ExternalsZ = z.array(z.string().min(1));
 
 export const SourceZ = z.discriminatedUnion('kind', [
@@ -331,13 +260,8 @@ export const SourceZ = z.discriminatedUnion('kind', [
     kind: z.literal('none'),
   }),
   z.object({
-    // `css` sources load no JS module. Components listed in `components[]`
-    // with a `cssMapping` get synthesised by the resolver into trivial React
-    // wrappers that apply classes from the mapping. Styling comes from the
-    // top-level `stylesheets` / `globalCss` / `tailwind` paths, same as any
-    // other source kind. Intended for classic CSS frameworks (BEM, Bulma,
-    // Bootstrap) and designers onboarding a stylesheet without a React
-    // component library behind it.
+    // Loads no JS module; resolver wraps `cssMapping` components as plain HTML
+    // elements styled by `stylesheets` / `globalCss` / `tailwind`.
     kind: z.literal('css'),
   }),
   z.object({
@@ -349,10 +273,7 @@ export const SourceZ = z.discriminatedUnion('kind', [
     external: ExternalsZ.default([]),
   }),
   z.object({
-    // `host` sources come from modules bundled with the Statecraft host app
-    // itself. Used for the built-in shadcn/ui reference bundle and for the
-    // rare escape-hatch libraries that cannot be packaged as a standalone
-    // bundle. See `src/adapters/hostModules.tsx` for the registry.
+    // Modules bundled with the host app (see `src/adapters/hostModules.tsx`).
     kind: z.literal('host'),
     host: z.string().min(1),
   }),
@@ -429,11 +350,7 @@ const SourceInputZ = z
     };
   });
 
-// Secondary modules fetched alongside the primary source. Typical use: icon
-// packs (`@radix-ui/react-icons`, `lucide-react`, `@mui/icons-material`),
-// subpath entry points (`@mui/material/styles`), or any library whose exports
-// need to live in the same JSX scope. Each module carries its own version +
-// scope + namespace alias so collisions are local to this spec, not global.
+// Secondary npm modules fetched alongside `source` (e.g. icon packs or subpath entry points).
 export const AdditionalModuleZ = z.object({
   npm: z.string().min(1),
   subpath: z.string().optional(),
@@ -466,19 +383,11 @@ const AdditionalModuleInputZ = z
     };
   });
 
-// Theme modes this design system supports. Declaring both enables the host's
-// light/dark toggle: the resolver pre-evaluates every `$mode` marker once per
-// mode, and the ThemeWrapper picks the right resolved tree at render time
-// based on DesignSystemContext's current mode. Single-mode designs can omit
-// this entirely and keep their static provider props.
+// Supported theme modes; declaring both enables the host light/dark toggle and `$mode` resolution.
 const ThemeModeZ = z.enum(['light', 'dark']);
 
-// Typed shortcut for the shadcn CSS-variable contract (~22 vars in HSL
-// triplet form: `"30 14% 98%"`, used as `hsl(var(--background))`). Light vars
-// emit under `:root`; dark vars emit under `[data-theme="dark"]`, matching
-// the same selectors `tokens.colorsDark` already uses. Values are passed
-// through verbatim so radius (`0.75rem`) and other non-HSL escapes work.
-// Strictly additive to `globalCss`, which stays available as an escape hatch.
+// Shortcut for shadcn CSS variables (`light` under `:root`, `dark` under `[data-theme="dark"]`).
+// Values pass through verbatim; additive to `globalCss`.
 const ShadcnThemeZ = z
   .object({
     light: z.record(z.string().min(1), z.string()).default({}),
@@ -486,19 +395,14 @@ const ShadcnThemeZ = z
   })
   .default({ light: {}, dark: {} });
 
-// Assets are passthrough URLs exposed in the JSX scope as `assets.<name>`.
-// Snippets reference them as `<img src={assets.logo} />` without needing to
-// hard-code remote URLs. Names must be valid JS identifiers so the dotted
-// lookup compiles.
+// Passthrough URLs exposed in JSX scope as `assets.<name>` (valid JS identifiers).
 const AssetZ = z.object({
   name: z.string().regex(/^[A-Za-z_$][\w$]*$/,
     'asset name must be a valid JS identifier'),
   url: z.string().url(),
 });
 
-// Settings for a code handoff. `assetsFolder` is the repository folder that
-// images on the canvas are copied into when a handoff writes code, for example
-// `public/images`. Without it, the handoff step asks for one.
+// Handoff settings; `assetsFolder` is the repo directory where canvas images are copied.
 const HandoffZ = z
   .object({
     assetsFolder: z.string().min(1).optional(),
@@ -650,30 +554,16 @@ const BuildZ = z
 
 export const DesignSystemYamlZ = z.object({
   name: z.string().min(1).optional(),
-  // System-level design documentation (Markdown), the DESIGN.md-equivalent
-  // for this design system. Principles, layout/spacing conventions, and
-  // especially a "Don'ts" section. Handed to every design agent (in-app chat,
-  // journey-import worker, and the on-disk CLI reference) so generated UI
-  // follows the system's rules as well as its component list. A shared key
-  // (survives `strip_ci_only_blocks`), so `kind: live` systems author it in
-  // `statecraft.yaml` and it reaches the row on every rebuild. Keep it
-  // bounded: unbounded prose is token-heavy, and the renderers cap what they
-  // inject.
+  // System-level Markdown design guidelines injected into design agent prompts.
+  // Survives `strip_ci_only_blocks`; keep bounded.
   docs: z.string().optional(),
   source: SourceInputZ,
-  // Identifiers exposed to state JSX. Hand-authored; the CI publisher never
-  // rewrites this list. Keep it curated: leaving the bundle's hooks,
-  // contexts, cva variant fns, and utility functions out of `scope` keeps
-  // them out of the canvas palette, where they would render as broken
-  // pseudo-components (`<useToast />`, `<buttonVariants />`).
-  // `_design-systems/<slug>.exports.txt` lists the bundle's named exports
-  // so authoring agents have a copy-from list. `statecraft design-system publish` warns
-  // when bundle exports aren't represented here; `--strict-scope` fails on
-  // mismatch.
+  // Curated identifiers exposed to state JSX (excludes hooks, contexts, and utilities
+  // so they don't appear in the palette). Not rewritten by the CI publisher.
   scope: z.array(z.string().min(1)).default([]),
   // Optional exact Vue version (e.g. "3.5.13") for Vue design systems. Survives
   // `strip_ci_only_blocks`: pins `@vue/compiler-sfc` and the canvas iframe's
-  // `vue` esm.sh URL so compiler and runtime agree. Absent → `DEFAULT_VUE_VERSION`.
+  // `vue` esm.sh URL so compiler and runtime agree. Absent -> `DEFAULT_VUE_VERSION`.
   vueVersion: z.string().optional(),
   build: BuildZ.optional(),
   // CI-only build config siblings of `build:`. Stripped before row YAML is
@@ -691,13 +581,11 @@ export const DesignSystemYamlZ = z.object({
       skipInstall: z.boolean().optional(),
       runInstallScripts: z.boolean().optional(),
       workspaceBuildCommand: z.string().optional(),
-      // The command a handoff runs to check the agent's change, for example
-      // `pnpm run typecheck`. It runs in the folder that holds statecraft.yaml.
-      // With none set, and none passed with the handoff, the change is not
-      // checked. `workspaceBuildCommand` is never used as the check.
+      // Command run in the manifest directory to verify handoff changes (e.g. `pnpm run typecheck`).
+      // `workspaceBuildCommand` is never used as a fallback.
       verifyCommand: z.string().optional(),
       /**
-       * Scope → registry URL (`default` or `*` sets the base registry; leading `@`
+       * Scope -> registry URL (`default` or `*` sets the base registry; leading `@`
        * optional on scopes). Lets repos with a private `.npmrc` redirect scopes to
        * public npm without replacing the whole install line via `installCommand`.
        */
@@ -720,21 +608,14 @@ export const DesignSystemYamlZ = z.object({
   // Directories on Sass's load path, so a shared file's own bare
   // `@use 'abstracts/mixins'` resolves.
   scssLoadPaths: z.array(z.string()).optional(),
-  // Environment variables set on every process the build starts: install,
-  // workspace build, bundler and dev server. For build-time checks such as
-  // a config that throws without `DATABASE_URL`. The file is committed, so
-  // use placeholder values, not secrets.
+  // Env vars set on build/install/dev-server processes (use placeholder values, not secrets).
   env: z.record(z.string().regex(/^[A-Za-z_][A-Za-z0-9_]*$/), z.string()).optional(),
-  // The Node version to build with when the running Node does not satisfy
-  // the repo. With `manager`, that manager runs the exact version, and only
-  // when it already has it installed. Without `manager`, the build uses the
-  // Node on PATH and checks that it is this version (`22`, `22.12` or
-  // `22.12.0`). Statecraft never installs Node.
+  // Required Node version. With `manager`, runs an already-installed version;
+  // without `manager`, checks the Node on PATH. Never installs Node.
   node: z
     .object({
       manager: z.enum(['nvm', 'fnm', 'volta']).optional(),
-      // YAML reads an unquoted `22.10` as the number 22.1, so a number is
-      // refused rather than turned back into text.
+      // Reject unquoted YAML numbers (e.g. 22.10 parses as 22.1).
       version: z.unknown().superRefine((v, ctx) => {
         if (typeof v === 'number') {
           ctx.addIssue({
@@ -761,40 +642,21 @@ export const DesignSystemYamlZ = z.object({
     .optional(),
   cssEngine: z.string().optional(),
   pandaConfig: z.string().optional(),
-  // Optional alias that binds the entire loaded module to a single name in
-  // scope. Useful when JSX references the library through a namespace, e.g.
-  // `<RadixUI.Callout.Root>` or `<MUI.Box>`. Without this, each nested path
-  // would need to be listed in `scope` individually.
+  // Optional namespace alias binding the entire loaded module (e.g. `<RadixUI.Callout.Root>`).
   scopeNamespace: z.string().min(1).optional(),
-  // Secondary npm modules loaded alongside `source`. Their exports are merged
-  // into the JSX scope; collisions surface as resolve errors.
+  // Secondary npm modules merged into JSX scope; collisions surface as resolve errors.
   additionalModules: z.array(AdditionalModuleInputZ).default([]),
   /**
-   * Additional importmap entries merged into each preview iframe's importmap
-   * alongside the host app's default pins. Each entry maps a bare specifier
-   * (e.g. "styled-components") to a concrete ESM URL the iframe should resolve
-   * it to. Use this when the design system's bundle imports a peer that isn't
-   * in the host's default importmap, or when it needs a different version
-   * than the host pins. Specifiers in the locked list (react, react-dom,
-   * react-dom/client, scheduler) are rejected, because those must stay
-   * singletons with the host app.
+   * Extra importmap entries merged into preview iframes alongside host defaults.
+   * Locked host peers (React, Vue, routing) are rejected.
    */
   peers: z.array(PeerZ).default([]),
   providers: z.array(ProviderZ).default([]),
-  /**
-   * Light/dark theme support. When this lists more than one mode, the host
-   * renders a mode toggle and any `{ $mode: { light: X, dark: Y } }` markers
-   * in provider props resolve reactively. Single-mode / absent = static
-   * providers, no toggle.
-   */
+  /** Declaring both modes enables the theme toggle and reactive `$mode` provider props. */
   themeModes: z.array(ThemeModeZ).default([]),
   styleCache: StyleCacheZ,
-  // Stylesheet URLs may be absolute (`https://…`), root-relative
-  // (`/builtin-bundles/shadcn.css`, resolved against the host origin at
-  // adapter resolve time so they work inside srcdoc iframes), or the
-  // `host:<name>` scheme (rewritten to a Vite-hashed URL by the host source
-  // path). Validation is intentionally loose: bad URLs surface as iframe
-  // network errors, which are easier to diagnose than a generic schema fail.
+  // Absolute URLs, root-relative paths (resolved against host origin for srcdoc),
+  // or `host:<name>` specifiers.
   stylesheets: z.array(z.string().min(1)).default([]),
   fonts: z.array(FontZ).default([]),
   /** Passthrough URLs exposed as `assets.<name>` in snippet scope. */
@@ -806,16 +668,10 @@ export const DesignSystemYamlZ = z.object({
   tailwind: TailwindZ,
   tokens: TokensZ,
   components: z.array(ComponentZ).default([]),
-  // Prop schema used for components not listed in `components` — lets the
-  // properties panel offer sensible defaults like `className` / `style`.
+  // Fallback prop schema for components not listed in `components`.
   fallbackProps: z.array(PropSchemaZ).default([]),
-  // Declared text styles. Each entry powers the Text tool's style dropdown
-  // (the `snippet` is dropped on the canvas) and the inspector's text-style
-  // switcher (re-styles a selected text element, keeping its text). The snippet
-  // is whatever the DS styles text with: a component (`<Heading size="9">`), a
-  // prop preset (`<Text size="1" color="gray">`), or classname'd HTML
-  // (`<p className="eyebrow">`). Empty → the editor falls back to plain-HTML
-  // roles (h1–h6/p/span/…), so a DS only opts in by listing styles here.
+  // Declared text styles for the Text tool and inspector switcher. Falls back to
+  // plain-HTML roles (h1-h6/p/span/...) when empty.
   typography: z.array(TypographyStyleZ).default([]),
 });
 

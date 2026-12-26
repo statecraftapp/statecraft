@@ -1,17 +1,6 @@
-// Renders a compact design-system reference block for the extract /
-// refinement system prompts. This is the data the agent uses to pick the
-// right component, prop names, and prop shapes — without it, the agent
-// hallucinates prop shapes (e.g., `OAuthOptions options={[{provider, label}]}`
-// instead of the YAML's documented `{id, text, icon, onClick}` shape).
-//
-// Shared by the journey-worker and Backend's MCP endpoint (`read_design_system`),
-// so every agent reads one reference.
-//
-// Source of truth is `ParsedDs` (backend/lib/dsScope.ts),
-// which carries `components[]`, `tokens`, and `scopeNamespaces`. The block
-// is concise — we drop enum option lists and default values to keep token
-// usage bounded — but never elide the snippet, which is the single most
-// information-dense field for shape-correctness.
+// Renders a compact design-system reference block for extract/refinement prompts
+// and the MCP `read_design_system` endpoint, built from `ParsedDs` (backend/lib/dsScope.ts).
+// Drops enum option lists and default values to bound token usage, while keeping snippets.
 
 import type { ParsedDs, DsComponentMeta, DsComponentProp } from './dsScope';
 
@@ -27,9 +16,7 @@ export function renderDsReferenceBlock(args: RenderArgs): string {
   const { parsedDs, framework } = args;
   const parts: string[] = [];
 
-  // System-level design docs (the DS's `docs:` field) lead — principles and
-  // do's/don'ts that shape every choice below. Bounded so authored prose can't
-  // balloon this per-journey prompt (the documented token-cost failure mode).
+  // Cap authored DS docs to bound prompt size.
   if (parsedDs.docs && parsedDs.docs.trim()) {
     parts.push('## Design system guidelines');
     parts.push(
@@ -39,20 +26,11 @@ export function renderDsReferenceBlock(args: RenderArgs): string {
     parts.push('');
   }
 
-  // Styling-and-layout note. Surfaced at the top because past extracts
-  // stripped chrome — the agent assumed only listed components were
-  // allowed and emitted bare wrapper divs with no styling. The reference
-  // below intentionally drops the universal `className` / `style` props
-  // from each component's prop line; this section is the single place
-  // where the agent learns those props exist and that plain HTML elements
-  // are also valid for chrome.
+  // Component prop lines omit className/style, so document them and plain HTML chrome here.
   parts.push('## Styling and layout');
   parts.push(renderStylingNote(parsedDs.stylingMode, framework));
   parts.push('');
 
-  // Component list. Grouped by category if any component carries one;
-  // otherwise rendered as one flat list. Components without a `tagName`
-  // skipped (filtered upstream in parseDs).
   if (parsedDs.components.length > 0) {
     parts.push('## Available components');
     parts.push(
@@ -69,21 +47,13 @@ export function renderDsReferenceBlock(args: RenderArgs): string {
       }
     }
 
-    // Everything else the YAML puts in scope. A `components:` block documents
-    // the components worth a prop table, but `scope:` is what the runtime
-    // actually binds — and the gap between them is mostly icons, which
-    // component snippets keep referencing (`Icon={IconPlus}`) without ever
-    // saying which ones exist. Withholding the list exactly when the DS is
-    // best documented is what invited agents to guess plausible sibling names
-    // and ship JSX that ReferenceErrors on the canvas.
+    // Include scope entries not listed in components: (mostly icons) so agents don't guess names.
     const documented = new Set(parsedDs.components.map((c) => c.tagName));
     const undocumented = parsedDs.scope
       .map(boundName)
       .filter((n) => !documented.has(n));
     if (undocumented.length > 0) {
-      // Truncate on a name boundary, never mid-identifier — a half-written
-      // name reads as a real one. And say so when it happens, because the
-      // "exhaustive" claim below stops being true the moment we cut.
+      // Truncate on whole-identifier boundaries and drop the "exhaustive" claim when cut.
       const shown: string[] = [];
       let budget = SCOPE_LIST_CHAR_BUDGET;
       for (const name of undocumented) {
@@ -102,7 +72,7 @@ export function renderDsReferenceBlock(args: RenderArgs): string {
       parts.push(shown.join(', '));
     }
   } else if (parsedDs.scope.length > 0) {
-    // No components block authored — fall back to the v1 scope dump.
+    // Fallback when no components: block is authored.
     parts.push('## Available components');
     parts.push(
       'Only these component names are exposed. The design-system YAML has no detailed `components:` block, so prop shapes aren\'t documented — read the source code on the repo to learn the real prop interfaces before using each one.',
@@ -111,9 +81,6 @@ export function renderDsReferenceBlock(args: RenderArgs): string {
     parts.push(parsedDs.scope.join(', '));
   }
 
-  // Namespace bindings (e.g., `<Icons.Heart>` style usage). Surface only
-  // when the YAML actually declares them — otherwise the prompt invites
-  // hallucination.
   if (parsedDs.scopeNamespaces.length > 0) {
     parts.push('\n## Namespace bindings');
     parts.push(
@@ -122,12 +89,7 @@ export function renderDsReferenceBlock(args: RenderArgs): string {
     parts.push(parsedDs.scopeNamespaces.map((ns) => `- \`${ns}\``).join('\n'));
   }
 
-  // Tokens as CSS variables. Statecraft exposes `tokens.*` as
-  // `var(--<group>-<key>)` inside every state iframe. The block lists
-  // each token with its resolved value so the agent can match by value
-  // when the source uses a literal — `#0069ff` in the source ↔
-  // `var(--color-primary)` in the canvas — without having to trust the
-  // source's theme-constant *name* (which can drift from the YAML).
+  // Expose tokens.* as var(--<group>-<key>) with resolved values for value matching.
   const tokenLines = renderTokensBlock(parsedDs);
   if (tokenLines) {
     parts.push('\n## Design tokens');
@@ -137,9 +99,6 @@ export function renderDsReferenceBlock(args: RenderArgs): string {
     parts.push(tokenLines);
   }
 
-  // Worked examples for "what if the source repo uses a component that
-  // isn't in the scope above". This is the gap left by the original
-  // single-sentence instruction; concrete examples are far stickier.
   parts.push('\n## When the source repo uses a component you don\'t have');
   parts.push(
     `If the journey's source code uses a component not in the list above:
@@ -159,10 +118,6 @@ A component's \`Usage:\` note above is not advice, it is the component's contrac
   return parts.join('\n');
 }
 
-// The styling note is the single place the agent learns that plain HTML
-// elements accept className/style and how chrome should be styled. It branches
-// on whether Tailwind is actually loaded into the canvas frame for this DS
-// (parsedDs.stylingMode), because utility classes are dead weight when it isn't.
 function renderStylingNote(
   stylingMode: 'tailwind' | 'inline',
   framework: 'react' | 'vue',
@@ -173,7 +128,6 @@ function renderStylingNote(
     const copy = framework === 'vue' ? 'wrapping markup' : 'wrapping JSX';
     return `Every component listed below AND every plain HTML element (\`<div>\`, \`<header>\`, \`<main>\`, \`<aside>\`, \`<nav>\`, …) accepts ${classAttr}. **The utility classes the source repo uses resolve in the canvas** — either the frame loads Tailwind, or the design system's own compiled stylesheet already contains them — so use the same ones you see in the source files (\`flex\`, \`min-h-screen\`, \`bg-surface-50\`, \`px-5\`, \`border-b\`, \`gap-3\`, \`grid-cols-12\`, \`col-span-3\`, …). For chrome and page-level layout — backgrounds, headers, sidebars, page wrappers, spacing — copy the source's ${copy} verbatim onto plain HTML elements, including its ${verb}. Do NOT translate the source's classes into inline \`style\` objects here, and do not add extra wrappers to reproduce a layout the classes already produce. \`commit_state\` checks every class you write against the stylesheet this design system actually shipped and tells you the nearest real name if one is missing — so a class that turns out not to exist comes back as a correction, not as a silently unstyled element. Style an element inline only when the class it needs is genuinely absent. Only the *interactive* contents (buttons, cards, inputs, dialogs) need to come from the component catalog below.`;
   }
-  // Inline mode: Tailwind is NOT loaded into this DS's canvas frame.
   const styleAttr = framework === 'vue' ? '`:style`' : '`style={{}}`';
   const example =
     framework === 'vue'
@@ -198,8 +152,7 @@ function renderComponent(c: DsComponentMeta): string {
 
 function renderPropsInline(props: DsComponentProp[]): string | undefined {
   if (!props || props.length === 0) return undefined;
-  // Skip the universal `children` / `className` / `style` triplet — they're
-  // implicit on every component and not worth a line each.
+  // Omit universal props (documented once in the styling note).
   const meaningful = props.filter((p) => !UNIVERSAL_PROPS.has(p.name));
   if (meaningful.length === 0) return undefined;
 
@@ -218,23 +171,16 @@ function clipLine(s: string): string {
   return flat.length > MAX_DESC_LEN ? flat.slice(0, MAX_DESC_LEN - 1) + '…' : flat;
 }
 
-// Bound a multi-line Markdown block (DS guidelines / component usage) so
-// authored prose can't balloon this per-journey prompt. Preserves newlines
-// (unlike `clipLine`, which flattens to a single line for menu descriptions).
-// ~3k tokens of bare identifiers, which comfortably fits a curated icon set
-// (Twenty UI declares 434). It rides the cached system prompt, so it's paid
-// for once per run, not once per turn. A DS that declares thousands of names
-// gets cut, and the copy says so.
+// ~3k tokens of bare identifiers; caps large icon/scope lists in the cached system prompt.
 const SCOPE_LIST_CHAR_BUDGET = 12000;
 
-// `scope:` entries may be written `Source as Alias`; the alias is the name the
-// runtime binds and therefore the only one an agent can write. Mirrors
-// SCOPE_ALIAS_RE in src/adapters/resolverShared.ts.
+// Mirrors SCOPE_ALIAS_RE in src/adapters/resolverShared.ts; returns the bound alias if present.
 function boundName(entry: string): string {
   const m = /^([\w$]+)\s+as\s+([A-Za-z_$][\w$]*)$/.exec(entry.trim());
   return m ? m[2] : entry.trim();
 }
 
+// Truncate a multi-line Markdown block while preserving newlines.
 function capBlock(s: string, max: number): string {
   const t = s.trim();
   if (t.length <= max) return t;
@@ -254,8 +200,7 @@ function groupByCategory(components: DsComponentMeta[]): CategoryGroup[] {
     if (arr) arr.push(c);
     else byCat.set(k, [c]);
   }
-  // Stable iteration order: nulls last, otherwise insertion order from
-  // the YAML.
+  // Keep YAML insertion order, with uncategorized (null) entries last.
   const entries = [...byCat.entries()];
   entries.sort((a, b) => {
     if (a[0] === null) return 1;
@@ -265,11 +210,7 @@ function groupByCategory(components: DsComponentMeta[]): CategoryGroup[] {
   return entries.map(([category, items]) => ({ category, items }));
 }
 
-// Mirror of `cssVarSuffix` in src/adapters/resolver.ts — keep the two in sync.
-// The resolver emits each token as `<prefix><cssVarSuffix(key)>`, preserving
-// case and only collapsing illegal-in-an-identifier characters to `-`. So a
-// YAML key `textFaint` becomes `--color-textFaint` (case-faithful to source)
-// and `in_progress` becomes `--color-in-progress`.
+// Keep in sync with cssVarSuffix in src/adapters/resolver.ts (preserves case, collapses non-alphanumeric runs to '-').
 function cssVarSuffix(name: string): string {
   return name
     .trim()
@@ -280,11 +221,7 @@ function cssVarSuffix(name: string): string {
 function renderTokensBlock(parsedDs: ParsedDs): string | null {
   const t = parsedDs.tokens;
   const lines: string[] = [];
-  // varPrefix values match TOKEN_CSS_PREFIX in src/adapters/resolver.ts exactly.
-  // Each token is rendered with its resolved value (`var(--…)` = `<value>`) so
-  // the agent can match a source literal back to a token without having to
-  // trust the source's theme-constant *name*. Non-scalar values (nested
-  // objects) are skipped — Statecraft only mirrors scalar tokens to CSS vars.
+  // varPrefix must match TOKEN_CSS_PREFIX in src/adapters/resolver.ts; only scalar tokens become CSS vars.
   const addGroup = (group: string, varPrefix: string, raw: Record<string, unknown> | undefined) => {
     if (!raw || typeof raw !== 'object') return;
     const entries = Object.entries(raw).filter(

@@ -62,18 +62,11 @@ function publishStatusIfFresh(
             return;
         }
     }
-    // Fire-and-forget. Failure (transient network error, etc.) is
-    // deliberately swallowed, since status is a cache rather than user data. A
-    // viewer-role caller isn't a failure: the mutation no-ops for them
-    // rather than throwing.
+    // Fire-and-forget cache write; viewer-role callers no-op server-side.
     void mutate({ designSystemId: row._id, status }).catch(() => {});
 }
 
-// Placeholder used as `activeAdapter` before any Backend-backed YAML design
-// system has resolved. Every design system in the app is YAML-defined and
-// workspace-scoped, so on cold load we have nothing to render until the
-// first row settles. This stub keeps downstream code from needing null
-// checks and produces an empty (but functional) preview in the meantime.
+// Fallback adapter while workspace YAML design systems are loading.
 const PLACEHOLDER_ADAPTER: DesignSystemAdapter = {
     id: '__loading__',
     name: 'Loading…',
@@ -82,10 +75,8 @@ const PLACEHOLDER_ADAPTER: DesignSystemAdapter = {
     reactIframeLoad: { scopeNames: [] },
 };
 
-// Types moved to ./designSystemContextTypes.ts so the canvas-bundle's
-// CanvasDesignSystemContext can import them without depending on this
-// (editor-only) provider. Imported here for local use and re-exported
-// so existing external callers don't need updating.
+// Re-exported from `./designSystemContextTypes` so the canvas bundle can share
+// these types without importing this editor-only provider.
 import type {
     AdapterStatus,
     CustomAdapterError,
@@ -100,11 +91,9 @@ export type {
 interface DesignSystemContextType {
     adapters: DesignSystemAdapter[];
     /**
-     * Convenience accessor. Equals the resolved adapter when
-     * `activeAdapterStatus.kind === 'ready'`; otherwise a harmless placeholder
-     * with empty scope. Use this for metadata reads (name, components, tokens)
-     * where a transient placeholder is fine. Render surfaces that evaluate JSX
-     * must check `activeAdapterStatus` instead.
+     * Equals the resolved adapter when `activeAdapterStatus.kind === 'ready'`,
+     * otherwise a placeholder with empty scope. Render surfaces that evaluate
+     * JSX must check `activeAdapterStatus` instead.
      */
     activeAdapter: DesignSystemAdapter;
     activeAdapterStatus: AdapterStatus;
@@ -119,12 +108,11 @@ interface DesignSystemContextType {
     previewAdapterId: string | null;
     setPreviewAdapterId: (id: string | null) => void;
     /**
-     * Effective adapter ID (`previewAdapterId ?? selectedAdapterId`). Required by
-     * surfaces that take a raw ID rather than `activeAdapter` (e.g. `useParentDesignSystemBridge`).
+     * Effective adapter ID (`previewAdapterId ?? selectedAdapterId`). Used by
+     * surfaces that take a raw ID (e.g. `useParentDesignSystemBridge`).
      */
     effectiveAdapterId: string | null;
-    /** True while viewing against a preview. Read-only: no edit, snapshot or
-     *  handoff, and Share/Play is disabled with a reason. */
+    /** True while viewing a preview (read-only; editing, snapshots, handoff, and Share/Play are disabled). */
     isPreviewing: boolean;
     /**
      * Component edits covered by the active preview, or null when not previewing.
@@ -140,16 +128,13 @@ interface DesignSystemContextType {
         errors: CustomAdapterError[];
         pending: CustomAdapterPending[];
     }) => void;
-    /** True once the Backend rows query has returned at least once. Lets
-     *  `activeAdapterStatus` distinguish `missing` (deleted DS) from `none`
-     *  (still cold-loading).
-     */
+    /** True once the Backend rows query has returned at least once; distinguishes `missing` from `none`. */
     rowsLoaded: boolean;
     _setRowsLoaded: (loaded: boolean) => void;
     /**
      * Current theme mode (light/dark). The resolver pre-evaluates provider
-     * props per mode via `$mode` markers, so changing this instantly swaps
-     * the active provider tree without reloading the library.
+     * props per mode via `$mode` markers, so changing this swaps the active
+     * provider tree without reloading the library.
      */
     themeMode: ThemeMode;
     setThemeMode: (mode: ThemeMode) => void;
@@ -178,11 +163,8 @@ const readInitialThemeMode = (): ThemeMode => {
         const stored = localStorage.getItem(THEME_MODE_KEY);
         if (stored === 'light' || stored === 'dark') return stored;
     }
-    // Default light: a fresh preview renders both component and canvas light
-    // until the designer explicitly switches to dark or the design system
-    // defines a dark theme. We deliberately do not follow the OS preference, so
-    // previews look identical on any machine instead of flipping dark on a
-    // dark-mode Mac.
+    // Default to light (ignoring OS dark mode) so previews render consistently
+    // across machines until explicitly toggled.
     return 'light';
 };
 
@@ -191,42 +173,30 @@ export const DesignSystemProvider: React.FC<{ children: React.ReactNode }> = ({ 
     const [customErrors, setCustomErrors] = useState<CustomAdapterError[]>([]);
     const [customPending, setCustomPending] = useState<CustomAdapterPending[]>([]);
     const [selectedAdapterId, setSelectedAdapterId] = useState<string | null>(readInitialSelectedId);
-    // Deliberately not seeded from localStorage and never written to it. See
-    // the `previewAdapterId` doc on the context type. Session-scoped by
-    // construction: a reload lands you back on Live.
+    // Session-only; never persisted to localStorage.
     const [previewAdapterId, setPreviewAdapterId] = useState<string | null>(null);
     const [rowsLoaded, setRowsLoaded] = useState<boolean>(false);
     const [iframeFrames, setIframeFramesState] = useState<boolean>(readInitialIframeFlag);
     const [themeMode, setThemeModeState] = useState<ThemeMode>(readInitialThemeMode);
 
-    // The id every render surface resolves through: normally the user or project
-    // selection, and the preview row while previewing. This one substitution
-    // carries Preview to the canvas (via the `set-design-system` bridge), the
-    // inspector, the components panel and the authed Play route, without any
-    // of them knowing Preview exists.
+    // Resolved ID used by all render surfaces (canvas bridge, inspector,
+    // palette, Play route) so preview mode works without per-surface branching.
     const effectiveAdapterId = previewAdapterId ?? selectedAdapterId;
     const isPreviewing = previewAdapterId !== null;
 
-    // What the preview row we're resolving through was built from. Null unless
-    // previewing, so a consumer can use its presence as the condition.
     const previewComponentsInView = useMemo(() => {
         if (!previewAdapterId) return null;
         const row = adapters.find((a) => a.id === previewAdapterId);
         return row?.previewCoveredComponents ?? null;
     }, [adapters, previewAdapterId]);
 
-    // Drop the preview override whenever the underlying selection changes
-    // (e.g. on project switch) so a session cannot stay silently on Preview.
+    // Clear preview override on project/selection change.
     useEffect(() => {
         setPreviewAdapterId(null);
     }, [selectedAdapterId]);
 
-    // Canonical status. The effective id drives every render decision; we
-    // never silently substitute a different adapter.
     const activeAdapterStatus = useMemo<AdapterStatus>(() => {
-        // No explicit selection yet. Fall back to the first ready adapter so
-        // fresh workspaces have something to render; this path only applies
-        // before the user (or a project) ever picked a design system.
+        // Before any selection is made, fall back to the first ready adapter.
         if (effectiveAdapterId === null) {
             if (adapters.length > 0) return { kind: 'ready', adapter: adapters[0] };
             return { kind: 'none' };
@@ -244,13 +214,9 @@ export const DesignSystemProvider: React.FC<{ children: React.ReactNode }> = ({ 
         }
         const pending = customPending.find((p) => p.id === effectiveAdapterId);
         if (pending) return { kind: 'pending', name: pending.name };
-        // Selection doesn't appear in any bucket. If rows have loaded, the
-        // referenced design system was deleted; otherwise we're still waiting
-        // on the initial sync. Surface that as `pending` rather than `none`, so
-        // FrameBody short-circuits to the loading placeholder instead of
-        // feeding PLACEHOLDER_ADAPTER's empty scope into LiveProvider, which
-        // would otherwise throw `ReferenceError: <Component> is not defined`
-        // on every JSX render until the row arrives.
+        // If rows have loaded, the referenced design system was deleted. While still
+        // loading, report `pending` instead of `none` so FrameBody shows a loading
+        // state rather than rendering JSX against PLACEHOLDER_ADAPTER's empty scope.
         if (rowsLoaded) return { kind: 'missing', requestedId: effectiveAdapterId };
         return { kind: 'pending', name: effectiveAdapterId };
     }, [effectiveAdapterId, adapters, customErrors, customPending, rowsLoaded]);
@@ -302,14 +268,9 @@ export const DesignSystemProvider: React.FC<{ children: React.ReactNode }> = ({ 
         } catch { /* storage unavailable */ }
     }, []);
 
-    // Effective theme mode. Dark is only meaningful when the active design
-    // system actually declares more than one theme mode (the same gate the
-    // Sidebar toggle uses). Otherwise force 'light' so a DS with no dark theme
-    // never renders dark, including when a stale 'dark' lingers in
-    // localStorage from a previously-active DS with no toggle to undo it.
-    // `data-theme` (and thus the iframe `color-scheme`) follows this, so a
-    // light-only DS always gets the white artboard. The raw stored preference
-    // is left untouched, so it reapplies if a dark-capable DS becomes active.
+    // Force 'light' when the active design system doesn't declare multiple theme
+    // modes (e.g. if 'dark' is stored in localStorage from a prior DS). The stored
+    // preference is preserved for dark-capable systems.
     const supportsDark = (activeAdapter.themeModes?.length ?? 0) > 1;
     const effectiveThemeMode: ThemeMode = supportsDark ? themeMode : 'light';
 
@@ -385,19 +346,14 @@ export const useSyncWorkspaceDesignSystems = (
 ) => {
     const { _setCustomState, _setRowsLoaded } = useDesignSystem();
     const backend = useBackend();
-    // Slim: this subscription re-fires on every unrelated change to any design
-    // system in the workspace, and the cache below means most of those re-fires
-    // resolve nothing. Bodies are fetched by id, for cache misses only, in the
-    // async phase of the effect.
+    // Slim query without YAML bodies; bodies are fetched below only for cache misses.
     const rows = useQuery(
         api.designSystems.listSlimForWorkspace,
         workspaceId ? { workspaceId } : 'skip',
     );
     const updateStatus = useMutation(api.designSystems.updateStatus);
 
-    // Callback for resolver → Backend. Created once per backend-client identity;
-    // each bundle-sourced design system invokes it exactly once at resolve
-    // time to turn `bundle:<storageId>` into a signed download URL.
+    // Resolves `bundle:<storageId>` references to signed download URLs.
     const fetchBundleUrls = useMemo<BundleUrlFetcher>(
         () => async (designSystemId: string) =>
             backend.query(api.designSystems.getBundleUrls, {
@@ -431,26 +387,20 @@ export const useSyncWorkspaceDesignSystems = (
             updatedAt: number;
             promise: Promise<DesignSystemAdapter>;
         }> = [];
-        // Rows whose adapter has to be (re-)resolved this pass. Only these
-        // have a YAML body worth fetching.
         const misses: (typeof rows)[number][] = [];
 
         for (const row of rows) {
             if (isUnpublishedPreview(row)) continue;
             const cached = cacheRef.current.get(row._id);
             if (cached && cached.updatedAt === row.updatedAt) {
-                // Patch framework + createdAt + prReviewRunId +
-                // installedFromBuiltinKey on every push (not just resolve) so
-                // cache hits from before those fields existed pick up the row's
-                // values without a forced re-resolve.
+                // Patch metadata fields on cache hits so row-level updates propagate
+                // without forcing a full re-resolve.
                 const needsFramework = !cached.adapter.framework;
                 const needsCreatedAt = cached.adapter.createdAt === undefined;
                 const needsPrReviewRunId =
                     cached.adapter.prReviewRunId !== row.prReviewRunId ||
                     cached.adapter.previewOfDesignSystemId !== row.previewOfDesignSystemId ||
-                    // A rebuild changes the covered set without changing the
-                    // bundle's identity to this cache, so compare it too or a
-                    // cache hit keeps captioning comments with the old list.
+                    // Compare covered components so preview rebuilds update comment captions.
                     (cached.adapter.previewCoveredComponents ?? []).join(',') !==
                         (row.previewCoveredComponents ?? []).join(',');
                 const needsInstalledFromBuiltinKey =
@@ -475,8 +425,6 @@ export const useSyncWorkspaceDesignSystems = (
                 nextCache.set(row._id, { ...cached, adapter: patchedAdapter });
                 continue;
             }
-            // A miss. Its YAML isn't on the row any more, so it can't be parsed
-            // here; the bodies are fetched together below, then parsed.
             pending.push({ id: row._id, name: row.name });
             misses.push(row);
         }
@@ -486,8 +434,6 @@ export const useSyncWorkspaceDesignSystems = (
 
         if (misses.length === 0) return;
 
-        // Fetch the missed bodies, parse them, then kick off async resolutions
-        // and update state as each settles.
         void (async () => {
             let yamlById: Map<string, string>;
             try {
@@ -496,10 +442,7 @@ export const useSyncWorkspaceDesignSystems = (
                 });
                 yamlById = new Map(bodies.map((b) => [b._id as string, b.yaml]));
             } catch (err) {
-                // Every miss stays unresolved. Report them rather than leaving
-                // the list stuck on "pending" forever, where a design system
-                // that silently never appears is indistinguishable from one
-                // that doesn't exist.
+                // Report fetch failures as errors instead of leaving rows stuck in pending.
                 if (token !== resolveTokenRef.current) return;
                 const message = err instanceof Error ? err.message : String(err);
                 console.error('[DesignSystem] design system body fetch failed', err);
@@ -580,10 +523,7 @@ export const useSyncWorkspaceDesignSystems = (
                     }
                 } else {
                     const err = result.reason;
-                    // Surface resolution failures in the console. The only UI
-                    // for these is the Design Systems route; project views
-                    // don't show a banner, so silent failures would otherwise
-                    // manifest as adapters falling back to unrelated ones.
+                    // Log resolution failures; project views don't render an error banner.
                     console.error(`[DesignSystem] resolve failed for "${job.name}"`, err);
                     const message = err instanceof Error ? err.message : String(err);
                     finalErrors.push({

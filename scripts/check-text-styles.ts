@@ -90,8 +90,7 @@ interface Fixture {
     propNames?: string[];
     rootTags?: string[];
   };
-  /** Skip the round-trip assertion (for fixtures whose expected output is a
-   *  decline, or where the applied style is deliberately not re-matchable). */
+  /** Skip round-trip assertion (for declined writes or non-rematchable styles). */
   noRoundTrip?: boolean;
 }
 
@@ -195,8 +194,7 @@ const VUE_TAILWIND: TextStyle[] = [
   { id: 'decl:1', label: 'Paragraph', snippet: '<p class="text-p-base">Text</p>' },
 ];
 
-// The plain-HTML roles, which is what `resolveTextStyles` falls back to when a
-// design system declares no `typography:` — by far the commonest configuration.
+// Fallback plain-HTML roles used when a DS declares no typography:.
 const PLAIN_ROLES: TextStyle[] = resolveTextStyles(null);
 
 const FIXTURES: Fixture[] = [
@@ -217,11 +215,8 @@ const FIXTURES: Fixture[] = [
     },
     source: '<div className="prose [&>*]:mt-1 text-sm text-red-500" data-pid="p1">Hi</div>',
     apply: 'a',
-    // A `<div>` carrying the scale's classes reports the scale, colour class and
-    // all. That subset match is the whole point of the `<div>` clause.
+    // A <div> carrying a style's classes matches that style and keeps its tag on apply.
     matchBefore: 'b',
-    // The `<div>` keeps its tag (it is not a declared root tag and not a text
-    // tag), the colour class survives, and the type classes swap in place.
     expect: '<div className="prose [&>*]:mt-2 text-base text-red-500" data-pid="p1">Hi</div>',
   },
   {
@@ -230,8 +225,7 @@ const FIXTURES: Fixture[] = [
     styles: [{ id: 'a', label: 'Prose', snippet: '<p className="prose [&>*]:mt-2">Text</p>' }],
     source: '<p prose="keep" data-pid="p1">Hi</p>',
     apply: 'a',
-    // `prose` is a class token, never a prop name, so the element's `prose`
-    // attribute is the user's and survives.
+    // 'prose' is a class token, not a prop name, so the element's prose attr survives.
     expect: '<p prose="keep" data-pid="p1" className="prose [&>*]:mt-2">Hi</p>',
     noRoundTrip: true,
   },
@@ -269,8 +263,7 @@ const FIXTURES: Fixture[] = [
 >Title</h1>`,
     apply: 'decl:0',
     matchBefore: 'decl:0',
-    // Applying the style it already wears rewrites the object onto one line and
-    // changes nothing else.
+    // Applying the style it already wears rewrites the object onto one line.
     expect: `<h1
   style={{ fontSize: 'var(--font-size-2xl)', fontWeight: 600, letterSpacing: '-0.015em', color: 'var(--color-text)', margin: 0 }}
   data-pid="p1"
@@ -387,7 +380,7 @@ const FIXTURES: Fixture[] = [
     name: 'D4 React: a spread in the *snippet* is never written onto the element',
     framework: 'react',
     styles: [{ id: 'a', label: 'Spready', snippet: '<Text {...props} size="2">Text</Text>' }],
-    // `props` must not be a governed name — a spread names no fixed attribute.
+    // Spread names no fixed attribute, so 'props' is not governed.
     governance: { propNames: ['size'] },
     source: '<Text props="mine" data-pid="p1">Hi</Text>',
     apply: 'a',
@@ -402,9 +395,7 @@ const FIXTURES: Fixture[] = [
       { id: 'a', label: 'One', snippet: `<VText @click="noop" size="1">Text</VText>` },
       { id: 'b', label: 'Two', snippet: '<VText size="2">Text</VText>' },
     ],
-    // `@click` is the author's behaviour, not part of a type scale. Governing it
-    // would delete the element's own handler on every switch — the
-    // `data-transition` loss this merge design exists to prevent.
+    // Directives in snippets are not governed so element event handlers are preserved.
     governance: { propNames: ['size'], rootTags: ['VText'] },
     source: '<VText @click="go" size="1" data-pid="p1">Hi</VText>',
     apply: 'b',
@@ -419,9 +410,7 @@ const FIXTURES: Fixture[] = [
       { id: 'a', label: 'Base', snippet: '<p className="text-base">Text</p>' },
       { id: 'b', label: 'Small', snippet: '<p className="text-sm">Text</p>' },
     ],
-    // Babel hands back the *decoded* class value, so the `"` inside this
-    // arbitrary value arrives as a bare quote and has to be re-encoded on the
-    // way out or it ends the attribute.
+    // Babel decodes entities, so quotes inside class values must be re-escaped on write.
     source: `<p className="before:content-['&quot;'] text-sm" data-pid="p1">Hi</p>`,
     apply: 'a',
     matchBefore: 'b',
@@ -446,10 +435,7 @@ const FIXTURES: Fixture[] = [
       { id: 'a', label: 'Base', snippet: '<p className="text-base">Text</p>' },
       { id: 'b', label: 'Small', snippet: '<p className="text-sm">Text</p>' },
     ],
-    // `&amp;` and `&` are the same class at runtime — Babel decodes the source
-    // either way — so writing the decoded form back is a normalisation, not a
-    // corruption, and re-reading it yields the same thing again. The narrow
-    // escape is what keeps `[&>*]` above intact, and this is its price.
+    // Babel decodes &amp; to &; narrow escaping leaves & decoded so [&>*] stays intact.
     source: `<p className="before:content-['&amp;'] text-sm" data-pid="p1">Hi</p>`,
     apply: 'a',
     matchBefore: 'b',
@@ -563,7 +549,7 @@ const FIXTURES: Fixture[] = [
     expect: '<template><span class="text-base" data-pid="p1">Hi</span></template>',
   },
 
-  // -- The plain-HTML fallback, which is what a DS with no `typography:` gets --
+  // -- Plain-HTML fallback ----------------------------------------------------
   {
     name: 'Plain roles: the tag swaps and everything else survives',
     framework: 'react',
@@ -577,8 +563,7 @@ const FIXTURES: Fixture[] = [
     name: 'Plain roles: a role declares no style props, so inline style is untouched',
     framework: 'react',
     styles: PLAIN_ROLES,
-    // The governance sets are empty for the fallback, so nothing is governed and
-    // nothing can be cleared — the switch is a pure tag rename.
+    // Fallback roles govern nothing, so switching is a pure tag rename.
     governance: { classTokens: [], styleProps: [], propNames: [] },
     source: '<h2 style={{ margin: 0 }} data-pid="c">Hi</h2>',
     apply: 'small',
@@ -617,9 +602,7 @@ const FIXTURES: Fixture[] = [
 console.log('\nText-style fixtures');
 for (const f of FIXTURES) runFixture(f);
 
-// ---------------------------------------------------------------------------
-// D6 — a mixed scale blocks per style, not per list.
-// ---------------------------------------------------------------------------
+// D6: mixed scale blocks per style, not per list.
 
 console.log('\nPer-style blocking (D6)');
 {
@@ -634,7 +617,6 @@ console.log('\nPer-style blocking (D6)');
   check('class-based style is blocked on a computed class list', textStyleProblem(mixed[0], el), 'class-edit-blocked');
   check('prop-based style is NOT blocked on the same element', textStyleProblem(mixed[1], el), null);
 
-  // And it really does apply, which is the point of not reporting it blocked.
   const gov = textStyleGovernance(mixed);
   const out = reactApplyTextStyle(
     `<p className={cn('a')} data-pid="p1">Hi</p>`,
@@ -651,14 +633,11 @@ console.log('\nPer-style blocking (D6)');
   );
 }
 
-// ---------------------------------------------------------------------------
-// D7 — an unparsed snippet is a reportable value, not an empty result.
-// ---------------------------------------------------------------------------
+// D7: unparsed snippets are reported explicitly.
 
 console.log('\nUnparsed snippets (D7)');
 {
-  // These snippets are *meant* to fail, and the React parser reports a failure
-  // by logging. Silence just that, so a real unexpected log still stands out.
+  // Silence expected parser error logs for intentionally broken snippets.
   const realError = console.error;
   console.error = () => {};
   const broken = parseTextStyles(

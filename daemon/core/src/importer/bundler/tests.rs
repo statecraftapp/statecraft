@@ -16,8 +16,7 @@ const x = 1;"#;
 
     #[test]
     fn the_minified_shape_fires() {
-        // We do not currently minify whitespace, but we are one Vite config
-        // change away from it, and the check must not depend on that.
+        // Guard against future whitespace minification.
         let js = br#"import a,{b as c}from"vue";const x=1;"#;
         assert_eq!(external_default_imports(js), vec!["vue"]);
     }
@@ -45,7 +44,7 @@ const x = 1;"#;
 
     #[test]
     fn the_shim_and_the_react_peers_fire() {
-        // React peers and our `next/navigation` shim also have named exports only.
+        // React peers and the `next/navigation` shim also have named exports only.
         let js = br#"import n from "next/navigation";
 import cva from "class-variance-authority";
 import { Link } from "react-router-dom";"#;
@@ -66,7 +65,6 @@ import R from "@vue/runtime-core";"#;
 
     #[test]
     fn a_namespace_import_is_silent() {
-        // Must not warn on fixed output.
         let js = br#"import * as vue from "vue";
 import { ref } from "vue";"#;
         assert!(external_default_imports(js).is_empty());
@@ -83,8 +81,7 @@ const p = import("vue");"#;
 
     #[test]
     fn re_exports_are_silent() {
-        // `export * from "vue"` is how the pin itself is built. It binds no
-        // default and must not be reported.
+        // `export * from "vue"` binds no default.
         let js = br#"export * from "vue";
 export { ref } from "vue";"#;
         assert!(external_default_imports(js).is_empty());
@@ -100,16 +97,13 @@ import z from "@vue/runtime-core-extra";"#;
 
     #[test]
     fn an_at_import_object_key_is_silent() {
-        // Real shape, from demo-google-keep-jss and demo-vercel-stitches,
-        // both of which carry it inside the scan window.
         let js = br#"const fn = { "@charset": !0, "@import": !0 };"#;
         assert!(external_default_imports(js).is_empty());
     }
 
     #[test]
     fn the_word_import_in_prose_is_silent() {
-        // Verbatim from the demo-vuetify bundle: we do not strip comments, so
-        // English text containing "import" reaches the scanner.
+        // Comments are not stripped, so prose containing "import" reaches the scanner.
         let js = br#"// Users can import and modify the exported hotkeyMap as needed
 const keyMap = { type: Object };"#;
         assert!(external_default_imports(js).is_empty());
@@ -117,9 +111,8 @@ const keyMap = { type: Object };"#;
 
     #[test]
     fn an_external_that_does_have_a_default_is_silent() {
-        // The contrast case, and a guard against anyone "helpfully" adding
-        // react to EXTERNALS_WITHOUT_DEFAULT_EXPORT: these pins carry an
-        // explicit `export { default }` and these imports work today.
+        // These pins carry an explicit `export { default }` and must stay out of
+        // EXTERNALS_WITHOUT_DEFAULT_EXPORT.
         let js = br#"import React from "react";
 import clsx from "clsx";
 import styled from "styled-components";"#;
@@ -128,9 +121,7 @@ import styled from "styled-components";"#;
 
     #[test]
     fn only_the_import_header_is_scanned() {
-        // Pins the 64 KiB window as a deliberate contract rather than an
-        // accident, so shrinking it is a test failure and not a silent
-        // behaviour change.
+        // Scan stops after the 64 KiB header window.
         let mut js = vec![b' '; 70_000];
         js.extend_from_slice(br#"import Vue from "vue";"#);
         assert!(external_default_imports(&js).is_empty());
@@ -145,8 +136,7 @@ import V2 from "vue";"#;
         assert_eq!(w.code, "external_default_import");
         assert_eq!(w.message.matches("`vue`").count(), 1, "{}", w.message);
         assert!(w.message.contains("`@vue/shared`"), "{}", w.message);
-        // The browser's own error text, verbatim: it is the string a user
-        // will paste into a search box.
+        // Include the browser's exact error text.
         assert!(
             w.message.contains("does not provide an export named 'default'"),
             "{}",
@@ -166,9 +156,7 @@ import { ref } from "vue";"#;
 mod css_warning_tests {
     use super::*;
 
-    /// The `vikunja` shape. Its `<XButton>` rendered invisible: the rules were
-    /// all there and every colour in them came from a `var()` nothing
-    /// declared.
+    /// Rules present, but referenced custom properties are undeclared.
     #[test]
     fn undefined_custom_properties_fire_on_the_vikunja_shape() {
         let css = ".button{display:inline-flex;background-color:var(--primary);\
@@ -180,11 +168,8 @@ mod css_warning_tests {
         assert!(w.message.contains("--primary"), "{}", w.message);
     }
 
-    /// The residue a runtime theme provider leaves is not a defect. PrimeVue's
-    /// Aura preset writes `--p-*` from `installFrame`, and radix writes
-    /// `--radix-*` during layout, measured at 5–7% of the referenced surface
-    /// on the fixed builds of five real repos. Warning on that residue
-    /// would make the signal worthless.
+    /// Runtime theme providers (e.g. PrimeVue `--p-*`, Radix `--radix-*`) leave
+    /// a small fraction of undeclared properties.
     #[test]
     fn a_small_runtime_injected_residue_does_not_fire() {
         let mut css = String::from(":root{");
@@ -201,16 +186,13 @@ mod css_warning_tests {
         assert!(scan_undefined_custom_properties(css.as_bytes()).is_none());
     }
 
-    /// `var(--x, 1rem)` is a deliberate optional hook: the fallback is the
-    /// value when nothing declares it, so it cannot render anything invisible.
+    /// `var(--x, fallback)` provides a default when undeclared.
     #[test]
     fn a_fallback_makes_an_undeclared_property_fine() {
         let css = ".a{gap:var(--gap, 1rem)}.b{gap:var(--pad, 0)}.c{gap:var(--m, 2px)}";
         assert!(scan_undefined_custom_properties(css.as_bytes()).is_none());
     }
 
-    /// `var(--x)` must not be mistaken for a declaration of `--x`, or nothing
-    /// would ever be undefined.
     #[test]
     fn a_reference_is_not_a_declaration() {
         let declared = collect_declared_custom_properties(".a{color:var(--only-referenced)}");
@@ -219,8 +201,6 @@ mod css_warning_tests {
         assert!(declared.contains("--real"), "{declared:?}");
     }
 
-    /// The `elk` shape: five components styled entirely in utilities, against
-    /// 170 bytes of CSS.
     #[test]
     fn class_coverage_fires_when_the_stylesheet_is_all_but_absent() {
         let js = r#"const V={class:"common-checkbox flex items-center cursor-pointer"};
@@ -232,32 +212,25 @@ mod css_warning_tests {
         assert!(w.message.contains("items-center"), "{}", w.message);
     }
 
-    /// The single most important guard here, and the one only real bundles
-    /// revealed. sakai-vue's fixed build (1.1 MB of CSS, every Tailwind
-    /// utility emitted, components rendering correctly) scores 0% class
-    /// coverage, because PrimeVue applies `p-icon` and friends and defines
-    /// them from its runtime theme. A percentage alone calls the best bundle
-    /// in the set the worst one.
+    /// Large stylesheets skip the class-coverage check; runtime-themed libraries
+    /// (e.g. PrimeVue) can have 0% static coverage despite emitting full CSS.
     #[test]
     fn a_large_stylesheet_is_never_reported_however_low_its_coverage() {
         let mut js = String::new();
         for i in 0..20 {
             js.push_str(&format!("{{class:\"p-runtime-{i}\"}},"));
         }
-        // A big, busy stylesheet that happens to define none of them.
         let mut css = String::new();
         while css.len() <= CLASS_COVERAGE_MAX_CSS_BYTES {
             css.push_str(".something-else{color:red}");
         }
         assert!(scan_class_coverage(js.as_bytes(), css.as_bytes()).is_none());
-        // Truncate the same stylesheet below the size gate and it reports.
+        // Below the size gate, the same classes trigger the warning.
         let small = ".something-else{color:red}";
         let w = scan_class_coverage(js.as_bytes(), small.as_bytes()).expect("fires when tiny");
         assert!(w.message.contains("bytes of CSS"), "{}", w.message);
     }
 
-    /// A design system whose stylesheet does define its classes must stay
-    /// silent, or the warning is noise on every healthy build.
     #[test]
     fn class_coverage_is_silent_when_the_classes_are_defined() {
         let mut js = String::new();
@@ -270,18 +243,13 @@ mod css_warning_tests {
         assert!(scan_class_coverage(js.as_bytes(), css.as_bytes()).is_none());
     }
 
-    /// Too few tokens to measure. A design system that applies three classes
-    /// is as likely to be correct as broken, and a ratio over three samples
-    /// says nothing.
     #[test]
     fn class_coverage_needs_enough_tokens_to_mean_anything() {
         let js = r#"{class:"a b c"}"#;
         assert!(scan_class_coverage(js.as_bytes(), "".as_bytes()).is_none());
     }
 
-    /// Prefix matching would call `.flex` covered because the sheet has
-    /// `.flex-col`, which is the exact way a coverage check quietly stops
-    /// working.
+    /// `.flex-col` must not count as defining `.flex`.
     #[test]
     fn a_class_selector_match_respects_token_boundaries() {
         assert!(!css_defines_class(".flex-col{flex-direction:column}", "flex"));
@@ -293,44 +261,30 @@ mod css_warning_tests {
         assert!(css_defines_class(r".w-1\/2{width:50%}", "w-1/2"));
     }
 
-    /// PrimeVue's compiled components read `class: t.cx("root")`, where the
-    /// string is an argument to a runtime lookup and `root` is a style key
-    /// rather than a class name. Reading it harvested 115 phantom class names
-    /// from sakai-vue and reported them missing from its fixed build as well
-    /// as its broken one.
+    /// Runtime lookups like `class: t.cx("root")` pass style keys, not class names.
     #[test]
     fn a_computed_class_value_is_not_harvested() {
         let toks = collect_applied_class_tokens(r#"{class: t.cx("root")},{class: j(t.cx("icon"))}"#);
         assert!(toks.is_empty(), "{toks:?}");
-        // A regex or an object in the value position, likewise.
         let toks = collect_applied_class_tokens(r#"{class: { pattern: /^\.([a-z]*)$/ }}"#);
         assert!(toks.is_empty(), "{toks:?}");
-        // But Vue's `normalizeClass` wrapper around a real list is a literal.
+        // Vue's `normalizeClass` wrapper around a literal array is harvested.
         let toks = collect_applied_class_tokens(r#"{class: u(["a-real-class flex"])}"#);
         assert!(toks.contains("a-real-class"), "{toks:?}");
         assert!(toks.contains("flex"), "{toks:?}");
     }
 
-    /// A real class list is longer than the window used to decide whether the
-    /// value is a literal at all. elk's checkbox carries 78 characters, and
-    /// conflating the two spans found the opening quote, missed the closing
-    /// one, and skipped the binding, harvesting 0 tokens from a bundle whose
-    /// components are nothing but utility classes.
+    /// Class literals longer than the literal-detection window must still be read in full.
     #[test]
     fn a_long_class_list_is_read_whole() {
         let js = r#"{class: ["common-checkbox flex items-center cursor-pointer py-1 text-md w-full gap-y-1"]}"#;
         let toks = collect_applied_class_tokens(js);
         assert!(toks.contains("common-checkbox"), "{toks:?}");
-        // The last token is 86 characters into the string, past any window
-        // that could plausibly be used for the literal-or-not decision.
         assert!(toks.contains("gap-y-1"), "{toks:?}");
         assert_eq!(toks.len(), 8, "{toks:?}");
     }
 
-    /// The ratio's denominator is every property the stylesheet reads, not
-    /// only the ones read without a fallback. Dividing by the latter put
-    /// baserow's healthy build at 54%, because the denominator was doing all
-    /// the work, and the check would have fired on a bundle that was fine.
+    /// Denominator includes all referenced custom properties, including those with fallbacks.
     #[test]
     fn the_ratio_denominator_is_the_whole_referenced_surface() {
         // 20 properties declared and read with a fallback, plus two read
@@ -350,8 +304,6 @@ mod css_warning_tests {
         );
     }
 
-    /// `classList` and `myclass` are not class bindings; reading their
-    /// neighbours as class names would poison the ratio.
     #[test]
     fn only_whole_word_class_keys_are_harvested() {
         let toks = collect_applied_class_tokens(r#"el.classList="not-a-binding";x.myclass="nope";"#);
@@ -408,23 +360,21 @@ mod tests {
 
     #[test]
     fn unprocessed_tailwind_directive_detection() {
-        // The dub failure shape: minified output where the v3 directives
-        // passed through verbatim, followed by inlined token CSS.
+        // Unprocessed Tailwind v3 directives in minified output.
         let dub_unstyled = b"@tailwind base;@tailwind components;@tailwind utilities;:root,.light{--bg-default: 255 255 255}";
         assert!(css_has_unprocessed_tailwind_directive(
             dub_unstyled,
             TailwindMode::V3
         ));
 
-        // A processed build expands the directives away: preflight +
-        // utilities, no literal `@tailwind` keyword anywhere.
+        // Processed build expands the directives.
         let processed = b"*,::before,::after{box-sizing:border-box}.flex{display:flex}";
         assert!(!css_has_unprocessed_tailwind_directive(
             processed,
             TailwindMode::V3
         ));
 
-        // v4: the injected `@import "tailwindcss"` surviving (incl. minified).
+        // v4: injected `@import "tailwindcss"` surviving (incl. minified).
         assert!(css_has_unprocessed_tailwind_directive(
             b"@import \"tailwindcss\";:root{--x:1}",
             TailwindMode::V4
@@ -433,7 +383,7 @@ mod tests {
             b"@import\"tailwindcss\";:root{--x:1}",
             TailwindMode::V4
         ));
-        // A v4 build that imported some *other* stylesheet must not trip.
+        // Unrelated `@import` in v4 must not match.
         assert!(!css_has_unprocessed_tailwind_directive(
             b"@import \"./fonts.css\";.flex{display:flex}",
             TailwindMode::V4
@@ -442,27 +392,20 @@ mod tests {
 
     #[test]
     fn tailwind_preflight_detection_gates_duplicate_directives() {
-        // Preflight present → Tailwind ran.
         assert!(css_has_tailwind_preflight(
             b"*,::before,::after{box-sizing:border-box}.flex{display:flex}"
         ));
         assert!(css_has_tailwind_preflight(
             b"*,::after,::before{box-sizing: border-box}"
         ));
-        // The dub-unstyled output has no preflight.
         assert!(!css_has_tailwind_preflight(
             b"@tailwind base;@tailwind utilities;:root,.light{--bg-default: 255 255 255}"
         ));
 
-        // The real working-dub shape: a leftover duplicate `@tailwind`
-        // directive (from the inlined globals) sits alongside the
-        // expanded preflight + utilities. The guard pairs the two
-        // helpers, so this must read as a success: directive present but
-        // preflight also present.
+        // Leftover duplicate `@tailwind` alongside expanded preflight must not trip the guard.
         let working_dub = b"@tailwind base;@tailwind components;@tailwind utilities;*,::before,::after{box-sizing:border-box}.bg-default{background:#fff}";
         assert!(css_has_unprocessed_tailwind_directive(working_dub, TailwindMode::V3));
         assert!(css_has_tailwind_preflight(working_dub));
-        // The guard's effective condition is `directive && !preflight`:
         let trips = css_has_unprocessed_tailwind_directive(working_dub, TailwindMode::V3)
             && !css_has_tailwind_preflight(working_dub);
         assert!(!trips, "a build with preflight must not trip the guard");
@@ -470,21 +413,19 @@ mod tests {
 
     #[test]
     fn a_rename_source_is_consumed_by_position_not_recognised() {
-        // `-z` emits the source of a rename as its own prefix-less record. The
-        // first version rejected it by testing byte 2 for a space, which a
-        // path like `ab cd/x.js` satisfies — so the warning named `cd/x.js`, a
-        // file that does not exist.
+        // `-z` emits the source of a rename as its own prefix-less record. Consume it
+        // by position rather than inspecting byte 2, which fails on paths with spaces
+        // like `ab cd/x.js`.
         let out = "R  new/x.js\0ab cd/x.js\0 M src/app.ts\0?? .yarnrc.yml\0";
         let paths: Vec<String> = parse_git_status_z(out).into_iter().collect();
         assert_eq!(paths, vec![".yarnrc.yml", "new/x.js", "src/app.ts"]);
 
-        // An ordinary entry whose path merely contains spaces is still an
-        // entry; only a record following an R/C is a source.
+        // Ordinary entries containing spaces are kept; only records following R/C are skipped.
         let spaced = "?? a b/c d.txt\0";
         let paths: Vec<String> = parse_git_status_z(spaced).into_iter().collect();
         assert_eq!(paths, vec!["a b/c d.txt"]);
 
-        // `node_modules` is what an install is supposed to write.
+        // `node_modules` entries are ignored.
         let nm = "?? node_modules/\0?? node_modules/foo/index.js\0 M src/a.ts\0";
         let paths: Vec<String> = parse_git_status_z(nm).into_iter().collect();
         assert_eq!(paths, vec!["src/a.ts"]);
@@ -498,7 +439,7 @@ mod tests {
         assert_eq!(parse_yarn_major("4.12.0\n"), Some(4));
         // Tolerate a leading blank line / surrounding whitespace.
         assert_eq!(parse_yarn_major("\n  2.4.3  \n"), Some(2));
-        // Unparseable output → None (caller adds no Classic-only flags).
+        // Unparseable output returns None (caller adds no Classic-only flags).
         assert_eq!(parse_yarn_major(""), None);
         assert_eq!(parse_yarn_major("yarn: command not found"), None);
     }
@@ -519,12 +460,10 @@ mod tests {
         );
     }
 
-    /// Repo pins Yarn Berry via `yarnPath`, and the release binary is missing.
     #[test]
     fn classify_install_error_recognises_a_failed_native_build() {
-        // Real `@vueform/multiselect` output. npm reports a numeric code for a
-        // failed lifecycle script, and its first eight lines are deprecation
-        // warnings, which bury the actual cause deep in the message.
+        // npm reports a numeric code for a failed lifecycle script, buried under
+        // deprecation warnings.
         let stderr = "npm warn deprecated inflight@1.0.6: This module is not supported\n\
                       npm warn deprecated stable@0.1.8: Modern JS already guarantees\n\
                       npm warn deprecated urix@0.1.0: Please see the deprecation notice\n\
@@ -540,7 +479,7 @@ mod tests {
                       npm error ModuleNotFoundError: No module named 'distutils'\n";
         let err = classify_install_error("npm", Some(1), stderr, "Dependency install failed");
         assert!(err.title.contains("install script"), "got {}", err.title);
-        // The excerpt must reach the actual failure, not stop at the warnings.
+        // Excerpt must reach the failure line past the warnings.
         assert!(err.detail.contains("npm error code 1"), "got {}", err.detail);
         assert!(!err.detail.contains("inflight"), "got {}", err.detail);
         let s = err.suggestion.unwrap_or_default();
@@ -560,11 +499,9 @@ mod tests {
         assert!(err.title.contains("Yarn"), "got {}", err.title);
         let s = err.suggestion.unwrap_or_default();
         assert!(s.contains("yarnPath"), "got {s}");
-        // It must not send the reader to another package manager.
         assert!(!s.contains("install.packageManager: pnpm"), "got {s}");
     }
 
-    /// The wall an agent hits right after being told "try npm".
     #[test]
     fn classify_install_error_recognises_npm_on_workspace_protocol() {
         let err = classify_install_error(
@@ -577,8 +514,6 @@ mod tests {
         assert!(err.title.contains("workspace:"), "got {}", err.title);
     }
 
-    /// The fallthrough hint must not recommend switching package manager when
-    /// the repo has already declared which one it requires.
     #[test]
     fn npm_fallthrough_hint_respects_a_repo_pinned_package_manager() {
         let pinned = classify_install_error(
@@ -591,7 +526,7 @@ mod tests {
         assert!(!s.contains("switch the package manager"), "got {s}");
         assert!(s.contains("pins its own package manager"), "got {s}");
 
-        // …but an ordinary npm failure still gets the pnpm nudge.
+        // Unpinned npm failures still suggest switching to pnpm.
         let free = classify_install_error(
             "npm",
             Some(1),
@@ -606,8 +541,7 @@ mod tests {
 
     #[test]
     fn classify_install_error_recognises_yarn4_engines_mismatch() {
-        // Real stderr from round-3 rocketchat trial: Yarn 4 bails with
-        // "does not satisfy the required version" before resolution.
+        // Yarn 4 bails with "does not satisfy the required version" before resolution.
         let err = classify_install_error(
             "yarn",
             Some(1),
@@ -638,9 +572,7 @@ mod tests {
 
     #[test]
     fn classify_install_error_recognises_yarn1_platform_optional_cache_miss() {
-        // Real stderr from round-3 dashy trial. Yarn 1 tried to fetch
-        // a Linux-arm64 binary on macOS-arm64 and hit its own cache
-        // bug.
+        // Yarn 1 cache-lookup ENOENT on a platform-specific optional dep.
         let err = classify_install_error(
             "yarn",
             Some(1),
@@ -665,9 +597,6 @@ mod tests {
 
     #[test]
     fn classify_install_error_recognises_stale_workspace_symlinks() {
-        // Real stderr from round-3 rocketchat trial mid-thrash:
-        // "Error: While persisting /path → /node_modules/@pkg EEXIST: \
-        //  file already exists, symlink '../../packages/x' -> '/path'"
         let err = classify_install_error(
             "yarn",
             Some(1),
@@ -732,7 +661,6 @@ mod tests {
 
     #[test]
     fn classify_install_error_recognises_pnpm_strict_check() {
-        // pnpm ≥9.3's packageManager strict-check bail.
         let err = classify_install_error(
             "pnpm",
             Some(1),
@@ -757,7 +685,6 @@ mod tests {
 
     #[test]
     fn classify_install_error_recognises_unpublished_workspace_dep_404() {
-        // Unpublished internal monorepo dep installed standalone.
         let err = classify_install_error(
             "pnpm",
             Some(1),
@@ -796,10 +723,7 @@ mod tests {
         );
     }
 
-    /// The load-bearing negative: the arm sits ahead of the missing-binary
-    /// arm, whose match is broad enough to swallow it, so it must not have
-    /// widened in the other direction and started claiming an ordinary missing
-    /// pnpm.
+    /// Guard that earlier arms do not swallow an ordinary missing-binary error.
     #[test]
     fn a_missing_package_manager_is_still_a_missing_package_manager() {
         let err = classify_install_error(
@@ -831,9 +755,6 @@ mod tests {
         assert!(npm.contains(&"--@nulogy:registry=https://registry.npmjs.org/".to_string()), "{npm:?}");
     }
 
-    /// A `BTreeMap`, so the emitted order is stable. An install line that
-    /// differs run to run is a build that cannot be compared to its
-    /// predecessor.
     #[test]
     fn registry_flags_are_ordered() {
         use std::collections::BTreeMap;
@@ -846,10 +767,8 @@ mod tests {
         assert_eq!(a[0], "--config.@alpha:registry=https://a/");
     }
 
-    /// Yarn and bun cannot be handed a scoped registry on the command line
-    /// (measured: bun 1.2.9 ignores `--@scope:registry=` and resolves from
-    /// npmjs anyway; yarn 3.8.3 refuses the env-var spelling of `npmScopes`).
-    /// The load-bearing half is that the key does not silently do nothing.
+    /// Yarn and bun cannot accept scoped registries on the CLI, so scoped entries
+    /// must emit a warning.
     #[test]
     fn registry_scope_is_reported_where_it_cannot_be_delivered() {
         use std::collections::BTreeMap;
@@ -857,7 +776,7 @@ mod tests {
         m.insert("default".to_string(), "https://registry.npmjs.org/".to_string());
         m.insert("@nulogy".to_string(), "https://npm.acme.dev/".to_string());
 
-        // bun: base entry only, and it says so.
+        // bun: base entry only, plus warning for scoped entry.
         let bun = registry_flags(&m, PackageManager::Bun);
         assert_eq!(bun, vec!["--registry=https://registry.npmjs.org/".to_string()]);
         let warns = registry_support_warnings(&m, PackageManager::Bun);
@@ -865,7 +784,7 @@ mod tests {
         assert_eq!(warns[0].code, "registry_scope_unsupported");
         assert!(warns[0].message.contains("@nulogy"), "{:?}", warns[0].message);
 
-        // yarn: no flags at all, the base entry rides the environment.
+        // yarn: base entry via env vars, plus warning for scoped entry.
         assert!(registry_flags(&m, PackageManager::Yarn).is_empty());
         let env = registry_env(&m, PackageManager::Yarn);
         assert!(env.contains(&(
@@ -878,14 +797,12 @@ mod tests {
         )), "{env:?}");
         assert_eq!(registry_support_warnings(&m, PackageManager::Yarn).len(), 1);
 
-        // The negative that keeps this from being a blanket warning: npm and
-        // pnpm take the scope, so neither warns.
+        // npm and pnpm support scoped CLI flags and do not warn.
         assert!(registry_support_warnings(&m, PackageManager::Npm).is_empty());
         assert!(registry_support_warnings(&m, PackageManager::Pnpm).is_empty());
         assert!(registry_env(&m, PackageManager::Npm).is_empty());
     }
 
-    /// A base-only map is fully deliverable on every manager, so nothing warns.
     #[test]
     fn registry_base_entry_never_warns() {
         use std::collections::BTreeMap;
@@ -908,8 +825,6 @@ mod tests {
         );
     }
 
-    /// The auth suggestion sends people to `install.registry`; on a manager
-    /// that cannot take a scope it has to say so, or the advice is a dead end.
     #[test]
     fn auth_suggestion_names_the_scope_limit_for_yarn_and_bun() {
         let stderr = "npm ERR! code E401\nnpm ERR! 401 Unauthorized - GET https://registry.acme.io/foo";
@@ -918,7 +833,7 @@ mod tests {
             let s = err.suggestion.unwrap_or_default();
             assert!(s.contains("npm and pnpm only"), "{pm}: {s}");
         }
-        // The negative: npm and pnpm get the plain advice with no caveat.
+        // npm and pnpm get the plain suggestion with no caveat.
         for pm in ["npm", "pnpm"] {
             let err = classify_install_error(pm, Some(1), stderr, "Dependency install failed");
             let s = err.suggestion.unwrap_or_default();
@@ -969,12 +884,9 @@ mod tests {
     #[test]
     fn read_package_manager_field_returns_none_for_missing_or_invalid() {
         let dir = tempfile::tempdir().unwrap();
-        // No package.json at all.
         assert_eq!(read_package_manager_field(dir.path()), None);
-        // package.json without the field.
         fs::write(dir.path().join("package.json"), r#"{"name":"x"}"#).unwrap();
         assert_eq!(read_package_manager_field(dir.path()), None);
-        // Field exists but the pm name isn't one we recognise.
         fs::write(
             dir.path().join("package.json"),
             r#"{"packageManager":"deno@1.40.0"}"#,
@@ -1060,11 +972,7 @@ mod tests {
             "Dependency install failed",
         );
         assert_eq!(err.title, "Dependency install failed");
-        // Stderr head is now in `detail` (where it can render in
-        // `_status.md`), and `suggestion` carries a generic pointer to
-        // the install log. Without the stderr making it into the
-        // surfaced output, an install failure that doesn't match a
-        // known classifier pattern would be undiagnosable.
+        // Stderr head is preserved in `detail` and `suggestion` points to the install log.
         assert!(err.detail.contains("weird error"), "detail: {}", err.detail);
         assert!(
             err.suggestion
@@ -1100,10 +1008,7 @@ mod tests {
         ] {
             assert!(externals.iter().any(|e| e == spec), "missing {spec}");
         }
-        // The version-preference half is NOT externalised any more. A repo on
-        // disk has already resolved these, and a hand-typed pin here could
-        // only be a stale default — styled-components sat a major behind for
-        // three years with nothing watching.
+        // Dropped externals are inlined from the repo rather than externalised.
         for spec in react_dropped_externals() {
             assert!(
                 !externals.iter().any(|e| e == spec),
@@ -1116,9 +1021,7 @@ mod tests {
 
     #[test]
     fn a_user_peer_re_externalises_a_dropped_specifier() {
-        // Dropping the default does not remove the lever. An author who wants
-        // a version other than the repo's says so with `peers:`, and the
-        // specifier is externalised again so the frame importmap resolves it.
+        // Explicit `peers:` re-externalise a dropped specifier.
         let externals = default_externals(
             Framework::React,
             &["styled-components".to_string()],
@@ -1128,10 +1031,8 @@ mod tests {
 
     #[test]
     fn identity_and_dropped_partition_the_react_pins() {
-        // The two lists must not overlap, or the dropped-specifier message
-        // would fire for a package we still supply. `check-peer-parity`
-        // asserts the other half — that together they cover every
-        // `externalSpec` in `host-peers.json`.
+        // Identity and dropped lists must not overlap. `check-peer-parity`
+        // verifies they partition every `externalSpec` in `host-peers.json`.
         let identity = identity_externals(Framework::React);
         for spec in react_dropped_externals() {
             assert!(
@@ -1153,9 +1054,7 @@ mod tests {
         let externals = default_externals(Framework::Vue, &[]);
         assert!(externals.iter().any(|e| e == "vue"));
         assert!(externals.iter().any(|e| e == "@vue/shared"));
-        // React specifiers must not leak into the Vue baseline. The host
-        // importmap on a Vue project doesn't ship React, so externalising
-        // them would leave bare unresolvable specifiers in the bundle.
+        // React specifiers must not leak into the Vue baseline.
         assert!(!externals.iter().any(|e| e == "react"));
         assert!(!externals.iter().any(|e| e == "react-dom"));
         assert!(!externals.iter().any(|e| e == "@radix-ui/react-slot"));
@@ -1167,11 +1066,8 @@ mod tests {
             Framework::Vue,
             &["@my-org/vue-charts".to_string(), "vue".to_string()],
         );
-        // Baseline first.
         assert_eq!(externals[0], "vue");
-        // User peer not already in baseline appended.
         assert!(externals.iter().any(|e| e == "@my-org/vue-charts"));
-        // Duplicate (`vue` already in baseline) not re-appended.
         assert_eq!(externals.iter().filter(|e| *e == "vue").count(), 1);
     }
 
@@ -1180,18 +1076,12 @@ mod tests {
         assert!(matches!(Framework::from_str_or_default(None), Framework::React));
         assert!(matches!(Framework::from_str_or_default(Some("react")), Framework::React));
         assert!(matches!(Framework::from_str_or_default(Some("vue")), Framework::Vue));
-        // Unknown values fall back to React (defensive: shouldn't happen
-        // since the CLI value_parser is closed-set, but old sidecars or
-        // hand-edited data could carry junk).
+        // Unknown values fall back to React.
         assert!(matches!(Framework::from_str_or_default(Some("svelte")), Framework::React));
     }
 
-    // ---- fonts and icons do not travel with a bundle ----
-
-
     #[test]
     fn unocss_is_detected_from_a_specifier_not_from_any_mention() {
-        // The real shapes, from elk and jellyfin-vue.
         assert!(plugins_source_imports_unocss(
             "import UnoCSS from 'unocss/vite';\nexport default [UnoCSS({ configFile: 'unocss.config.ts' })];"
         ));
@@ -1200,9 +1090,7 @@ mod tests {
         ));
         assert!(plugins_source_imports_unocss("const p = await import('unocss/vite');"));
 
-        // The false positive that used to break the build: a bare
-        // `contains("unocss")` put `virtual:uno.css` in the entry with no plugin
-        // to serve it, and the build died on an import the author never wrote.
+        // Comments and identifiers mentioning "unocss" must not trigger detection.
         assert!(!plugins_source_imports_unocss(
             "// we used to use unocss here, now we don't\nexport default [];"
         ));
@@ -1233,9 +1121,8 @@ mod tests {
 
     #[test]
     fn a_safelist_only_unocss_block_does_not_wire_a_second_plugin() {
-        // jellyfin-vue's shape: the author's own `UnoCSS({ configFile })` in
-        // `pluginsSource:` is the only route to a config inside a workspace
-        // package, so a `safelist:`-only block must feed it, not duplicate it.
+        // A `safelist:`-only block feeds an author's `UnoCSS(...)` in
+        // `pluginsSource:` rather than adding a second plugin.
         let safelist_only = UnocssBuildSpec {
             config: None,
             globals_css: vec![],
@@ -1243,10 +1130,7 @@ mod tests {
             safelist: vec!["i-mdi:server".to_string()],
         };
         assert!(!safelist_only.wires_the_plugin());
-        // No second plugin, but the CSS still has to reach the bundle. With the
-        // author's plugin live in `pluginsSource:` (unocss_active = true), this
-        // block must contribute `virtual:uno.css`, because nothing else will.
-        // It used to contribute nothing, which is why elk shipped 170 B.
+        // When `unocss_active` is true (via `pluginsSource:`), still emit `virtual:uno.css`.
         assert_eq!(
             compute_entry_imports(None, &[], false, Some(&safelist_only), true),
             vec!["virtual:uno.css".to_string()],
@@ -1268,10 +1152,7 @@ mod tests {
         );
     }
 
-
-    /// A repo that ships a webfont, which is the precondition every existing
-    /// `font_family_not_bundled` test was written under and never had to say.
-    /// Held for the test's lifetime so the directory is not swept early.
+    /// Temp repo containing a webfont file for `font_family_not_bundled` tests.
     fn repo_with_a_webfont() -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(dir.path().join("public/fonts")).unwrap();
@@ -1282,25 +1163,22 @@ mod tests {
     #[test]
     fn missing_font_face_is_reported_and_a_declared_one_is_not() {
         let repo = repo_with_a_webfont();
-        // The shape KonomiTV ships: Vuetify asks for Roboto, nothing declares it.
         let css = b".v-application{font-family:Roboto,sans-serif}";
         let w = scan_missing_font_faces(css, repo.path(), &[], false).expect("Roboto is undeclared");
         assert_eq!(w.code, "font_family_not_bundled");
         assert!(w.message.contains("Roboto"), "{}", w.message);
 
-        // The same stylesheet once the face is included, which is what
-        // `import '@mdi/font/css/...'` produces: an inlined data-URI face.
+        // Inlined `@font-face` silences the warning.
         let fixed = b"@font-face{font-family:Roboto;src:url(data:font/woff2;base64,AA)}                      .v-application{font-family:Roboto,sans-serif}";
         assert!(scan_missing_font_faces(fixed, repo.path(), &[], false).is_none());
 
-        // And the other supported route: declared in the manifest's `fonts:`.
+        // Declaring the family in manifest `fonts:` also silences it.
         assert!(scan_missing_font_faces(css, repo.path(), &["Roboto".to_string()], false).is_none());
     }
 
     #[test]
     fn a_family_that_is_a_css_function_or_variable_is_not_reported() {
-        // LibreChat's CSS when Tailwind 4 did not run: `--theme(...)` is left
-        // in, and a comma split printed `--theme(--default-font-family`.
+        // CSS functions and variables (e.g. `--theme(...)`, `var(...)`) are not font families.
         let repo = repo_with_a_webfont();
         let css = b"html{font-family:--theme(--default-font-family, ui-sans-serif, system-ui)}\
                     body{font-family:var(--font-sans), Inter}\
@@ -1308,29 +1186,23 @@ mod tests {
                     pre{font-family:--mono}";
         assert!(scan_missing_font_faces(css, repo.path(), &[], false).is_none());
 
-        // A real family next to them is still reported, and named cleanly.
+        // A real family alongside them is still reported.
         let mixed = b"html{font-family:--theme(--default-font-family, ui-sans-serif)}p{font-family:Roboto}";
         let w = scan_missing_font_faces(mixed, repo.path(), &[], false).expect("Roboto is undeclared");
         assert!(w.message.contains("Roboto"), "{}", w.message);
         assert!(!w.message.contains("--theme"), "{}", w.message);
     }
 
-    // ---- repo has no webfont to be missing ---------------------------------
-
     #[test]
     fn a_repo_with_no_webfont_anywhere_is_not_short_of_one() {
-        // `dailydotdev/apps`, verbatim: real named faces in a system stack, and
-        // no `next/font`, no `@font-face`, nothing under `public/`. Our bundle
-        // already behaves exactly as the product does, so adding a `fonts:` URL
-        // would make the frames differ FROM the product.
+        // Repos with no webfonts anywhere do not warn on system font stacks.
         let css = b"body{font-family:'Helvetica Neue',Arial}code{font-family:'Fira Code'}";
         let bare = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(bare.path().join("src")).unwrap();
         std::fs::write(bare.path().join("src/app.tsx"), "export const x = 1;").unwrap();
         assert!(scan_missing_font_faces(css, bare.path(), &[], false).is_none());
 
-        // The positive control on the same bytes: the moment the repo does have
-        // a face, the missing one is a real defect again.
+        // Positive control: the same CSS warns once the repo ships a webfont.
         let repo = repo_with_a_webfont();
         let w = scan_missing_font_faces(css, repo.path(), &[], false).expect("should fire");
         assert!(w.message.contains("Helvetica Neue"), "{}", w.message);
@@ -1338,8 +1210,7 @@ mod tests {
 
     #[test]
     fn a_repo_that_loads_a_font_without_shipping_the_file_still_counts() {
-        // Two ways to load a face and leave no font file behind. Missing either
-        // would silence a true warning, which is the expensive direction.
+        // Remote `@font-face` and `next/font` count even without a local font file.
         for (name, body) in [
             ("src/theme.css", "@font-face{font-family:Foo;src:url(https://cdn/x.woff2)}"),
             ("src/font.ts", "import { Inter } from 'next/font/google';"),
@@ -1361,20 +1232,14 @@ mod tests {
         assert!(!repo_ships_a_webfont(dir.path()));
     }
 
-    // ---- data-URI mask is a glyph source -----------------------------------
-
     #[test]
     fn a_data_uri_mask_icon_is_a_glyph_source() {
-        // `frappe-ui`'s `iconPackPlugin` emits 196 `.lucide-*` utilities whose
-        // `mask-image` is a percent-encoded `data:image/svg+xml`. The icons are
-        // bundled and render correctly; the three older routes find none of
-        // them, because there is no `@font-face`, no preset output, and the SVG
-        // is inside a URI rather than a JS path literal.
+        // CSS `mask-image`, `-webkit-mask-image`, and `background-image` SVG data
+        // URIs count as a glyph source.
         let js = b"export{F as Icon};";
         let css = br#".lucide-check{mask-image:url("data:image/svg+xml,%3Csvg%3E%3C/svg%3E")}"#;
         assert!(scan_missing_icon_source(js, Some(css), &["Icon".to_string()], false).is_none());
 
-        // `-webkit-mask-image` and `background-image` carry glyphs the same way.
         for prop in ["-webkit-mask-image", "background-image"] {
             let css = format!(".i{{{prop}:url(data:image/svg+xml;base64,AAA)}}");
             assert!(
@@ -1397,8 +1262,7 @@ mod tests {
 
     #[test]
     fn an_unrelated_data_uri_does_not_suppress_the_icon_check() {
-        // Negative control: `data:image/svg+xml` in `border-image` or a font
-        // `src:` is not an icon set; only glyph-drawing properties count.
+        // Only glyph-drawing properties count; `border-image` does not suppress the warning.
         let js = b"export{F as Icon};";
         let css = br#".card{border-image:url("data:image/svg+xml,%3Csvg%3E%3C/svg%3E")}"#;
         let w = scan_missing_icon_source(js, Some(css), &["Icon".to_string()], false);
@@ -1408,8 +1272,7 @@ mod tests {
     #[test]
     fn the_font_shorthand_is_read_not_just_font_family() {
         let repo = repo_with_a_webfont();
-        // Vuetify's MDI rule names its face only in a `font:` shorthand. A
-        // `font-family:`-only scan is silent on the repo the issue is about.
+        // `font:` shorthand declarations are scanned in addition to `font-family:`.
         let css = br#".mdi:before{font:normal normal normal 24px/1 "Material Design Icons"}"#;
         let w = scan_missing_font_faces(css, repo.path(), &[], false).expect("shorthand family is a request");
         assert!(w.message.contains("Material Design Icons"), "{}", w.message);
@@ -1418,8 +1281,7 @@ mod tests {
     #[test]
     fn generic_families_and_important_are_not_faces() {
         let repo = repo_with_a_webfont();
-        // `!important` belongs to the declaration rather than the family list.
-        // Left in place, `monospace!important` reads as an undeclared face.
+        // Strip `!important` before checking generic family names.
         let css = b"code{font-family:monospace!important}body{font-family:system-ui,sans-serif}";
         assert!(scan_missing_font_faces(css, repo.path(), &[], false).is_none());
     }
@@ -1427,8 +1289,7 @@ mod tests {
     #[test]
     fn only_the_first_family_of_a_stack_is_a_request() {
         let repo = repo_with_a_webfont();
-        // The rest of a stack is a fallback by definition. Reporting Helvetica
-        // here would be reporting the thing that is working as designed.
+        // Fallback families after the first in a stack are ignored.
         let css = b"@font-face{font-family:Inter}body{font-family:Inter,Helvetica,Arial}";
         assert!(scan_missing_font_faces(css, repo.path(), &[], false).is_none());
     }
@@ -1436,17 +1297,14 @@ mod tests {
     #[test]
     fn frame_supplied_families_are_not_missing() {
         let repo = repo_with_a_webfont();
-        // Every frame links Inter / JetBrains Mono / Switzer, so a bundle that
-        // names one is not short of anything.
+        // Frame-supplied families (Inter, JetBrains Mono, Switzer) are not flagged.
         let css = b"body{font-family:Inter,sans-serif}code{font-family:'JetBrains Mono'}";
         assert!(scan_missing_font_faces(css, repo.path(), &[], false).is_none());
     }
 
     #[test]
     fn an_icon_set_is_told_apart_from_a_component_that_contains_one() {
-        // Measured across 324 scope names in 44 real manifests. A library
-        // namespaces its icon set with a short prefix; an application names its
-        // component in words.
+        // Short-prefixed `*Icon` names are icon sets; multi-word component names are not.
         for yes in ["Icon", "VIcon", "VaIcon", "JIcon", "ElIcon", "NIcon", "QIcon"] {
             assert!(names_an_icon_set(yes), "{yes} is an icon set");
         }
@@ -1470,17 +1328,13 @@ mod tests {
     #[test]
     fn scope_empty_stays_silent_where_an_empty_scope_is_correct() {
         let exports: Vec<String> = vec!["RkButton".to_string()];
-        // A populated scope is the answer to this warning.
+        // Non-empty scope.
         assert!(scan_scope_empty(&["RkButton".to_string()], None, &exports).is_none());
-        // A namespace alias binds the whole module, so `scope:` can be empty.
+        // Namespace alias binds the whole module, so `scope:` can be empty.
         assert!(scan_scope_empty(&[], Some("Rk"), &exports).is_none());
-        // A CSS-only / token-only design system exports no components, and an
-        // unreadable bundle scans to the same empty list — silence is honest
-        // for both.
+        // No component exports (CSS-only / token-only or unreadable bundle).
         assert!(scan_scope_empty(&[], None, &[]).is_none());
-        // A live utility/token library whose entry exports only helpers.
-        // `extract_named_exports` does no component detection, so these reach
-        // here; an empty `scope:` is the right answer for them.
+        // Lowercase helper exports only.
         let helpers: Vec<String> = ["cn", "useToast", "buttonVariants"]
             .iter()
             .map(|s| s.to_string())
@@ -1490,13 +1344,8 @@ mod tests {
 
     #[test]
     fn scope_empty_rides_the_shared_manifest_aware_scan() {
-        // The warning has to reach BOTH the daemon build loop and CI publish,
-        // and this helper is the one seam they share. Called directly it is a
-        // unit test of a private fn; called here it proves the wiring.
+        // Verify `scope_empty` is wired through `scan_manifest_aware_warnings`.
         let exports: Vec<String> = vec!["RkButton".to_string()];
-        // No CSS and no entry source, so only the scope check has anything to
-        // say; the repo root and entry path are the two arms' inputs and both
-        // arms are inert here.
         let tmp = tempfile::tempdir().unwrap();
         let entry = tmp.path().join("src/index.ts");
         let ws = scan_manifest_aware_warnings(
@@ -1531,20 +1380,19 @@ mod tests {
     fn each_glyph_source_silences_the_icon_warning() {
         let scope = vec!["VIcon".to_string()];
         let js = b"const a=1";
-        // 1. an inlined face in the bundle's own CSS
+        // 1. Inlined `@font-face` in bundle CSS.
         let face = b"@font-face{font-family:X;src:url(data:font/woff2;base64,AA)}";
         assert!(scan_missing_icon_source(js, Some(face), &scope, false).is_none());
-        // 2. UnoCSS icon-preset output
+        // 2. UnoCSS icon-preset output.
         let preset = b".i-mdi\\:server{--un-icon:url(...)}";
         assert!(scan_missing_icon_source(js, Some(preset), &scope, false).is_none());
-        // 3. the manifest declaring `fonts:` / `stylesheets:`
+        // 3. Manifest `fonts:` / `stylesheets:`.
         assert!(scan_missing_icon_source(js, Some(b".x{}"), &scope, true).is_none());
     }
 
     #[test]
     fn an_inline_svg_icon_set_is_not_missing_its_glyphs() {
-        // The shadcn built-in bundle (lucide-react) carries 1,119 path
-        // literals; every non-icon bundle measured carries 0 to 3.
+        // Inline SVG path literals above `SVG_ICON_PATH_MIN` satisfy the check.
         let mut js = String::from("const icons=[");
         for i in 0..SVG_ICON_PATH_MIN + 1 {
             js.push_str(&format!("{{d:\"M{i} 2a10 10 0 1 0 20 0\"}},"));
@@ -1554,8 +1402,8 @@ mod tests {
         assert!(scan_missing_icon_source(js.as_bytes(), Some(b".x{}"), &scope, false).is_none());
     }
 
-    /// vue3-carousel shape: an `icons` map of chevrons, the component that
-    /// reads it, and the export map naming it `Icon`.
+    /// Bundle with an `icons` map of SVG paths separated by `gap` filler lines
+    /// from the `Icon` component.
     fn carousel_shaped_bundle(gap: usize) -> String {
         let mut js = String::from(
             "const icons = {\n  arrowDown: \"M7.41 8.59L12 13.17l4.59-4.58L18 10l-6 6-6-6 1.41-1.41z\",\n  \
@@ -1571,8 +1419,7 @@ mod tests {
 
     #[test]
     fn an_icon_component_that_draws_its_own_glyphs_is_not_missing_them() {
-        // vue3-carousel: 4 path literals, 36 short of SVG_ICON_PATH_MIN, but
-        // 119 bytes from the binding the export map calls `Icon`.
+        // 4 path literals (below `SVG_ICON_PATH_MIN`), adjacent to the exported `Icon` binding.
         let js = carousel_shaped_bundle(0);
         let scope = vec!["Carousel".to_string(), "Icon".to_string()];
         assert!(
@@ -1583,9 +1430,7 @@ mod tests {
 
     #[test]
     fn incidental_art_far_from_the_icon_component_still_reports() {
-        // TeyvatGuide and demo-vuetify: the same handful of path literals, but
-        // they are somebody else's logo and the icon component is a Vuetify
-        // VIcon with no font behind it.
+        // Path literals far from the exported `Icon` binding do not suppress the warning.
         let js = carousel_shaped_bundle(ICON_GLYPH_PROXIMITY_BYTES);
         assert!(
             js.len() > ICON_GLYPH_PROXIMITY_BYTES * 4,
@@ -1702,10 +1547,7 @@ mod tests {
 
     #[test]
     fn local_entry_synthesises_engine_imports_after_index_css() {
-        // The synthesised bundle-entry.tsx imports './index.css' first
-        // (Tailwind / globals layer), then the CSS-engine glue. Order
-        // matters: engine-emitted CSS should override the reset layer,
-        // not be overridden by it.
+        // `./index.css` comes first so engine-emitted CSS overrides the reset layer.
         let repo = std::path::PathBuf::from("/tmp/repo");
         let scratch = std::path::PathBuf::from("/tmp/repo/.statecraft-ci-build");
         let entry = std::path::PathBuf::from("/tmp/repo/src/index.ts");
@@ -1726,9 +1568,7 @@ mod tests {
         .unwrap();
         let css_idx = out.find("import './index.css';").unwrap();
         let stylex_idx = out.find("import \"virtual:stylex.css\";").unwrap();
-        // The user wrote a repo-relative `./styles/reset.css`; from
-        // the scratch dir (`.statecraft-ci-build/`) the rewrite turns
-        // it into `../styles/reset.css`.
+        // Repo-relative `./styles/reset.css` rewrites to `../styles/reset.css` from scratch.
         let reset_idx = out.find("import \"../styles/reset.css\";").unwrap();
         assert!(css_idx < stylex_idx, "index.css must precede engine imports");
         assert!(stylex_idx < reset_idx, "engine defaults precede user extras");
@@ -1747,8 +1587,6 @@ mod tests {
             &entry,
             None,
             None,
-            // Inline source with a repo-root-relative CSS import and a
-            // bare-package provider import (which must pass through).
             Some(
                 "import './src/styles/globals.css';\nimport { ThemeProvider } from '@acme/ui';\nexport default ({ children }) => <ThemeProvider>{children}</ThemeProvider>;",
             ),
@@ -1760,19 +1598,14 @@ mod tests {
             None,
         )
         .unwrap();
-        // The synthesised entry re-exports the inline frame as frameComponent,
-        // with the explicit extension so the resolver finds it.
         assert!(out.contains("export { default as frameComponent } from './import-frame.tsx';"));
-        // The scratch frame file exists with the chosen extension.
         let frame_path = scratch.join("import-frame.tsx");
         let frame = std::fs::read_to_string(&frame_path).unwrap();
-        // Repo-relative CSS import rewritten to scratch-relative (one level up).
         assert!(
             frame.contains("import \"../src/styles/globals.css\";")
                 || frame.contains("import '../src/styles/globals.css';"),
             "expected rewritten relative import, got:\n{frame}"
         );
-        // Bare package specifier left untouched.
         assert!(frame.contains("from '@acme/ui'"));
     }
 
@@ -1809,9 +1642,7 @@ mod tests {
 
     #[test]
     fn local_entry_emits_install_frame_from_path_and_inline_source() {
-        // The app-install half of the frame contract: Vuetify et al install as
-        // a plugin, and a wrapper component can't call `app.use()`. Both routes
-        // must land the same `installFrame` named export.
+        // Both path and inline forms emit the `installFrame` named export.
         let tmp = tempfile::tempdir().unwrap();
         let repo = tmp.path().to_path_buf();
         let scratch = repo.join(".statecraft-ci-build");
@@ -1861,7 +1692,6 @@ mod tests {
             "inline form must re-export installFrame, got:\n{out}"
         );
         let written = std::fs::read_to_string(scratch.join("import-frame-install.ts")).unwrap();
-        // Repo-relative imports rewritten to scratch-relative, same as frameSource.
         assert!(
             written.contains("../src/theme.css"),
             "inline install source must have its imports rewritten, got:\n{written}"
@@ -1906,7 +1736,6 @@ mod tests {
 
     #[test]
     fn scan_unprocessed_tailwind_directives_flags_input_at_rules() {
-        // Input-only at-rules that never survive a real Tailwind run.
         assert!(scan_unprocessed_tailwind_directives(b".x{display:flex}").is_empty());
         assert_eq!(
             scan_unprocessed_tailwind_directives(b"@tailwind base;\n.x{}"),
@@ -1921,7 +1750,6 @@ mod tests {
             scan_unprocessed_tailwind_directives(b"@custom-variant dark (&:is(.dark *));"),
             vec!["@custom-variant"]
         );
-        // v4 entry, whitespace-insensitive.
         assert_eq!(
             scan_unprocessed_tailwind_directives(b"@import 'tailwindcss';"),
             vec!["@import \"tailwindcss\""]
@@ -1932,13 +1760,10 @@ mod tests {
     fn resolve_engine_import_spec_passes_through_virtual_and_bare_modules() {
         let scratch = std::path::PathBuf::from("/tmp/repo/.statecraft-ci-build");
         let repo = std::path::PathBuf::from("/tmp/repo");
-        // Virtual module: untouched.
         assert_eq!(
             resolve_engine_import_spec(&scratch, &repo, "virtual:stylex.css"),
             "virtual:stylex.css"
         );
-        // Bare specifier (Panda's pre-generated output, package
-        // re-export, etc.): untouched.
         assert_eq!(
             resolve_engine_import_spec(&scratch, &repo, "styled-system/styles.css"),
             "styled-system/styles.css"
@@ -1949,18 +1774,11 @@ mod tests {
     fn resolve_engine_import_spec_rewrites_repo_relative_path_to_scratch_relative() {
         let scratch = std::path::PathBuf::from("/tmp/repo/.statecraft-ci-build");
         let repo = std::path::PathBuf::from("/tmp/repo");
-        // The user writes a repo-relative path in their statecraft.yaml.
-        // From the scratch dir's vantage, that becomes `../<path>`.
         assert_eq!(
             resolve_engine_import_spec(&scratch, &repo, "./src/styles/index.css"),
             "../src/styles/index.css"
         );
     }
-
-
-
-    // ---- specifier scanner quote-pairing -----------------------------------
-    // Guard against regressions on ordinary modules while fixing comments.
 
     fn rewrite(source: &str) -> String {
         let scratch = std::path::PathBuf::from("/tmp/repo/.statecraft-ci-build");
@@ -2003,25 +1821,19 @@ mod tests {
 
     #[test]
     fn an_interpolated_template_literal_is_left_alone() {
-        // A path computed at runtime is not ours to re-root: only one of its
-        // segments is known here, and the rest is whatever `lang` holds.
+        // Interpolated template literals are dynamic paths and must not be rewritten.
         let src = "const m = await import(`./locales/${lang}.json`);";
         assert_eq!(rewrite(src), src);
     }
 
     #[test]
     fn a_relative_path_written_in_prose_is_not_rewritten() {
-        // A comment is the author's words, not a specifier.
         let src = "// see ./src/styles for the tokens\nconst x = 1;\n";
         assert_eq!(rewrite(src), src);
     }
 
     #[test]
     fn an_ordinary_module_rewrites_exactly_as_it_did_before() {
-        // The negative control for the whole change. Every shape the old
-        // character scanner handled correctly must round-trip identically:
-        // relative specifiers rewritten, bare and virtual ones untouched,
-        // non-specifier strings untouched, and every byte of code preserved.
         let src = concat!(
             "import React from 'react';\n",
             "import { Button } from '@scope/pkg';\n",
@@ -2040,18 +1852,13 @@ mod tests {
         assert!(out.contains("'../src/styles/globals.css'"), "{out}");
         assert!(out.contains("\"../../tokens/index.ts\""), "{out}");
         assert!(out.contains("'wrapper'"), "{out}");
-        // A relative-looking string that is not a specifier is rewritten too.
-        // That was true of the old scanner and is out of scope to change here:
-        // telling one from the other needs a parser, and no real manifest has
-        // ever carried the shape.
+        // Non-specifier relative strings are also rewritten by the lexer-level pass.
         assert!(out.contains("data-x="), "{out}");
         assert_eq!(out.matches('\n').count(), src.matches('\n').count());
     }
 
-    /// Rewrite every inline source block in the on-disk manifest corpus.
-    /// Because scratch is a repo subdirectory (`./a` → `../a`, `../a` → `../../a`),
-    /// no non-interpolated string literal may still start with `./` after rewriting.
-    /// Acts as a scale regression guard alongside the apostrophe unit tests above.
+    /// Verify every inline source block in the manifest corpus has all
+    /// non-interpolated `./` literals rewritten.
     #[test]
     fn every_inline_source_block_in_the_corpus_is_fully_rewritten() {
         let corpus = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -2110,17 +1917,12 @@ mod tests {
                 }
             }
         }
-        // Guard against a vacuous pass: the corpus must actually carry inline
-        // source with relative specifiers in it.
+        // Guard against a vacuous pass.
         assert!(blocks >= 20, "expected inline source blocks, got {blocks}");
         assert!(specifiers >= 30, "expected relative specifiers, got {specifiers}");
     }
 
-    // ---- v3 globals inliner path rebasing ----------------------------------
-
     fn rebase(css: &str) -> String {
-        // A real shape: the globals file sits two levels into the repo, the
-        // scratch is a sibling of the repo root.
         let css_path = std::path::PathBuf::from("/tmp/repo/packages/shared/src/style.css");
         let scratch = std::path::PathBuf::from("/tmp/repo/.statecraft-ci-build");
         rebase_css_relative_urls(css, &css_path, &scratch)
@@ -2128,7 +1930,6 @@ mod tests {
 
     #[test]
     fn a_relative_import_is_rerooted_at_the_scratch() {
-        // Relative `@import` in a globals CSS file must be rebased so it resolves.
         assert_eq!(
             rebase("@import './fonts/Inter/inter.css';"),
             "@import '../packages/shared/src/fonts/Inter/inter.css';"
@@ -2141,15 +1942,11 @@ mod tests {
             rebase("@font-face { src: url('./fonts/x.woff2') format('woff2'); }"),
             "@font-face { src: url('../packages/shared/src/fonts/x.woff2') format('woff2'); }"
         );
-        // Unquoted, and with no `./` prefix. `url()` has no bare-specifier
-        // concept, so `fonts/x.png` can only mean a path relative to the
-        // stylesheet. A bare `@import` is the opposite case — see the negative
-        // control below.
+        // Unquoted `url(...)` without `./` is still relative to the stylesheet.
         assert_eq!(
             rebase("a { background: url(fonts/x.png); }"),
             "a { background: url(../packages/shared/src/fonts/x.png); }"
         );
-        // A parent-relative path walks one more level out.
         assert_eq!(
             rebase("a { background: url(\"../img/y.svg\"); }"),
             "a { background: url(\"../packages/shared/img/y.svg\"); }"
@@ -2158,20 +1955,15 @@ mod tests {
 
     #[test]
     fn a_paren_inside_a_quoted_url_does_not_end_the_value() {
-        // `url("img/a(1).png")` is legal CSS. Ending the value at the first
-        // `)` captured `"img/a(1`, which then failed the closing-quote test in
-        // `rebase_one_css_reference` and emitted a mangled unquoted path.
+        // Legal CSS: `)` inside a quoted `url("...")` must not terminate the scan.
         assert_eq!(
             rebase("a { background: url(\"img/a(1).png\"); }"),
             "a { background: url(\"../packages/shared/src/img/a(1).png\"); }"
         );
-        // The same shape a design system reaches for far more often: an
-        // unencoded inline SVG, which is full of parens. It resolves without
-        // us, so the only requirement is that it comes back untouched.
+        // Unencoded inline SVG data URIs contain parens and must pass through untouched.
         let svg = "a { mask-image: url(\"data:image/svg+xml,<svg><path d='M0 0 L(1)'/></svg>\"); }";
         assert_eq!(rebase(svg), svg);
-        // An escaped quote does not close the value, so a `)` after it does
-        // not end the reference and nothing following is lost.
+        // Escaped quotes inside a quoted `url(...)` do not close the string.
         let escaped = "a { background: url(\"https://cdn.example.com/a\\\")b.png\"); }\n.b { padding: 8px; }\n";
         assert_eq!(rebase(escaped), escaped);
     }
@@ -2186,8 +1978,7 @@ mod tests {
 
     #[test]
     fn nothing_that_already_resolves_is_touched() {
-        // The negative control. Each of these is unambiguous without our help,
-        // and rewriting any of them would break a file that works today.
+        // Bare imports, absolute/protocol-relative/data/fragment URLs, and non-url() CSS are left untouched.
         for css in [
             "@import 'tailwindcss/base';",
             "@import \"@scope/pkg/dist/theme.css\";",
@@ -2239,8 +2030,7 @@ mod tests {
         assert!(v3.contains("@tailwind base;"), "{v3}");
         assert!(v3.contains("@import '../src/tokens.css';"), "{v3}");
 
-        // v4 never had the bug and must keep its own answer to it: an absolute
-        // `@import` rather than an inline paste.
+        // v4 keeps an absolute `@import` rather than inlining.
         let v4 = synthesise_index_css_inner(
             repo,
             &scratch,
@@ -2251,7 +2041,7 @@ mod tests {
         assert!(!v4.contains("@import '../src/tokens.css';"), "{v4}");
         assert!(v4.contains(&format!("@import \"{}\";", globals.display())), "{v4}");
 
-        // The no-Tailwind arm inlines too, so it gets the same treatment.
+        // `TailwindMode::None` inlines and rebases like v3.
         let none = synthesise_index_css_inner(
             repo,
             &scratch,
@@ -2291,11 +2081,9 @@ mod tests {
         }
 
         let probe = RepoWriteProbe::capture(repo);
-        // What Berry did to frappe-ui and palette, in miniature.
         std::fs::write(repo.join("package.json"), "{ \"bin\": {} }\n").unwrap();
         std::fs::write(repo.join(".yarnrc.yml"), "y\n").unwrap();
-        // …plus the thing an install is supposed to write, which must not be
-        // reported even though this repo would otherwise show it.
+        // `node_modules` writes are excluded.
         std::fs::create_dir_all(repo.join("node_modules/x")).unwrap();
         std::fs::write(repo.join("node_modules/x/index.js"), "").unwrap();
 
@@ -2323,7 +2111,6 @@ mod tests {
         }
         let probe = RepoWriteProbe::capture(repo);
         assert!(build_repo_write_warning(&probe, &[]).is_none());
-        // A plugin rewrites a generated file and adds a new one.
         std::fs::write(repo.join("src/components.d.ts"), "export { A }\n").unwrap();
         std::fs::write(repo.join("src/Button.module.scss.d.ts"), "export {}\n").unwrap();
         let w = build_repo_write_warning(&probe, &[]).expect("a warning");
@@ -2335,8 +2122,7 @@ mod tests {
 
     #[test]
     fn a_build_that_writes_an_ignored_file_names_it_and_the_plugins() {
-        // Vben: the playground's `vite:archiver` plugin wrote
-        // `playground/dist.zip`, which git ignores.
+        // Ignored files (e.g. `*.zip`, `dist/`) written by build plugins are still reported.
         let tmp = tempfile::tempdir().unwrap();
         let repo = tmp.path();
         std::fs::create_dir_all(repo.join("playground/dist")).unwrap();
@@ -2373,9 +2159,6 @@ mod tests {
 
     #[test]
     fn the_repo_write_probe_is_silent_when_nothing_changed() {
-        // The negative control, and the one that matters: this runs on every
-        // build of every repo, so a false positive is a warning every author
-        // learns to ignore.
         let tmp = tempfile::tempdir().unwrap();
         let repo = tmp.path();
         std::fs::write(repo.join("package.json"), "{}\n").unwrap();
@@ -2416,13 +2199,9 @@ mod tests {
         assert!(probe.newly_dirty().is_empty(), "blamed the author's own edit");
     }
 
-    // ---- CSS-only import dropped by `sideEffects` --------------------------
-
     #[test]
     fn a_binding_import_is_not_a_side_effect_import() {
-        // A specifier with a binding is referenced by something, so it is never
-        // dropped — and a CSS-module's class names are hashed, so its
-        // declarations would not match the output anyway.
+        // Binding imports and CSS modules are not side-effect-only CSS imports.
         for src in [
             "import styles from './a.css';",
             "import s from './a.module.css';",
@@ -2468,10 +2247,7 @@ mod tests {
 
     #[test]
     fn the_entry_package_is_the_one_the_entry_lives_in() {
-        // The restriction that makes this check shippable: scanning every
-        // tree-shaking package in a monorepo fires on five healthy bundles for
-        // every broken one, because a monorepo is full of stylesheets our
-        // bundle legitimately never pulls in.
+        // Only scan the package(s) referenced by the entry, not every package in a monorepo.
         let dir = tempfile::tempdir().unwrap();
         let repo = dir.path();
         std::fs::create_dir_all(repo.join("packages/ui/src")).unwrap();
@@ -2496,9 +2272,7 @@ mod tests {
 
     #[test]
     fn a_stylesheet_that_reached_the_output_is_not_reported() {
-        // The negative control. A sheet that is included contributes every one
-        // of its declarations, which is why the rule is "not all present"
-        // rather than a tuned percentage.
+        // An included stylesheet contributes all of its declarations.
         let dir = tempfile::tempdir().unwrap();
         let repo = dir.path();
         std::fs::create_dir_all(repo.join("packages/ui/styles")).unwrap();
@@ -2517,8 +2291,8 @@ mod tests {
             "reported a stylesheet that is present"
         );
 
-        // Dropped: the survivors are declarations other rules happen to share,
-        // which is exactly why "none present" never fired on the real bundle.
+        // Dropped stylesheet: other rules may still share some declarations, so partial
+        // overlap still triggers the warning.
         let dropped = b".btn{color:red;padding:8px}";
         let w = scan_dropped_css_imports(dropped, repo, Path::new("x"), Some(entry))
             .expect("a dropped stylesheet must be reported");
@@ -2550,28 +2324,23 @@ mod tests {
 
     #[test]
     fn a_side_effect_css_import_is_recognised() {
-        // circuit-ui's barrel, verbatim.
         let src = " */\n// styles\nimport './styles/base.css';\n\nexport { utilClasses } from './styles/utility.js';\n";
         assert_eq!(side_effect_css_specifiers(src), vec!["./styles/base.css".to_string()]);
     }
 
     #[test]
     fn scratch_nests_under_install_cwd_when_below_repo_root() {
-        // The synthesised modules' bare imports walk up from the scratch, so
-        // nesting is what lets `frameInstallSource` reach
-        // `<install_cwd>/node_modules`.
+        // Synthesised modules' bare imports walk up from scratch, so nesting lets
+        // `frameInstallSource` reach `<install_cwd>/node_modules`.
         let repo = Path::new("/repo");
         let s = scratch_dir_for(repo, Some("client"), "acme", LIVE_SCRATCH_DIR);
         assert_eq!(s, Path::new("/repo/client/.statecraft-live-build/acme"));
-        // Deeper, and with a trailing form the manifest might carry.
         let s = scratch_dir_for(repo, Some("./apps/web-antd"), "acme", CI_SCRATCH_DIR);
         assert_eq!(s, Path::new("/repo/apps/web-antd/.statecraft-ci-build/acme"));
     }
 
     #[test]
     fn scratch_stays_at_repo_root_when_install_cwd_is_repo_root() {
-        // The no-migration guarantee: every repo that builds today keeps its
-        // warm scratch, its node_modules and its toolchain marker.
         let repo = Path::new("/repo");
         let expected = Path::new("/repo/.statecraft-live-build/acme");
         assert_eq!(scratch_dir_for(repo, None, "acme", LIVE_SCRATCH_DIR), expected);
@@ -2582,7 +2351,7 @@ mod tests {
     #[test]
     fn scratch_falls_back_to_repo_root_when_install_cwd_escapes() {
         // `installCwd: ..` is a valid monorepo shape, but Vite's `root` must
-        // stay at repo root for `@vanilla-extract`, so degrade rather than error.
+        // stay at repo root for `@vanilla-extract`, so fall back rather than error.
         let repo = Path::new("/repo/packages/ui");
         assert_eq!(
             scratch_dir_for(repo, Some(".."), "acme", LIVE_SCRATCH_DIR),
@@ -2596,12 +2365,8 @@ mod tests {
 
     #[test]
     fn scratch_path_is_lexical_not_canonical() {
-        // Containment is decided without canonicalising. macOS canonicalises a
-        // tempdir's `/var/...` to `/private/var/...`, so canonicalising here
-        // would make a properly nested dir read as "not contained" and every
-        // tempdir test would take the fallback path for the wrong reason.
-        // Building the path from the canonical form would also put the scratch
-        // outside Vite's `root`.
+        // Containment check is lexical so macOS `/var` -> `/private/var` symlinks
+        // don't trigger the fallback or place scratch outside Vite's `root`.
         let tmp = tempfile::tempdir().unwrap();
         let repo = tmp.path();
         std::fs::create_dir_all(repo.join("client")).unwrap();
@@ -2637,10 +2402,8 @@ mod tests {
 
     #[test]
     fn ensure_local_scratch_dir_seeds_gitignore_beside_scratch() {
-        // The `.gitignore` parent used to come from the LIVE_SCRATCH_DIR
-        // constant joined onto the repo root, so `.statecraft-ci-build/` was
-        // never gitignored at all: the write went to a sibling directory and
-        // the error was swallowed. Assert both bases, and a nested one.
+        // `.gitignore` must be written beside both LIVE_SCRATCH_DIR and CI_SCRATCH_DIR,
+        // including nested scratches.
         let tmp = tempfile::tempdir().unwrap();
         for base in [LIVE_SCRATCH_DIR, CI_SCRATCH_DIR] {
             let scratch = tmp.path().join(base).join("acme");
@@ -2714,10 +2477,7 @@ mod tests {
 
     #[test]
     fn nested_scratch_entry_rewrites_relative_specifiers_deeper() {
-        // Nesting changes no import specifier, only the number of `..`
-        // components in the paths `pathdiff_from` already computes, so moving
-        // the whole scratch is safe where moving individual files would not
-        // have been.
+        // Nested scratch rewrites relative specifiers using the deeper path from `pathdiff_from`.
         let tmp = tempfile::tempdir().unwrap();
         let repo = tmp.path().to_path_buf();
         let scratch = repo.join("client").join(LIVE_SCRATCH_DIR).join("acme");
@@ -2749,10 +2509,7 @@ mod tests {
             "nested scratch, got:\n{nested_written}"
         );
 
-        // Same source, old repo-root scratch: a different string resolving to
-        // the same file. Nesting relies on that: the specifier is computed from
-        // the scratch's own depth rather than hardcoded, so moving the scratch
-        // cannot break an import.
+        // Repo-root scratch computes a different relative string resolving to the same file.
         let root_scratch = repo.join(LIVE_SCRATCH_DIR).join("acme");
         std::fs::create_dir_all(&root_scratch).unwrap();
         synthesise_local_entry(
@@ -2776,7 +2533,6 @@ mod tests {
             root_written.contains("../../client/src/theme.css"),
             "repo-root scratch, got:\n{root_written}"
         );
-        // ...and they denote the same file, which is what must hold.
         assert_eq!(
             normalise_join(&scratch, "../../src/theme.css"),
             normalise_join(&root_scratch, "../../client/src/theme.css"),
@@ -2801,9 +2557,7 @@ mod tests {
 
     #[test]
     fn vite_config_always_collects_missing_exports() {
-        // Unconditional: no aliases, no plugins. Rollup aborts on the first
-        // missing named export, so without this a shim short by five names
-        // costs five builds.
+        // Unconditional: Rollup aborts on the first missing named export unless shimmed.
         let config = synthesise_vite_config_with_peers(
             Path::new("/tmp/repo"), TailwindMode::None, &[], Framework::React,
             "bundle-entry.tsx", Path::new("/tmp/repo/src/entry.ts"),
@@ -2829,18 +2583,13 @@ mod tests {
             &[], &[], &[], &[], &[], None, None, None, &Default::default(),
         );
         assert!(config.contains("SC_NAMESPACE_CONFLICT"), "{config}");
-        // Both rollup codes: NAMESPACE_CONFLICT for internal sources,
-        // AMBIGUOUS_EXTERNAL_NAMESPACES when they are external.
+        // Both Rollup codes: NAMESPACE_CONFLICT (internal) and AMBIGUOUS_EXTERNAL_NAMESPACES (external).
         assert!(config.contains("'NAMESPACE_CONFLICT'"), "{config}");
         assert!(config.contains("'AMBIGUOUS_EXTERNAL_NAMESPACES'"), "{config}");
-        // 1. It must not swallow the log. Unlike the SHIMMED_EXPORT arm this
-        //    one only observes, and rollup's own warning is still worth
-        //    printing, so the arm has to fall through to `handler`.
+        // Must fall through to `handler` and stay capped by `SC_MARKER_CAP`.
         let conflict_at = config.find("SC_NAMESPACE_CONFLICT").expect("marker");
         let handler_at = config.find("handler(level, log);").expect("default handler");
         assert!(conflict_at < handler_at, "the conflict arm must fall through:\n{config}");
-        // 2. Capped like every other marker, so a pathological build cannot
-        //    flood the log we then have to parse.
         assert!(config.contains("scConflictCount < SC_MARKER_CAP"), "{config}");
     }
 
@@ -2856,11 +2605,8 @@ mod tests {
                 &[], &[], &[], &[], &[], None, None, None, &Default::default(),
             );
             assert!(config.contains("esmExternals: true"), "{config}");
-            // It is a `build.commonjsOptions` key, not a rollup one. Nested
-            // under rollupOptions it would be silently ignored and the bundle
-            // would go back to being unloadable with the build still green.
-            // Anchored inside `build:` because `worker:` has a rollupOptions
-            // of its own, earlier in the file.
+            // `commonjsOptions` must sit in `build:`, not under `rollupOptions:`.
+            // Anchor inside `build:` because `worker:` has an earlier `rollupOptions:`.
             let build_at = config.find("build: {").expect("build block");
             let cjs_at = config[build_at..].find("commonjsOptions:").expect("commonjsOptions");
             let rollup_at = config[build_at..].find("rollupOptions: {").expect("rollupOptions");
@@ -2939,10 +2685,8 @@ mod tests {
 
     #[test]
     fn tsconfig_paths_never_fails_the_build_on_a_broken_tsconfig() {
-        // baserow's `server/tsconfig.json` extends a file Nuxt generates,
-        // so on a fresh clone TSConfck threw EXTENDS_RESOLVE and took the
-        // whole build with it, over a directory the design system does
-        // not import.
+        // Unrelated broken tsconfig files (e.g. extending ungenerated Nuxt files)
+        // must not fail the build.
         let scoped = synthesise_vite_config_with_peers(
             Path::new("/tmp/repo"), TailwindMode::None, &[], Framework::Vue,
             "bundle-entry.ts", Path::new("/tmp/repo/src/entry.ts"),
@@ -3174,11 +2918,9 @@ mod tests {
             config.contains("copyPublicDir: false"),
             "expected the public dir not to be copied, got {config}"
         );
-        // The public dir itself stays on, so a stylesheet can still import a
-        // public file such as `@import url('/fonts/fonts.css')`.
+        // Keep `publicDir` enabled so stylesheets can still import `/fonts/...`.
         assert!(!config.contains("publicDir: false"), "publicDir must stay on, got {config}");
-        // The pipeline's own emitted assets are a different thing and must
-        // still land under assets/; this switch does not stop code-splitting.
+        // Emitted chunks still land under assets/.
         assert!(
             config.contains("chunkFileNames: 'assets/[name]-[hash].js'"),
             "publicDir must not affect emitted chunks, got {config}"
@@ -3187,13 +2929,8 @@ mod tests {
 
     #[test]
     fn vite_config_enables_worker_and_code_splitting() {
-        // Multi-asset support: a code-split design system (a Shiki/Monaco code
-        // block that spawns a Web Worker) needs `base: './'` (so the entry's
-        // worker URL is relative and resolves under the path-prefixed
-        // `/api/ds-assets/` route), `worker.format: 'es'` (IIFE workers cannot
-        // code-split, the hard failure this feature fixes), and no
-        // `inlineDynamicImports` (which would forbid chunk emission). A
-        // single-file DS still emits exactly one bundle.js under this config.
+        // Code-split workers need `base: './'`, `worker.format: 'es'`, and no
+        // `inlineDynamicImports`.
         let config = synthesise_vite_config_with_peers(
             Path::new("/tmp/repo"),
             TailwindMode::None,
@@ -3248,10 +2985,7 @@ mod tests {
             config.contains("root: \"/home/runner/work/demo/demo\""),
             "expected vite root = repo_root literal, got {config}"
         );
-        // lib.entry still references the scratch dir via __dirname, and
-        // the scratch lives inside the repo
-        // (`.statecraft-{ci,live}-build/<slug>/`), so this path is
-        // also under root.
+        // `lib.entry` resolves against `__dirname` inside the scratch directory.
         assert!(
             config.contains("entry: resolve(__dirname, 'bundle-entry.tsx')"),
             "expected lib.entry via __dirname, got {config}"
@@ -3260,9 +2994,7 @@ mod tests {
 
     #[test]
     fn vite_config_omits_css_and_resolve_blocks_when_no_bundle_config() {
-        // Default (no scss-shared, no aliases) must not introduce `css:` or
-        // `resolve:` blocks, so pre-feature sidecars stay byte-identical and
-        // Vite's defaults govern.
+        // No `css:` or `resolve:` blocks when neither `scssShared` nor `aliases` is set.
         let config = synthesise_vite_config_with_peers(
             Path::new("/tmp/repo"),
             TailwindMode::None,
@@ -3447,12 +3179,7 @@ mod tests {
 
     #[test]
     fn vite_config_emits_resolve_conditions_when_set() {
-        // Storybook's `code` condition is the motivating case: bundle
-        // entry imports `storybook/theming`, package.json exports map
-        // points the `code` condition at `./src/theming/index.ts` and
-        // `default` at the unbuilt `./dist/...`. Without
-        // `resolve.conditions: ['code']` Vite picks `default` and the
-        // build fails.
+        // Custom export conditions (e.g. `code` pointing at `./src/...` instead of unbuilt `./dist/...`).
         let config = synthesise_vite_config_with_peers(
             Path::new("/tmp/repo"),
             TailwindMode::None,
@@ -3477,8 +3204,6 @@ mod tests {
 
     #[test]
     fn vite_config_resolve_block_omitted_when_both_empty() {
-        // No `resolve:` block at all when neither aliases nor conditions
-        // are supplied, so old behaviour is preserved.
         let config = synthesise_vite_config_with_peers(
             Path::new("/tmp/repo"),
             TailwindMode::None,
@@ -3526,10 +3251,6 @@ mod tests {
 
     #[test]
     fn find_entry_tsconfig_picks_nearest_to_entry() {
-        // Layout:
-        //   <root>/tsconfig.json            (root config — sibling of repo root)
-        //   <root>/packages/ui/tsconfig.json (closer to entry — should win)
-        //   <root>/packages/ui/src/Button.tsx (the entry)
         let root = tempfile::tempdir().unwrap();
         let pkg_dir = root.path().join("packages").join("ui");
         let src_dir = pkg_dir.join("src");
@@ -3545,8 +3266,6 @@ mod tests {
 
     #[test]
     fn find_entry_tsconfig_falls_back_to_root_when_only_root_has_one() {
-        // No tsconfig.json in the entry's package, so walk up should find
-        // the root one and stop there.
         let root = tempfile::tempdir().unwrap();
         let src_dir = root.path().join("src");
         fs::create_dir_all(&src_dir).unwrap();
@@ -3560,10 +3279,7 @@ mod tests {
 
     #[test]
     fn find_entry_tsconfig_returns_none_for_js_only_repos() {
-        // No tsconfig anywhere, so the synthesise_vite_config caller falls
-        // back to the plugin's whole-repo `root:` default, preserving
-        // pre-fix behaviour for repos that don't use TypeScript paths at
-        // all.
+        // No tsconfig anywhere; caller falls back to whole-repo `root:`.
         let root = tempfile::tempdir().unwrap();
         let src_dir = root.path().join("src");
         fs::create_dir_all(&src_dir).unwrap();
@@ -3575,10 +3291,6 @@ mod tests {
 
     #[test]
     fn vite_config_uses_projects_when_entry_tsconfig_exists() {
-        // Real layout on disk so find_entry_tsconfig has something to
-        // walk to. The emitted vite config should pin tsconfigPaths to
-        // that file via `projects: [...]` instead of the whole-repo
-        // `root: ...` default.
         let root = tempfile::tempdir().unwrap();
         let pkg_dir = root.path().join("packages").join("ui");
         fs::create_dir_all(pkg_dir.join("src")).unwrap();
@@ -3621,8 +3333,6 @@ mod tests {
 
     #[test]
     fn vite_config_falls_back_to_root_when_no_tsconfig() {
-        // No tsconfig anywhere → preserve pre-fix `root: <repo>` shape so
-        // JS-only repos keep working unchanged.
         let root = tempfile::tempdir().unwrap();
         let src_dir = root.path().join("src");
         fs::create_dir_all(&src_dir).unwrap();
@@ -3657,9 +3367,7 @@ mod tests {
 
     #[test]
     fn extract_error_excerpt_finds_first_error_line_and_context() {
-        // Approximation of an actual Vikunja log. The excerpt should
-        // start at the first error marker and include the actionable
-        // line, dropping V8 stack frames.
+        // Start at the first error marker and drop V8 stack frames.
         let log = "=== stdout ===\nvite v5.4.21 building for production...\n\
                    transforming...\n✓ 7 modules transformed.\n\n=== stderr ===\n\
                    x Build failed in 85ms\nerror during build:\n\
@@ -3673,7 +3381,6 @@ mod tests {
             excerpt.contains("@/i18n/lang/en.json"),
             "got {excerpt}"
         );
-        // Stack frames dropped.
         assert!(!excerpt.contains("viteWarn"), "got {excerpt}");
         assert!(!excerpt.contains("file:///"), "got {excerpt}");
     }
@@ -3695,22 +3402,15 @@ mod tests {
 
     #[test]
     fn extract_error_excerpt_caps_long_logs() {
-        // A pathological log with thousands of error-marker lines must
-        // still produce a bounded excerpt.
         let big = "error: line\n".repeat(2000);
         let excerpt = extract_error_excerpt(&big);
-        // Soft cap is 25 lines; allow some slack for the truncation
-        // marker. Hard upper bound: well under the original log size.
         assert!(excerpt.len() < 4096, "len={}", excerpt.len());
         assert!(excerpt.contains("truncated"), "got {excerpt}");
     }
 
     #[test]
     fn install_excerpt_surfaces_buried_npm_etarget() {
-        // Mattermost trial (round-4) reproduction: real `npm error code
-        // ETARGET` line buried under five npm warns. The excerpt must
-        // include the ETARGET line + the "No matching version" detail
-        // that follows it, not just the leading warnings.
+        // `npm error code ETARGET` buried under npm warns must surface with its detail line.
         let stderr = "\
 npm warn EBADENGINE Unsupported engine {
 npm warn EBADENGINE   package: undefined,
@@ -3739,8 +3439,6 @@ npm error npm error notarget In most cases you or one of your dependencies are r
 
     #[test]
     fn install_excerpt_surfaces_pnpm_err_code() {
-        // pnpm's diagnostic codes can appear after a banner of
-        // `Progress:` lines or info chatter.
         let stderr = "\
 Progress: resolved 200, reused 0, downloaded 100
 Progress: resolved 400, reused 0, downloaded 200
@@ -3757,7 +3455,7 @@ This error happened while installing a direct dependency of /tmp/wrong-dir
 
     #[test]
     fn install_excerpt_falls_back_to_first_lines() {
-        // No priority markers: behave like the original first-8 slice.
+        // No priority markers: fall back to the first 8 lines.
         let stderr = "info Visit https://yarnpkg.com\n\
                       info Building fresh node_modules\n\
                       [1/4] Resolving packages\n\
@@ -3767,23 +3465,18 @@ This error happened while installing a direct dependency of /tmp/wrong-dir
                       Done in 12.34s\n";
         let excerpt = install_failure_excerpt(stderr);
         assert!(excerpt.starts_with("info Visit"), "got:\n{excerpt}");
-        // 7 lines in fixture, all fit within the 8-line cap.
         assert!(excerpt.contains("Done in 12.34s"), "got:\n{excerpt}");
     }
 
     #[test]
     fn install_excerpt_ignores_non_code_npm_error_lines() {
-        // `npm error <text>` (without "code ") shouldn't trigger the
-        // priority pass; those are noisy chatter lines, not the
-        // top-of-error code.
+        // `npm error <text>` without "code " must not trigger the priority pass.
         let stderr = "\
 npm error A complete log of this run can be found in:
 npm error A complete log
 npm error /tmp/foo
 real error message line eight
 ";
-        // No priority marker; falls back to first 8 lines (all of them
-        // since the fixture is 4 lines).
         let excerpt = install_failure_excerpt(stderr);
         assert!(
             excerpt.starts_with("npm error A complete log of this run can be found in:"),
@@ -3793,9 +3486,7 @@ real error message line eight
 
     #[test]
     fn enotempty_rmdir_detected_in_npm_stderr() {
-        // Affine round-7 reproduction. The actual stderr shape from
-        // npm 10/11 includes both `code ENOTEMPTY` and `syscall rmdir`
-        // a few lines apart.
+        // npm 10/11 emits `code ENOTEMPTY` and `syscall rmdir` a few lines apart.
         let stderr = "\
 npm error code ENOTEMPTY
 npm error syscall rmdir
@@ -3808,9 +3499,7 @@ npm error ENOTEMPTY: directory not empty, rmdir '/tmp/.statecraft-live-build/foo
 
     #[test]
     fn enotempty_alone_doesnt_match_without_rmdir_context() {
-        // The retry only helps for rmdir-during-cleanup failures.
-        // An ENOTEMPTY in some other context shouldn't trigger the
-        // wipe-and-retry path.
+        // ENOTEMPTY without rmdir context must not trigger the wipe-and-retry path.
         let stderr = "npm error code ENOTEMPTY\nnpm error path /foo/bar\nnpm error unrelated context\n";
         assert!(!is_enotempty_rmdir(stderr));
     }
@@ -3823,17 +3512,14 @@ npm error ENOTEMPTY: directory not empty, rmdir '/tmp/.statecraft-live-build/foo
 
     #[test]
     fn matches_errno_66_alone() {
-        // Older npm versions show `errno -66` without spelling out
-        // "rmdir" in the same window. Still want to catch.
+        // Older npm versions emit `errno -66` without spelling out "rmdir".
         let stderr = "npm error code ENOTEMPTY\nnpm error errno -66\nnpm error path /foo\n";
         assert!(is_enotempty_rmdir(stderr));
     }
 
     #[test]
     fn npm_arborist_invalid_version_matches_rollup_native() {
-        // npm 11 / Node 22+ hitting rollup's platform-optional native
-        // packages: a bare `Invalid Version:` with an empty version,
-        // emitted from the arborist idealTree/reify stack.
+        // npm 11 / Node 22+ hitting rollup's platform-optional native packages.
         let stderr = "\
 npm error Invalid Version:
 npm error     at new SemVer (/usr/lib/node_modules/npm/node_modules/semver/classes/semver.js:38:13)
@@ -3845,49 +3531,36 @@ npm error     while resolving @rollup/rollup-linux-x64-gnu
 
     #[test]
     fn npm_arborist_invalid_version_matches_on_rollup_token_alone() {
-        // Even without the arborist stack words, the @rollup/rollup-
-        // platform package name next to "Invalid Version" is enough.
         let stderr = "npm error Invalid Version: \nnpm error path .../@rollup/rollup-darwin-arm64\n";
         assert!(is_npm_arborist_invalid_version(stderr));
     }
 
     #[test]
     fn npm_arborist_invalid_version_matches_bare_empty_version_stderr() {
-        // The real-world default-loglevel form: bare empty version, no
-        // arborist or rollup marker on stderr (those stay in the debug log
-        // file). This is what reached the classifier in the demo-linear-linaria
-        // failure.
+        // Default loglevel omits arborist/rollup frames on stderr (they stay in the debug log).
         let stderr = "npm error Invalid Version: \nnpm error A complete log of this run can be found in: /Users/x/.npm/_logs/...-debug-0.log\n";
         assert!(is_npm_arborist_invalid_version(stderr));
     }
 
     #[test]
     fn npm_arborist_invalid_version_ignores_pnpm_catalog_error() {
-        // pnpm's `catalog:` protocol failure also says "version" but is a
-        // disjoint, repo-config-fixable error and must not be treated as the
-        // npm arborist bug (which would trigger a pointless pnpm retry).
+        // pnpm's `catalog:` failure must not match the npm arborist predicate.
         let stderr = "ERR_PNPM_CATALOG_ENTRY_NOT_FOUND_FOR_SPEC  No catalog entry 'invalid version' for catalog: react\n";
         assert!(!is_npm_arborist_invalid_version(stderr));
     }
 
     #[test]
     fn npm_arborist_invalid_version_ignores_unrelated_invalid_version() {
-        // "invalid version" with no arborist/rollup tell shouldn't trip
-        // the pnpm-retry path.
         let stderr = "Error: Invalid Version: not-a-semver in some-unrelated-tool\n";
         assert!(!is_npm_arborist_invalid_version(stderr));
     }
 
     #[test]
     fn pm_internal_crash_matches_the_pnpm_dofetchtostore_crash() {
-        // The exact signature that ended a design-system import three times:
-        // pnpm 11.5.2, resolved by Corepack from a Last Known Good file cached
-        // eleven weeks earlier, throwing while fetching into its own store.
+        // `ERR_PNPM_*` is a diagnosed error, not an unhandled crash.
         let stderr = "\
  ERR_PNPM_UNEXPECTED  Cannot destructure property 'verified' of '(intermediate value)' as it is undefined.
 ";
-        // A version carrying a pnpm error code is a diagnosis rather than a
-        // crash.
         assert!(!is_package_manager_internal_crash(stderr));
 
         let crashed = "\
@@ -3901,10 +3574,8 @@ Cannot destructure property 'verified' of '(intermediate value)' as it is undefi
 
     #[test]
     fn pm_internal_crash_ignores_a_dependency_postinstall_that_throws() {
-        // The false positive that matters: a dependency's own install script
-        // throws an identical TypeError. Two things separate it: the top frame
-        // is in the script, and both pnpm and npm label a lifecycle failure as
-        // one. Either gate alone must reject this.
+        // A dependency lifecycle script throwing a TypeError must not match
+        // (top frame is in the script, plus ELIFECYCLE).
         let stderr = "\
  ELIFECYCLE  Command failed with exit code 1.
 node_modules/sharp/install/check.js:22
@@ -3917,8 +3588,7 @@ TypeError: Cannot read properties of undefined (reading 'platform')
 
     #[test]
     fn pm_internal_crash_ignores_a_repo_frame_on_top() {
-        // No lifecycle label at all, but the top frame is repo code, so the
-        // package manager didn't crash: something it ran did.
+        // Top frame in repo code is not a package-manager crash.
         let stderr = "\
 TypeError: Cannot read properties of null (reading 'presets')
     at loadConfig (/repo/scripts/postinstall.mjs:8:20)
@@ -3929,12 +3599,9 @@ TypeError: Cannot read properties of null (reading 'presets')
 
     #[test]
     fn store_corruption_is_not_a_broken_package_manager() {
-        // The real failure, verbatim from a design-system import on 2026-09-01.
-        // The pinned retry to 11.23.0 failed at the identical line: no version
-        // change can fix a corrupt store.
+        // Corrupt store reproduces across pnpm versions, so the narrower
+        // store-corruption predicate must be consulted before internal-crash.
         let crashed = "Packages are cloned from the content-addressable store to the virtual store.\n             [ERROR] Cannot destructure property 'verified' of '(intermediate value)' as it is undefined.\n\n             pnpm: Cannot destructure property 'verified' of '(intermediate value)' as it is undefined.\n             \x20   at doFetchToStore (file:///Users/x/.cache/node/corepack/v1/pnpm/11.24.0/dist/pnpm.mjs:180680:27)";
-        // It is an internal crash by the generic predicate, which is why the
-        // narrower one has to be consulted first.
         assert!(is_package_manager_internal_crash(crashed));
         assert!(is_package_manager_store_corruption(crashed));
     }
@@ -3954,9 +3621,7 @@ TypeError: Cannot read properties of null (reading 'presets')
 
     #[test]
     fn pm_internal_crash_does_not_steal_the_npm_arborist_signatures() {
-        // npm's own resolver crashes have narrower predicates with better
-        // advice. If this one matched them it would win or lose on arm
-        // ordering alone, which is exactly the bug class it exists to fix.
+        // npm's narrower arborist predicates must not be matched by the generic crash check.
         let ruleset = "\
 npm error Cannot read properties of undefined (reading 'ruleset')
 npm error A complete log of this run can be found in: /Users/x/.npm/_logs/...-debug-0.log
@@ -3967,7 +3632,6 @@ npm error A complete log of this run can be found in: /Users/x/.npm/_logs/...-de
 
     #[test]
     fn pm_internal_crash_ignores_unrelated_install_failures() {
-        // Neither a runtime throw nor a package-manager frame.
         assert!(!is_package_manager_internal_crash(
             " ERR_PNPM_OUTDATED_LOCKFILE  Cannot install with \"frozen-lockfile\"\n"
         ));
@@ -3981,9 +3645,7 @@ npm error A complete log of this run can be found in: /Users/x/.npm/_logs/...-de
 
     #[test]
     fn classify_install_error_recognises_a_crashed_package_manager() {
-        // A crash whose top frame is in the manager's dist but not on the
-        // store-fetch path: a genuinely broken build, where naming a version
-        // is the right advice.
+        // Top frame in the manager's dist (not store-fetch): broken PM build.
         let stderr = "\
 TypeError: Cannot read properties of undefined (reading 'name')
     at resolveDependencies (/root/.cache/node/corepack/v1/pnpm/11.5.2/dist/pnpm.mjs:98:12)
@@ -3991,8 +3653,6 @@ TypeError: Cannot read properties of undefined (reading 'name')
         let err = classify_install_error("pnpm", Some(1), stderr, "Dependency install failed");
         assert_eq!(err.title, "`pnpm` crashed inside its own code");
         let suggestion = err.suggestion.expect("crashed-pm arm must carry a suggestion");
-        // Must name the durable fix, and must not send anyone back round the
-        // config-thrashing loop that burned the original run's attempts.
         assert!(suggestion.contains("packageManager"));
         assert!(!suggestion.to_lowercase().contains("lockfile flags will help"));
         assert!(suggestion.contains("already retried once"));
@@ -4000,10 +3660,7 @@ TypeError: Cannot read properties of undefined (reading 'name')
 
     #[test]
     fn classify_install_error_recognises_a_corrupt_store() {
-        // This fixture used to assert the "broken build of pnpm" arm above.
-        // It is the same real failure, and that advice was wrong: the pinned
-        // retry crashed at the identical line, because the fault is in the
-        // shared content-addressable store, not in any pnpm version.
+        // `doFetchToStore` crash is store corruption, not a broken pnpm version.
         let stderr = "\
 Cannot destructure property 'verified' of '(intermediate value)' as it is undefined.
     at doFetchToStore (/root/.cache/node/corepack/v1/pnpm/11.5.2/dist/pnpm.mjs:98:12)
@@ -4012,17 +3669,12 @@ Cannot destructure property 'verified' of '(intermediate value)' as it is undefi
         assert_eq!(err.title, "pnpm's package store is corrupt on this machine");
         let suggestion = err.suggestion.expect("store-corruption arm must carry a suggestion");
         assert!(suggestion.contains("store prune"));
-        // The advice the old arm gave, which cost two design-system imports.
         assert!(suggestion.contains("Do NOT add a `packageManager` field"));
     }
 
     #[test]
     fn crashed_package_manager_beats_the_missing_binary_arm() {
-        // A crash deep in the package manager can print a `no such file or
-        // directory` line of its own. Classified as "not installed", the
-        // advice would be to install a binary that is present and running.
-        // Both crash arms must beat it; this one exercises the store arm,
-        // since the ENOENT is a store path.
+        // A PM crash containing "no such file or directory" must not be classified as "not installed".
         let stderr = "\
 Error: ENOENT: no such file or directory, open '/tmp/store/v10/files/ab/cd'
     at doFetchToStore (/root/.cache/node/corepack/v1/pnpm/11.5.2/dist/pnpm.mjs:98:12)
@@ -4031,7 +3683,7 @@ TypeError: Cannot read properties of undefined (reading 'verified')
         let err = classify_install_error("pnpm", Some(1), stderr, "Dependency install failed");
         assert_eq!(err.title, "pnpm's package store is corrupt on this machine");
 
-        // And the same, off the store path: still a crash, never "not installed".
+        // Same for a non-store crash.
         let elsewhere = "\
 Error: ENOENT: no such file or directory, open '/tmp/whatever'
     at resolveDependencies (/root/.cache/node/corepack/v1/pnpm/11.5.2/dist/pnpm.mjs:98:12)
@@ -4112,9 +3764,7 @@ npm error A complete log of this run can be found in: /Users/x/.npm/_logs/...-de
 
     #[test]
     fn toolchain_install_error_keeps_transient_text_for_generic_failure() {
-        // A genuinely transient failure (no npm-bug signature) keeps the
-        // "try again" guidance and the generic title. ETIMEDOUT is a network
-        // blip, not an ETARGET, and must stay on the generic path.
+        // Generic transient failure (ETIMEDOUT, not ETARGET) keeps the generic title and retry hint.
         let stderr = "npm error network ETIMEDOUT request to https://registry.npmjs.org/vite failed\n";
         let tmp = std::env::temp_dir();
         let err =
@@ -4129,22 +3779,18 @@ npm error A complete log of this run can be found in: /Users/x/.npm/_logs/...-de
 
     #[test]
     fn is_etarget_matches_npm_etarget_signatures() {
-        // Fresh `vue` patch publish ETARGET shape.
         let stderr = "\
 npm error code ETARGET
 npm error notarget No matching version found for @vue/compiler-core@3.5.38.
 ";
         assert!(is_etarget(stderr));
-        // Code line alone is enough.
         assert!(is_etarget("npm error code ETARGET\n"));
-        // Message text alone is enough (wording varies across npm versions).
         assert!(is_etarget("No matching version found for foo@1.2.3\n"));
     }
 
     #[test]
     fn is_etarget_ignores_unrelated_failures() {
-        // A network timeout or a 404 is a different class and must not trip
-        // the ETARGET `--prefer-online` retry + transient wording.
+        // Network timeouts, 404s, and Invalid Version must not match ETARGET.
         assert!(!is_etarget(
             "npm error network ETIMEDOUT request to https://registry.npmjs.org/vite failed\n"
         ));
@@ -4154,8 +3800,6 @@ npm error notarget No matching version found for @vue/compiler-core@3.5.38.
 
     #[test]
     fn toolchain_install_error_flags_transient_etarget() {
-        // An ETARGET must get the transient title + retry-after-propagation
-        // suggestion rather than the generic "retrying just burns attempts" wording.
         let stderr = "\
 npm error code ETARGET
 npm error notarget No matching version found for @vue/compiler-core@3.5.38.
@@ -4181,18 +3825,12 @@ npm error notarget No matching version found for @vue/compiler-core@3.5.38.
 
     #[test]
     fn render_user_defines_empty_is_empty() {
-        // No defines → no lines, so the surrounding `define:` block
-        // stays minimal for the common case.
         assert_eq!(render_user_defines(&[]), "");
     }
 
     #[test]
     fn render_user_defines_js_quotes_both_key_and_value() {
-        // A Vite define value is a string of JS source, so the
-        // manifest's text gets one more layer of quoting on the way
-        // out. Emitting `"__APP_VERSION__": "1.0.0"` (which this used
-        // to do) hands esbuild the bare characters `1.0.0` and fails
-        // the build with `Invalid define value`.
+        // Vite `define` values are JS source strings, so manifest text gets one more layer of quoting.
         let defines = vec![
             ("BUILD_CONFIG".to_string(), r#"{"branch":"main"}"#.to_string()),
             ("__APP_VERSION__".to_string(), r#""1.0.0""#.to_string()),
@@ -4210,8 +3848,7 @@ npm error notarget No matching version found for @vue/compiler-core@3.5.38.
 
     #[test]
     fn render_user_defines_handles_dotted_path_keys() {
-        // Vite accepts `process.env.NODE_ENV`-style dotted keys.
-        // The render needs to JS-quote the whole key including dots.
+        // Dotted keys (e.g. `process.env.*`) are JS-quoted as a single key.
         let defines = vec![(
             "process.env.STATIC_FLAG".to_string(),
             "true".to_string(),
@@ -4225,10 +3862,8 @@ npm error notarget No matching version found for @vue/compiler-core@3.5.38.
 
     #[test]
     fn render_user_defines_keeps_an_entity_name_a_name() {
-        // `globalThis.foo` pasted raw is an expression evaluated in the config
-        // module's own scope at config-load time. Quoted, it is the name
-        // esbuild substitutes at the use site, which is what
-        // `define_value_is_valid` accepts it for.
+        // Quoting `globalThis.foo` makes esbuild substitute the identifier at use
+        // sites rather than evaluating it at config load.
         let defines = vec![("__ROOT__".to_string(), "globalThis.foo".to_string())];
         let out = render_user_defines(&defines);
         assert!(out.contains(r#""__ROOT__": "globalThis.foo","#), "got:\n{out}");
@@ -4258,7 +3893,7 @@ npm error notarget No matching version found for @vue/compiler-core@3.5.38.
             "the plugin must try normal resolution before the scratch, got:\n{config}"
         );
         assert!(config.contains("if (normal) return null;"), "{config}");
-        // It also has to be in the plugin array, not merely declared.
+        // Must also be registered in the plugins array.
         let plugins_at = config.find("plugins: [").expect("plugins array");
         let entry_at = config
             .find("   scExtraPackageFallback,")
@@ -4266,9 +3901,8 @@ npm error notarget No matching version found for @vue/compiler-core@3.5.38.
         assert!(plugins_at < entry_at, "{config}");
     }
 
-    /// The config for a build without the key must be byte-identical to what
-    /// it was before the fallback existed. `verify_scratch_snapshot_or_rewrite`
-    /// compares these bytes, and a spurious diff would rewrite every scratch.
+    /// Without `extraPackages`, omit the fallback plugin so
+    /// `verify_scratch_snapshot_or_rewrite` sees no spurious diff.
     #[test]
     fn vite_config_omits_the_fallback_when_no_extra_packages() {
         let config = synthesise_vite_config_with_peers(
@@ -4281,11 +3915,8 @@ npm error notarget No matching version found for @vue/compiler-core@3.5.38.
         assert!(!config.contains("SC_SCRATCH_ANCHOR"), "{config}");
     }
 
-    /// An external resolves at render time through the iframe importmap.
-    /// Serving one out of the scratch would put a second copy of a peer into
-    /// the bundle, the duplicate-instance class the importmap exists to
-    /// prevent, so a name in both lists keeps its external meaning and is
-    /// simply not eligible for the fallback.
+    /// Packages listed as externals must resolve through the importmap, not the
+    /// scratch fallback.
     #[test]
     fn vite_config_never_serves_an_external_from_the_scratch() {
         let extra: std::collections::BTreeMap<String, String> = [
@@ -4300,14 +3931,11 @@ npm error notarget No matching version found for @vue/compiler-core@3.5.38.
             &[], &[], &[], &[], &[], None, None, None, &extra,
         );
         assert!(config.contains(r#"new Set(["defu"])"#), "{config}");
-        // `vue` is still external, it just isn't fallback-eligible.
+        // `vue` is still external, just not fallback-eligible.
         assert!(config.contains(r#"external: ["vue""#), "{config}");
     }
 
-    /// Every name in `extraPackages` being an external leaves nothing to do,
-    /// and the plugin must then not be emitted at all rather than emitted
-    /// with an empty Set (which would cost a `resolveId` hook per import for
-    /// no possible benefit).
+    /// Omit the fallback plugin when every `extraPackages` entry is external.
     #[test]
     fn vite_config_omits_the_fallback_when_every_extra_package_is_external() {
         let extra: std::collections::BTreeMap<String, String> =
@@ -4319,8 +3947,6 @@ npm error notarget No matching version found for @vue/compiler-core@3.5.38.
         );
         assert!(!config.contains("extra-package-fallback"), "{config}");
     }
-
-    // --- scratch package.json with extraPackages -------------------------
 
     fn extra_pkgs(pairs: &[(&str, &str)]) -> std::collections::BTreeMap<String, String> {
         pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
@@ -4358,10 +3984,8 @@ npm error notarget No matching version found for @vue/compiler-core@3.5.38.
         );
     }
 
-    /// With no `extraPackages`, an ERESOLVE really is ours and the original
-    /// wording is correct. The distinct title exists so `bundlerRunner.ts`
-    /// can tell the agent to reconsider its config in one case and to stop in
-    /// the other; a title that fired for both would tell the agent nothing.
+    /// Without `extraPackages`, an ERESOLVE keeps the generic title and
+    /// Statecraft-side wording (used by `bundlerRunner.ts` to distinguish the two).
     #[test]
     fn an_eresolve_without_extra_packages_stays_a_statecraft_side_failure() {
         let stderr = "npm error code ERESOLVE\nnpm error unable to resolve dependency tree\n";
@@ -4374,10 +3998,8 @@ npm error notarget No matching version found for @vue/compiler-core@3.5.38.
         assert!(suggestion.contains("No `statecraft.yaml`"), "got {suggestion}");
     }
 
-    /// A non-ERESOLVE failure with `extraPackages` declared still must not
-    /// claim the scratch package.json is "all plain semver pins" chosen by
-    /// Statecraft (it isn't), but it also must not blame the author's
-    /// entries for a signature that has nothing to do with them.
+    /// Non-ERESOLVE failures with `extraPackages` drop the "all plain semver pins"
+    /// claim without blaming `extraPackages` for ERESOLVE.
     #[test]
     fn a_generic_failure_with_extra_packages_drops_the_all_ours_claim() {
         let stderr = "npm error code ETIMEDOUT\nnpm error network request failed\n";
@@ -4731,8 +4353,8 @@ mod leave_repo_unchanged_tests {
         assert_eq!(offered.source, SetupCommandSource::Corepack);
     }
 
-    /// Twenty kept a 1.8 MB `.statecraft-live-build/` after every build. The
-    /// results now leave the repo, and only the dev server's folder stays.
+    /// Finished live builds move artifacts out of the repo, leaving only the
+    /// dev server folder.
     #[test]
     fn a_finished_live_build_leaves_only_the_dev_server_folder_in_the_repo() {
         let tmp = tempfile::tempdir().unwrap();
@@ -4774,8 +4396,7 @@ mod leave_repo_unchanged_tests {
         assert!(!repo.join(LIVE_SCRATCH_DIR).exists());
     }
 
-    /// A coding agent's check and a sync build of the same design system use
-    /// one folder. The second waits, so neither removes the other's files.
+    /// Concurrent builds of the same folder serialize via `build.lock`.
     #[test]
     fn a_second_build_of_the_same_folder_waits_for_the_first() {
         let tmp = tempfile::tempdir().unwrap();

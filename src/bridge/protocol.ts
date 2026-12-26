@@ -10,8 +10,6 @@
  * relative to the canvas side.
  */
 
-// Type-only imports, erased at compile time, so this module stays free of any
-// Babel / Backend / React runtime coupling.
 import type { DevServerInfo } from '../types/designSystem'
 import type { State, StickyNote, Transition } from '../types'
 
@@ -21,10 +19,8 @@ export const HANDSHAKE_INIT = 'sc:init' as const
 export interface HandshakeReadyMessage {
   type: typeof HANDSHAKE_READY
   /**
-   * Unique per canvas main.tsx execution. The editor dedupes duplicate
-   * READYs from the same instance (handshake race protection); a new id
-   * signals the canvas is genuinely fresh and the editor should drop
-   * any prior ports and re-handshake. Required.
+   * Unique per canvas `main.tsx` execution. Used to dedupe duplicate READYs
+   * and detect fresh canvas mounts that require dropping prior ports.
    */
   instanceId: string
   /** Bundle build hash, for sanity-checking that editor and canvas are in sync. */
@@ -41,15 +37,12 @@ export interface HandshakeInitMessage {
 // ---------------------------------------------------------------------------
 // docPort — yjs CRDT update bytes flow both ways.
 //
-// Editor-side origin tags drive the existing useProjectYDoc plumbing:
-//   - 'parent'  : a write originated in the editor (PropertiesPanel, etc.)
-//   - 'canvas'  : a write originated in the canvas (drag, inline edit)
-//   - 'remote'  : received from another collaborator via Backend
+// Editor-side origin tags:
+//   - 'parent' : write originated in the editor (PropertiesPanel, etc.)
+//   - 'canvas' : write originated in the canvas (drag, inline edit)
+//   - 'remote' : received from another collaborator via Backend
 //
-// The receiving side applies the update with the matching ORIGIN_* symbol so
-// its own local handlers don't re-broadcast a loop. The byte payload is
-// `Y.encodeStateAsUpdate(doc)` (initial sync) or whatever local update
-// emerged from `doc.on('update', …)`.
+// Receivers apply updates with the matching ORIGIN_* symbol to avoid echo loops.
 // ---------------------------------------------------------------------------
 
 export type DocOrigin = 'parent' | 'canvas' | 'remote'
@@ -80,14 +73,8 @@ export type DocPortMessage =
 
 // ---------------------------------------------------------------------------
 // selectionPort — bidirectional.
-//
-// Naturally bidirectional in practice: canvas-side clicks emit (so the
-// parent's PropertiesPanel / LayersPanel reflect them), but clicks in
-// LayersPanel or "pick element for transition" affordances in the
-// sidebar originate parent-side and need to flow back to the canvas. The
-// two sides use shape-equality (compare current to last-known-other-side)
-// to avoid echo loops; whoever sends a message owns the next "we know
-// the other side has this" snapshot.
+// Both sides track the last-exchanged shape and skip emitting when equal to
+// avoid echo loops.
 // ---------------------------------------------------------------------------
 
 export interface SelectionChangedMessage {
@@ -100,11 +87,8 @@ export interface SelectionChangedMessage {
   selectedStickyNoteId: string | null
   enteredContainerId: string | null
   /**
-   * Placement modes are durable state rather than transient commands. Once
-   * the parent flips "comment placement on", the canvas stays in that mode
-   * until the user clicks (or the parent flips it off). Carrying them in
-   * the same envelope as selection lets one bidirectional shape-compare
-   * sync replace what would otherwise be several command-port pairs.
+   * Durable placement modes synced alongside selection so one shape-compare
+   * loop handles them instead of separate command-port pairs.
    */
   placementSnippet: string | null
   commentPlacementMode: boolean
@@ -112,19 +96,13 @@ export interface SelectionChangedMessage {
   pickElementForTransitionId: string | null
   pickStateForTransitionId: string | null
   /**
-   * Active snapshot id (route-driven on the editor side). When set, the
-   * canvas renders the snapshot's frozen data instead of the live Y.Doc
-   * projection; Canvas.tsx's `currentDataSource` switches on it.
-   * Editor → canvas only in practice: the canvas cannot drive route
-   * changes, but `setActiveSnapshotId` on the canvas-side useProject is
-   * a no-op stub anyway, so the emit guard handles round-trips cleanly.
+   * Route-driven active snapshot ID (editor -> canvas). When set, the canvas
+   * renders frozen snapshot data instead of the live Y.Doc.
    */
   activeSnapshotId: string | null
   /**
-   * True while the editor is viewing a design-system preview. Carried here
-   * because the preview override is editor-side session state, so the canvas
-   * can hide editing chrome that `ProjectContext.isReadOnly` would otherwise
-   * silently reject.
+   * True while viewing a design-system preview so the canvas hides editing
+   * chrome that `ProjectContext.isReadOnly` would reject.
    */
   isPreviewing?: boolean
 }
@@ -149,9 +127,8 @@ export type SelectionPortMessage =
 
 // ---------------------------------------------------------------------------
 // presencePort — bidirectional.
-// parent → canvas: peer roster + presence data (mirrors `Peer` / `PresenceData`).
-// canvas → parent: cursor updates for the editor's authenticated `usePresence`
-// heartbeat (pointer events fire inside the canvas iframe).
+// parent -> canvas: peer roster + presence data (mirrors `Peer` / `PresenceData`).
+// canvas -> parent: cursor updates for the editor's `usePresence` heartbeat.
 // ---------------------------------------------------------------------------
 
 export interface PresenceDataPayload {
@@ -188,12 +165,8 @@ export interface CursorUpdateMessage {
 export type PresencePortMessage = PeersMessage | CursorUpdateMessage
 
 // ---------------------------------------------------------------------------
-// errorPort — canvas → parent (one-directional).
-//
-// Runtime errors captured inside the canvas iframe (react-live LiveContext
-// errors, Vue runtime errors posted from in-iframe runtimes) flow out here
-// and feed the editor's existing stateRenderStatusReporter, which writes
-// Layer-2 errors to Backend.
+// errorPort — canvas -> parent.
+// Runtime errors from the canvas iframe feed `stateRenderStatusReporter`.
 // ---------------------------------------------------------------------------
 
 export interface RuntimeErrorMessage {
@@ -213,21 +186,14 @@ export type ErrorPortMessage = RuntimeErrorMessage | RuntimeErrorClearedMessage
 
 // ---------------------------------------------------------------------------
 // commandPort — bidirectional imperative commands.
-//
-// Anything that's neither doc-state nor a steady stream of events. Includes
-// the palette drag handoff (the parent's CodeEditorToolbar palette card
-// pointerdown → the canvas takes over the pointer for the drop).
 // ---------------------------------------------------------------------------
 
-// Parent → canvas
+// Parent -> canvas
 
 /**
- * Pushed by the editor whenever the active project's design system
- * resolves to a new adapter. Carries the YAML config (the source of
- * truth) plus pre-fetched Backend storage URLs for kind:live / kind:local
- * bundles. The canvas has no auth and cannot sign those URLs itself, so
- * the editor signs once and hands them over. The canvas re-runs the
- * shared `resolveCustomAdapter` to build the live React components.
+ * Pushed when the active design system changes. Carries YAML and pre-signed
+ * Backend storage URLs (the canvas has no auth) so the canvas can run
+ * `resolveCustomAdapter`.
  */
 export interface SetDesignSystemCommand {
   kind: 'set-design-system'
@@ -263,11 +229,8 @@ export interface SnapshotViewBody {
 }
 
 /**
- * Parent → canvas. Snapshot bodies are externalized to Backend storage, which
- * the canvas cannot read, so when the editor enters snapshot view mode it
- * fetches the body and hands it over here. The canvas injects it into the
- * matching snapshot's `data` so `Canvas.tsx`'s `currentDataSource` can render
- * the frozen version. `body: null` (or a non-matching `snapshotId`) clears it.
+ * Parent -> canvas. Hands over the fetched snapshot body from Backend storage
+ * so `Canvas.tsx` can render the frozen version. `body: null` clears it.
  */
 export interface SetSnapshotViewBodyCommand {
   kind: 'set-snapshot-view-body'
@@ -276,11 +239,8 @@ export interface SetSnapshotViewBodyCommand {
 }
 
 /**
- * Pushes the workspace-wide Group / Flex Group / Text component defaults (DS
- * component tagNames, or null) to the canvas. The canvas falls back to these
- * when the active project hasn't set its own per-project override. Sent
- * independently of `set-design-system` so a defaults edit propagates even when
- * the DS is unchanged.
+ * Pushes workspace-wide Group / Flex Group / Text component defaults to the
+ * canvas, sent independently of `set-design-system` so edits propagate immediately.
  */
 export interface SetGroupDefaultsCommand {
   kind: 'set-group-defaults'
@@ -292,30 +252,21 @@ export interface SetGroupDefaultsCommand {
 export interface ScrollToStateCommand {
   kind: 'scroll-to-state'
   stateId: string
-  /**
-   * Optional zoom level to set while centering (1 = 100%). Mirrors the
-   * pre-isolation `centerOnFrame(frameId, targetScale?)` contract used
-   * by Sidebar / RightPanel comment clicks.
-   */
+  /** Optional zoom level while centering (1 = 100%). */
   targetScale?: number
 }
 
 /**
- * Parent → canvas. Element-level sibling of `scroll-to-state`: pan (and
- * optionally zoom) the canvas so a specific element inside a state frame is
- * centered, and step the canvas into that frame so the element reads as
- * selected. The editor cannot resolve the element itself, since it lives two
- * documents away (inside the cross-origin canvas iframe, and then inside the
- * per-state frame iframe), so it hands over the durable `pid` and lets the
- * canvas do the lookup (`getStateFrame(stateId).getElementRect(pid)`).
- * Falls back to centering the frame when the pid isn't in the DOM.
+ * Parent -> canvas. Pans/zooms to an element by durable `pid` inside a state
+ * frame and enters that frame. Falls back to centering the frame if the pid
+ * isn't in the DOM.
  */
 export interface ScrollToElementCommand {
   kind: 'scroll-to-element'
   stateId: string
   /** Durable `data-pid` of the element to reveal. */
   pid: string
-  /** Optional zoom level to set while centering (1 = 100%). */
+  /** Optional zoom level while centering (1 = 100%). */
   targetScale?: number
 }
 
@@ -337,23 +288,14 @@ export interface ZoomChangedMessage {
 }
 
 /**
- * Canvas → parent. Fires once `allFramesReady` flips true inside the
- * canvas — every state frame's iframe has reported a `frame-ready`.
- * The editor uses this to drop its `CanvasLoadingOverlay` so the user
- * sees a single overlay fade-out spanning project hydrate → Y.Doc sync
- * → DS bundle load → frame paint, rather than several intermediate
- * shells flashing through.
+ * Canvas -> parent. Fires once all state frame iframes report `frame-ready`,
+ * allowing the editor to hide `CanvasLoadingOverlay`.
  */
 export interface CanvasReadyMessage {
   kind: 'canvas-ready'
 }
 
-/**
- * Canvas → parent. Streamed progress for the per-frame ready count
- * while frames are still booting. The editor uses this to render an
- * informative "Rendering states (n/m)…" label on the loading overlay
- * instead of a single static spinner string.
- */
+/** Canvas -> parent. Per-frame ready count while frames are booting. */
 export interface FrameReadyProgressMessage {
   kind: 'frame-ready-progress'
   ready: number
@@ -361,12 +303,8 @@ export interface FrameReadyProgressMessage {
 }
 
 /**
- * Canvas → parent. Streamed during a live / `kind: host` /
- * `kind: npm` design-system bundle download (see
- * `fetchBundleWithProgress` in `src/adapters/resolver.ts`). `total` is
- * the `content-length` header if the server provided one. It is falsy when
- * the response is chunk-encoded, in which case the editor falls back
- * to a byte-counter UI.
+ * Canvas -> parent. Streamed during DS bundle downloads (`fetchBundleWithProgress`).
+ * `total` is `Content-Length` or null for chunked responses.
  */
 export interface BundleProgressMessage {
   kind: 'bundle-progress'
@@ -378,11 +316,7 @@ export interface BeginPaletteDragCommand {
   kind: 'begin-palette-drag'
   /** JSX snippet (React) or template snippet (Vue) for the dragged component. */
   snippet: string
-  /**
-   * Pointer position in iframe-content coords. The host subtracts the canvas
-   * iframe's bounding rect before sending, so the canvas can feed these
-   * straight into `findStateFrameAtPoint` / `clientToCanvas`.
-   */
+  /** Pointer position in iframe-content coords (canvas iframe rect subtracted). */
   pointerX: number
   pointerY: number
 }
@@ -420,21 +354,16 @@ export interface ValidatePidCommand {
 }
 
 /**
- * Canvas → parent. The user dropped or pasted image file(s) onto the canvas.
- * The canvas iframe is cross-origin and has no Backend auth, so it ships the
- * `File` up; the editor uploads it to `_storage` and replies with
- * `image-upload-result` carrying a ready-to-insert snippet.
- *
- * The `File` is structured-cloned across the port. Do not place it in the
- * postMessage transfer array: Blobs are cloneable but not transferable, and a
- * transfer attempt throws `DataCloneError`. A ≤10 MB clone is fine.
+ * Canvas -> parent. Ships a dropped/pasted `File` to the editor for upload to
+ * `_storage`; editor replies with `image-upload-result`.
+ * Structured-cloned across the port (do not pass in transfer list; Blobs throw `DataCloneError`).
  */
 export interface RequestImageUploadCommand {
   kind: 'request-image-upload'
   requestId: string
   /** Structured-cloned across the port, never transferred. */
   file: File
-  /** Carried explicitly, because a cloned Blob may drop `.name`. */
+  /** Carried explicitly because a cloned Blob may drop `.name`. */
   fileName: string
   mime: string
   /** Decoded natural dimensions, or null when the bytes couldn't be measured. */
@@ -443,9 +372,8 @@ export interface RequestImageUploadCommand {
 }
 
 /**
- * Parent → canvas. Queries style facts inside a state frame's cross-origin
- * document (where `getComputedStyle` and `sheet.cssRules` are inaccessible to
- * the editor):
+ * Parent -> canvas. Queries style facts inside a state frame's cross-origin
+ * document:
  * - `properties`: computed values for `elementId`.
  * - `probeClasses`: computed values resolved by mounting throwaway elements
  *   with those classes inside the frame (works for Tailwind v3/v4/JIT).
@@ -462,7 +390,7 @@ export interface RequestFrameStyleCommand {
   probeClasses: readonly string[]
 }
 
-// Canvas → parent
+// Canvas -> parent
 
 export interface ValidatePidResponse {
   kind: 'validate-pid-response'
@@ -471,31 +399,23 @@ export interface ValidatePidResponse {
 }
 
 /**
- * Canvas → parent. Answer to a `request-frame-style`.
- *
- * `found` distinguishes "the element resolved and these are its real computed
- * values" from "that element isn't in this frame's DOM". The second happens
- * routinely and benignly while a frame is still rendering, or when the
- * selection changed before the reply landed. The editor must not treat an
- * empty `computed` as "this element has no styles".
+ * Canvas -> parent. Reply to `request-frame-style`.
+ * `found: false` means the frame or element wasn't in the DOM (e.g. mid-render
+ * or selection changed); callers must not treat empty `computed` as no styles.
  */
 export interface FrameStyleResultMessage {
   kind: 'frame-style-result'
   requestId: string
   /** False when the frame or the element couldn't be resolved. */
   found: boolean
-  /** cssName → computed value. Empty when `found` is false. */
+  /** cssName -> computed value. Empty when `found` is false. */
   computed: Record<string, string>
-  /**
-   * className → { cssName: value } for each requested probe class. A class
-   * that resolves to nothing is absent, which is meaningful: it means the
-   * stylesheet carries no rule for it.
-   */
+  /** className -> { cssName: value }. Absent classes have no matching stylesheet rule. */
   probed: Record<string, Record<string, string>>
 }
 
 /**
- * Parent → canvas. Result of a `request-image-upload`. `snippet` is a
+ * Parent -> canvas. Result of a `request-image-upload`. `snippet` is a
  * ready-to-insert `<img>` (framework-aware) with the stable serving URL baked
  * in; `error` is a human-readable message on failure. Exactly one is non-null.
  */
@@ -507,10 +427,8 @@ export interface ImageUploadResultCommand {
 }
 
 /**
- * Canvas → parent. Comments require author identity and Backend notifications,
- * which the unauthenticated cross-origin canvas lacks, so the canvas forwards
- * the content here. The editor stamps the author, writes the Y.Doc (which
- * replicates back down `docPort`), and triggers notifications.
+ * Canvas -> parent. Forwards comment creation to the editor so author identity,
+ * Y.Doc write, and Backend notifications run with auth.
  */
 export interface RequestAddCommentCommand {
   kind: 'request-add-comment'
@@ -524,10 +442,8 @@ export interface RequestAddCommentCommand {
 }
 
 /**
- * Same boundary as `request-add-comment`: a sticky note is signed by whoever
- * wrote it, and this bundle has no identity. The canvas mints the id (it needs
- * one immediately to select and focus the new note) and ships everything but
- * the author; the editor stamps that.
+ * Canvas -> parent. Forwards sticky note creation so the editor stamps the
+ * author. Canvas mints the ID beforehand to select/focus the note immediately.
  */
 export interface RequestAddStickyCommand {
   kind: 'request-add-sticky'
@@ -550,33 +466,27 @@ export interface BootCompleteCommand {
 // Undo/redo is unified on the editor's authoritative UndoManager; the canvas
 // has no undo stack of its own and proxies controls to the parent.
 
-/** Canvas → parent: drive the editor's UndoManager. */
+/** Canvas -> parent: drive the editor's UndoManager. */
 export interface UndoCommand {
   kind: 'undo'
 }
 
-/** Canvas → parent: drive the editor's UndoManager. */
+/** Canvas -> parent: drive the editor's UndoManager. */
 export interface RedoCommand {
   kind: 'redo'
 }
 
 /**
- * Canvas → parent: open the editor's keyboard-shortcut overlay.
- *
- * Cmd+/ has to work wherever the pointer is, but most of the time focus is
- * inside the cross-origin canvas iframe, whose keydowns never reach the editor
- * window. So the canvas listens too and forwards, the same way it proxies
- * Cmd+Z. The overlay itself is editor-side: it lists shortcuts the canvas
- * does not own (dock windows, panels) and would be clipped by the iframe.
+ * Canvas -> parent. Forwards `Cmd+/` from inside the canvas iframe to open
+ * the editor-side shortcuts overlay.
  */
 export interface ShowShortcutsCommand {
   kind: 'show-shortcuts'
 }
 
 /**
- * Parent → canvas: the editor's undo-stack availability, so the canvas
- * toolbar's Undo/Redo buttons can enable/disable. Broadcast whenever the
- * stack changes and once at handshake.
+ * Parent -> canvas: editor undo-stack availability for canvas toolbar buttons.
+ * Broadcast on stack changes and at handshake.
  */
 export interface UndoStateMessage {
   kind: 'undo-state'
@@ -619,14 +529,7 @@ export type CommandPortMessage =
   | FrameReadyProgressMessage
   | BundleProgressMessage
 
-// ---------------------------------------------------------------------------
-// Utility: typed wrappers around port.postMessage / port.onmessage.
-//
-// These are intentionally tiny. They exist to localise the `as` casts so
-// callers can stay strict. Use them in port wiring code (parentBridge,
-// canvasBridge); regular feature code should call the higher-level hooks
-// those modules expose.
-// ---------------------------------------------------------------------------
+// Typed wrappers around MessagePort.postMessage / addEventListener('message').
 
 export function postOnPort<M>(port: MessagePort, message: M, transfer?: Transferable[]): void {
   if (transfer && transfer.length > 0) {

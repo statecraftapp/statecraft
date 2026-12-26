@@ -41,14 +41,9 @@ pub fn scan_css_warnings(
     warnings
 }
 
-/// Families the frame supplies unconditionally, so a bundle that names one of
-/// them is not missing anything.
-///
-/// Mirrors `FONT_LINKS` in `src/components/frameHost/buildFrameSrcdoc.ts` (and
-/// its hand-synced twin in `buildVueFrameSrcdoc.ts`), which links Fontshare
-/// Switzer plus Google's Inter and JetBrains Mono into every frame head. This
-/// is a real cross-language coupling and the only tabulated list in the check:
-/// if that constant changes, change this one.
+/// Font families unconditionally linked by the frame host.
+/// Must stay in sync with `FONT_LINKS` in `src/components/frameHost/buildFrameSrcdoc.ts`
+/// and `buildVueFrameSrcdoc.ts`.
 pub(super) const FRAME_SUPPLIED_FAMILIES: &[&str] = &["inter", "jetbrains mono", "switzer"];
 
 /// Family names that are not a request for a downloadable face: CSS generic
@@ -199,9 +194,7 @@ pub(super) fn repo_ships_a_webfont(repo_root: &Path) -> bool {
         for entry in entries.flatten() {
             seen += 1;
             if seen > MAX_ENTRIES {
-                // Ran out of budget without an answer. Say yes, so the warning
-                // still fires: a missed suppression costs a false warning, a
-                // wrong suppression costs the true one.
+                // Budget exhausted; assume true so a real missing font is not suppressed.
                 return true;
             }
             let path = entry.path();
@@ -222,9 +215,7 @@ pub(super) fn repo_ships_a_webfont(repo_root: &Path) -> bool {
             {
                 return true;
             }
-            // A repo can load a face without shipping the file: an `@font-face`
-            // pointing at a CDN, or Next's font loader. Both are decisive and
-            // neither leaves a font file behind.
+            // CDN `@font-face` or `next/font` loaders ship no local font files.
             if matches!(
                 path.extension().and_then(|e| e.to_str()),
                 Some("css" | "scss" | "sass" | "less" | "styl" | "ts" | "tsx" | "js" | "jsx" | "vue" | "svelte" | "html")
@@ -241,12 +232,10 @@ pub(super) fn repo_ships_a_webfont(repo_root: &Path) -> bool {
     false
 }
 
-/// At most this many family names in one warning message, enough to name the
-/// fault without enumerating a webfont-heavy theme's whole stack.
+/// Maximum family names listed in one warning message.
 pub(super) const MISSING_FONT_REPORT_MAX: usize = 8;
 
-/// Byte ranges of every `@font-face { ... }` block, so the two collectors below
-/// can tell "this stylesheet declares the face" from "this stylesheet uses it".
+/// Byte ranges of every `@font-face { ... }` block.
 pub(super) fn font_face_ranges(css: &str) -> Vec<(usize, usize)> {
     const NEEDLE: &str = "@font-face";
     let bytes = css.as_bytes();
@@ -283,7 +272,7 @@ pub(super) fn in_ranges(ranges: &[(usize, usize)], idx: usize) -> bool {
     ranges.iter().any(|(s, e)| idx >= *s && idx <= *e)
 }
 
-/// Families an `@font-face` in this stylesheet declares.
+/// Families declared by `@font-face` blocks in this stylesheet.
 pub(super) fn declared_font_families(css: &str, face_ranges: &[(usize, usize)]) -> BTreeSet<String> {
     let mut out: BTreeSet<String> = BTreeSet::new();
     for (start, end) in face_ranges {
@@ -299,13 +288,9 @@ pub(super) fn declared_font_families(css: &str, face_ranges: &[(usize, usize)]) 
     out
 }
 
-/// Families this stylesheet asks a renderer for, from both `font-family:` and
-/// the `font:` shorthand, outside any `@font-face` block.
-///
-/// Only the first family of each list is collected. The rest of a stack is a
-/// fallback by definition, so reporting `Helvetica` because a rule says
-/// `font-family: Inter, Helvetica, sans-serif` would report something that is
-/// working as designed.
+/// Primary font families referenced via `font-family:` or `font:` outside
+/// `@font-face` blocks. Only the first family in each stack is collected so
+/// fallback faces are not reported.
 pub(super) fn used_font_families(css: &str, face_ranges: &[(usize, usize)]) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for (idx, value) in declaration_values_indexed(css, "font-family") {
@@ -329,8 +314,8 @@ pub(super) fn used_font_families(css: &str, face_ranges: &[(usize, usize)]) -> V
     out
 }
 
-/// The family list inside a `font:` shorthand value, or `None` when the
-/// shorthand names no family (`font: menu`) or is a value we can't read.
+/// Extract the family list from a `font:` shorthand value, or `None` for
+/// system-font keywords (`font: menu`).
 pub(super) fn shorthand_family_list(value: &str) -> Option<&str> {
     let mut cursor = 0usize;
     let bytes = value.as_bytes();
@@ -347,9 +332,8 @@ pub(super) fn shorthand_family_list(value: &str) -> Option<&str> {
             .unwrap_or(rest.len());
         let token = &rest[..token_end];
         let lowered = token.to_ascii_lowercase();
-        // A size, or a size/line-height pair, is always the last token before
-        // the family list, so anything numeric is skipped along with the
-        // style/variant/weight/stretch keywords.
+        // Size (or size/line-height) precedes the family list; skip numeric
+        // tokens along with style/variant/weight/stretch keywords.
         let numeric = token
             .chars()
             .next()
@@ -366,13 +350,7 @@ pub(super) fn shorthand_family_list(value: &str) -> Option<&str> {
 /// The first family in a comma-separated list, unquoted and trimmed.
 pub(super) fn first_family(value: &str) -> Option<String> {
     let raw = value.split(',').next()?.trim();
-    // A CSS function, such as `var(--sans)` or Tailwind 4's
-    // `--theme(--default-font-family, ...)` left in when Tailwind did not
-    // run, can't be resolved by a text scan, and guessing would report a
-    // fault that may not exist. Splitting on commas also cuts the function's
-    // arguments apart, which printed names such as
-    // `--theme(--default-font-family`. A name starting with `--` is a custom
-    // property, never a family.
+    // Skip CSS functions (`var(...)`, `--theme(...)`) and custom properties.
     if raw.is_empty() || raw.contains('(') || raw.starts_with("--") {
         return None;
     }
@@ -387,8 +365,7 @@ pub(super) fn first_family(value: &str) -> Option<String> {
     }
 }
 
-/// Lower-cased, whitespace-collapsed family name. `"Material Design Icons"` and
-/// `Material  Design  Icons` are the same face.
+/// Lower-cased, whitespace-collapsed family name; returns empty for generic families.
 pub(super) fn normalise_family(family: &str) -> String {
     let lowered = family
         .trim_matches(|c| c == '"' || c == '\'')
@@ -401,11 +378,9 @@ pub(super) fn normalise_family(family: &str) -> String {
     collapsed
 }
 
-/// Every value of `prop:` in the stylesheet, with the byte offset of the
-/// property name so the caller can ask whether it sits inside an `@font-face`.
-///
-/// Property matching is word-bounded on the left, so the `font` pass does not
-/// match `font-family` and neither pass matches `--my-font`.
+/// Every value of `prop:` in the stylesheet with the byte offset of the
+/// property name. Word-bounded on the left so `font` does not match
+/// `font-family` or `--my-font`.
 pub(super) fn declaration_values_indexed(css: &str, prop: &str) -> Vec<(usize, String)> {
     let bytes = css.as_bytes();
     let mut out: Vec<(usize, String)> = Vec::new();
@@ -413,14 +388,12 @@ pub(super) fn declaration_values_indexed(css: &str, prop: &str) -> Vec<(usize, S
     while let Some(rel) = css[from..].find(prop) {
         let at = from + rel;
         from = at + prop.len();
-        // Left boundary: the byte before must not continue an identifier.
         if at > 0 {
             let prev = bytes[at - 1];
             if prev.is_ascii_alphanumeric() || prev == b'-' || prev == b'_' {
                 continue;
             }
         }
-        // Right boundary: optional whitespace, then a colon.
         let mut cursor = at + prop.len();
         while cursor < css.len() && bytes[cursor].is_ascii_whitespace() {
             cursor += 1;
@@ -433,9 +406,7 @@ pub(super) fn declaration_values_indexed(css: &str, prop: &str) -> Vec<(usize, S
         let end = rest
             .find([';', '}'])
             .unwrap_or(rest.len());
-        // `!important` is part of the declaration rather than of the family
-        // list. Left on, `font-family: monospace!important` reads as a face
-        // called `monospace!important` and defeats the generic-family filter.
+        // Strip `!important` so `monospace!important` still matches generic families.
         let value = rest[..end].trim();
         let value = match value.to_ascii_lowercase().rfind("!important") {
             Some(cut) => value[..cut].trim_end(),
@@ -453,20 +424,12 @@ pub(super) fn declaration_values(css: &str, prop: &str) -> Vec<String> {
         .collect()
 }
 
-/// The checks that need the manifest as well as the artifact.
-///
-/// `scan_css_warnings` and friends run inside `build_live_bundle`, which only
-/// has bytes. These need to know what the manifest declares (a family in
-/// `fonts:`, an icon component in `scope:`, whether `scope:` names anything at
-/// all), so they run at the call site instead, and live here so the CI publish
-/// path and the daemon's build loop cannot drift on which warnings a build
-/// produces.
+/// Manifest-aware post-build checks (fonts, icon sources, empty scope, dropped
+/// CSS imports). Shared by CI publish and the daemon build loop.
 pub fn scan_manifest_aware_warnings(
     js: &[u8],
     css: Option<&[u8]>,
-    // Used by `scan_missing_font_faces` to verify the repo ships a webfont.
     repo_root: &Path,
-    // Bundle entry, used by `scan_dropped_css_imports` to inspect `sideEffects`.
     entry_abs: &Path,
     entry_source: Option<&str>,
     scope_names: &[String],
@@ -510,11 +473,10 @@ pub fn scan_manifest_aware_warnings(
 /// omitting the importing module's extension).
 ///
 /// Checks CSS declarations (rather than selectors, which minifiers rewrite)
-/// against the emitted CSS. Reports rather than patching Vite config: setting
+/// against the emitted CSS. Reports instead of patching Vite config: setting
 /// `moduleSideEffects: true` in `resolveId` is a no-op (Rollup evaluates
 /// `sideEffects` on the importing package before resolving the CSS id), and
 /// overriding `treeshake.moduleSideEffects` disables tree-shaking globally.
-/// Authors fix it by importing the stylesheet directly in `build.entrySource:`.
 pub fn scan_dropped_css_imports_for_test(
     css: &[u8],
     repo_root: &Path,
@@ -544,14 +506,9 @@ pub(super) fn scan_dropped_css_imports(
                 continue;
             };
             let decls = css_declaration_fingerprints(&text);
-            // Too few declarations to be sure the absence means anything: a
-            // one-rule file can legitimately be overridden away.
             if decls.len() < MIN_CSS_FINGERPRINTS {
                 continue;
             }
-            // An included stylesheet contributes every one of its declarations;
-            // checking "not all present" catches dropped sheets even when other
-            // rules happen to share some declarations.
             let present = decls
                 .iter()
                 .filter(|d| emitted_flat.contains(d.as_str()))
@@ -584,21 +541,16 @@ pub(super) fn scan_dropped_css_imports(
     None
 }
 
-/// How many distinct declarations a stylesheet must carry before its total
-/// absence is evidence of anything. Below this a file can plausibly have been
-/// overridden or deduplicated away.
+/// Minimum distinct declarations required before flagging a stylesheet as dropped.
 pub(super) const MIN_CSS_FINGERPRINTS: usize = 3;
 
 /// Package directories the bundle's entry reaches into (from `build.entry` or
-/// `from '...'` specifiers in `build.entrySource`). Restricting the scan to
-/// these packages avoids false positives on unrelated stylesheets elsewhere in
-/// a monorepo.
+/// `from '...'` specifiers in `build.entrySource`). Scopes the scan to avoid
+/// false positives on unrelated stylesheets in a monorepo.
 pub(super) fn entry_packages(repo_root: &Path, entry_abs: &Path, entry_source: Option<&str>) -> Vec<PathBuf> {
     let mut targets: Vec<PathBuf> = Vec::new();
     match entry_source {
         Some(src) => {
-            // `export * from './packages/circuit-ui/index'` and friends. Paths
-            // in an inline entry are written relative to the repo root.
             for span in js_lex::scan(src) {
                 if !span.is_literal() {
                     continue;
@@ -622,8 +574,7 @@ pub(super) fn entry_packages(repo_root: &Path, entry_abs: &Path, entry_source: O
     out
 }
 
-/// Nearest ancestor of `path`, at or below `repo_root`, holding a
-/// `package.json`.
+/// Nearest ancestor of `path`, at or below `repo_root`, containing `package.json`.
 pub(super) fn owning_package(repo_root: &Path, path: &Path) -> Option<PathBuf> {
     let mut dir = path.parent()?.to_path_buf();
     loop {
@@ -640,13 +591,9 @@ pub(super) fn owning_package(repo_root: &Path, path: &Path) -> Option<PathBuf> {
     }
 }
 
-/// Does this package's `sideEffects` field let the bundler drop a module whose
-/// only statement is a CSS import?
-///
-/// `false` is the flagship. A LIST also counts when it names only stylesheets:
-/// `mondaycom/vibe` lists `*.scss` / `*.css`, and the module that was dropped is
-/// a `.ts` file whose only statement is a CSS import — so the list was accurate
-/// and still wrong. A list naming any JS/TS glob makes no such promise.
+/// True when `package.json`'s `sideEffects` field allows Rollup to drop a
+/// JS/TS module whose only statement is a CSS import (`false`, or an array
+/// containing no JS/TS/Vue globs).
 pub(super) fn package_permits_dropping(pkg_dir: &Path) -> bool {
     let Ok(text) = std::fs::read_to_string(pkg_dir.join("package.json")) else {
         return false;
@@ -671,14 +618,11 @@ pub(super) fn package_permits_dropping(pkg_dir: &Path) -> bool {
                 })
                 .unwrap_or(false)
         }),
-        // Absent or `true`: the package makes no claim, so nothing is dropped
-        // on its account.
         _ => false,
     }
 }
 
-/// Side-effect-only stylesheet imports inside a package: `(importing file,
-/// relative specifier)`.
+/// Side-effect-only stylesheet imports inside a package: `(importing file, relative specifier)`.
 pub(super) fn css_only_imports(pkg_dir: &Path) -> Vec<(PathBuf, String)> {
     const MAX_FILES: usize = 4_000;
     const SOURCE_EXTS: &[&str] = &["ts", "tsx", "js", "jsx", "mjs", "cjs", "vue"];
@@ -725,11 +669,9 @@ pub(super) fn css_only_imports(pkg_dir: &Path) -> Vec<(PathBuf, String)> {
     out
 }
 
-/// Relative stylesheet specifiers imported purely for their side effects.
-///
-/// Only the bare `import '<path>'` form: a specifier with a binding
-/// (`import styles from './x.module.css'`) is never dropped, because something
-/// references it.
+/// Relative stylesheet specifiers in bare `import '<path>'` statements.
+/// Imports with bindings (`import styles from './x.module.css'`) are skipped
+/// because they are referenced and not dropped.
 pub(super) fn side_effect_css_specifiers(source: &str) -> Vec<String> {
     let code = js_lex::strip_comments_and_literals(source);
     let mut out: Vec<String> = Vec::new();
@@ -740,8 +682,7 @@ pub(super) fn side_effect_css_specifiers(source: &str) -> Vec<String> {
         if at > 0 && (code.as_bytes()[at - 1].is_ascii_alphanumeric() || code.as_bytes()[at - 1] == b'_') {
             continue;
         }
-        // Whatever follows must be the literal directly — anything else means a
-        // binding, a namespace, or a dynamic import.
+        // Only bare `import '<spec>'` has a quote immediately after `import`.
         let rest_start = from;
         let trimmed_len = source[rest_start..]
             .find(|c: char| !c.is_whitespace())
@@ -763,9 +704,7 @@ pub(super) fn side_effect_css_specifiers(source: &str) -> Vec<String> {
                 spec.rsplit('.').next(),
                 Some("css" | "scss" | "sass" | "less" | "styl" | "pcss" | "postcss")
             )
-            // A CSS-module import always has a binding, so a bare one here is a
-            // side-effect import of a module file — still dropped the same way,
-            // but its class names are hashed and would not match the output.
+            // Skip CSS modules: hashed class names do not match raw declarations.
             && !spec.contains(".module.")
         {
             out.push(spec.to_string());
@@ -977,12 +916,9 @@ pub(super) fn value_names_svg_file(value: &str) -> bool {
     })
 }
 
-/// Count SVG path-data literals in the JS: `"M12 2a10..."`, the shape every
-/// inline-SVG icon set is made of.
-///
-/// Returns a count rather than a boolean: three real bundles carry one or two
-/// path strings incidentally (a spinner, a chevron) while an icon set carries a
-/// thousand.
+/// Count SVG path-data literals (`"M..."`) in the JS bundle.
+/// Returns a count so incidental paths (a spinner or chevron) are distinguished
+/// from an inline-SVG icon set.
 pub(super) fn svg_path_literals(js: &[u8]) -> usize {
     match std::str::from_utf8(js) {
         Ok(text) => svg_path_literal_offsets(text).len(),
@@ -990,17 +926,13 @@ pub(super) fn svg_path_literals(js: &[u8]) -> usize {
     }
 }
 
-/// Byte offsets of every SVG path-data literal, ascending.
-///
-/// This is the one definition of what a path literal is. Both the count and
-/// the proximity hatch read it, so they cannot disagree about what they are
-/// measuring.
+/// Ascending byte offsets of SVG path-data literals in `text`.
 pub(super) fn svg_path_literal_offsets(text: &str) -> Vec<usize> {
     let bytes = text.as_bytes();
     let mut out: Vec<usize> = Vec::new();
     let mut from = 0usize;
-    // `"M` followed by a digit, a sign or a space is a moveto command opening a
-    // path. Anchoring on the quote is what keeps prose ("Media", "M3 Max") out.
+    // `"M` followed by a digit, sign, dot, or space marks a moveto command;
+    // the leading quote filters out prose like "Media" or "M3 Max".
     while let Some(rel) = text[from..].find("\"M") {
         let at = from + rel;
         from = at + 2;
@@ -1030,8 +962,6 @@ pub(super) fn icon_component_draws_its_own_glyphs(js: &[u8], icon_components: &[
     for name in icon_components {
         let binding = exported_binding(text, name).unwrap_or(name.as_str());
         for at in word_positions(text, binding) {
-            // `offsets` is ascending, so the first literal that is not too far
-            // before the anchor is the only one worth testing.
             let idx = offsets.partition_point(|p| p + ICON_GLYPH_PROXIMITY_BYTES < at);
             if let Some(p) = offsets.get(idx) {
                 if *p <= at.saturating_add(ICON_GLYPH_PROXIMITY_BYTES) {
@@ -1043,11 +973,8 @@ pub(super) fn icon_component_draws_its_own_glyphs(js: &[u8], icon_components: &[
     false
 }
 
-/// The local name an ESM export map binds to `name`, from `X as <name>`.
-///
-/// Returns `None` when the bundle exports the name unmangled (`export { NIcon }`,
-/// which is what naive-ui-admin does) or does not export it at all, in which
-/// case the caller searches for the public name itself.
+/// Local identifier bound to `name` in an ESM export map (`X as <name>`).
+/// Returns `None` if exported unmangled (`export { NIcon }`) or absent.
 pub(super) fn exported_binding<'a>(text: &'a str, name: &str) -> Option<&'a str> {
     let needle = format!(" as {name}");
     let bytes = text.as_bytes();
@@ -1055,11 +982,9 @@ pub(super) fn exported_binding<'a>(text: &'a str, name: &str) -> Option<&'a str>
     while let Some(rel) = text[from..].find(&needle) {
         let at = from + rel;
         from = at + needle.len();
-        // `as IconButton` is not `as Icon`.
         if bytes.get(from).is_some_and(|b| is_ident_byte(*b)) {
             continue;
         }
-        // Walk back over the local name. Nothing else can precede ` as `.
         let mut start = at;
         while start > 0 && is_ident_byte(bytes[start - 1]) {
             start -= 1;
@@ -1091,8 +1016,6 @@ pub(super) fn word_positions(text: &str, ident: &str) -> Vec<usize> {
     out
 }
 
-/// A byte that can appear inside a JS identifier: the word boundary every
-/// scan in this module walks to.
 pub(super) fn is_ident_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$')
 }
@@ -1109,16 +1032,13 @@ pub(super) fn is_ident_byte(b: u8) -> bool {
 pub(super) fn external_default_imports(js: &[u8]) -> Vec<&'static str> {
     const IMPORT_HEADER_SCAN_BYTES: usize = 65_536;
 
-    /// Bytes that can legally appear in an import clause, i.e. between the
-    /// `import` keyword and the `from`. Everything else (`.`, `(`, `)`, `;`,
-    /// `/`, `:`, quotes, operators) terminates the backwards walk.
+    /// Bytes that can legally appear in an import clause between `import` and `from`.
     fn allowed_clause_byte(b: u8) -> bool {
         b.is_ascii_alphanumeric()
             || matches!(b, b'_' | b'$' | b',' | b'{' | b'}' | b'*' | b' ' | b'\t' | b'\r' | b'\n')
     }
 
-    /// True when the clause binds a default, i.e. carries a bare identifier
-    /// outside the braces. `{ a, b }` and `* as ns` do not.
+    /// True when the clause carries a bare identifier outside `{ ... }` (not `* as ns`).
     fn has_default_binding(clause: &[u8]) -> bool {
         let mut flat: Vec<u8> = Vec::with_capacity(clause.len());
         let mut depth = 0usize;
@@ -1156,8 +1076,6 @@ pub(super) fn external_default_imports(js: &[u8]) -> Vec<&'static str> {
 
     for spec in externals_without_default_export() {
         'spec: for quote in [b'"', b'\''] {
-            // Quote-anchored on both sides, so `vue-router` and `my-vue` never
-            // match `vue`.
             let mut needle: Vec<u8> = Vec::with_capacity(spec.len() + 2);
             needle.push(quote);
             needle.extend_from_slice(spec.as_bytes());
@@ -1167,22 +1085,17 @@ pub(super) fn external_default_imports(js: &[u8]) -> Vec<&'static str> {
             while let Some(i) = find_from(window, &needle, at) {
                 at = i + 1;
 
-                // Walk back over whitespace to what precedes the specifier.
                 let mut k = i;
                 while k > 0 && window[k - 1].is_ascii_whitespace() { k -= 1; }
-                // Must be a word-bounded `from`, which rejects
-                // `import "vue"`, `import("vue")` and `x.import`.
+                // Require word-bounded `from` to reject `import "vue"` and `import("vue")`.
                 if k < 4 || &window[k - 4..k] != b"from" { continue; }
                 if k >= 5 && is_ident_byte(window[k - 5]) { continue; }
 
-                // Walk back across the clause. Self-bounding.
                 let mut p = k - 4;
                 while p > 0 && allowed_clause_byte(window[p - 1]) { p -= 1; }
                 let region = &window[p..k - 4];
 
-                // Rightmost word-bounded `import` in the region. Absent for
-                // `export * from` / `export { x } from`, whose walk stopped at
-                // the preceding statement's `;`.
+                // Find the rightmost word-bounded `import` in the clause region.
                 let mut idx = None;
                 let mut s = 0usize;
                 while let Some(j) = find_from(region, b"import", s) {
@@ -1204,15 +1117,11 @@ pub(super) fn external_default_imports(js: &[u8]) -> Vec<&'static str> {
     hits
 }
 
-/// `external_default_imports` as a `BuildWarning`. One warning listing every
-/// specifier, so the code appears at most once in `_status.md`.
-///
-/// Public for `cargo run -p statecraft-sync-core --example
-/// scan_bundle_warnings`, same reason `scan_css_warnings` is.
+/// Emit a single `BuildWarning` listing all detected external default imports.
+/// Public for the `scan_bundle_warnings` example.
 pub fn scan_external_default_imports(js: &[u8], overridden: &[String]) -> Option<BuildWarning> {
-    // `EXTERNALS_WITHOUT_DEFAULT_EXPORT` describes the host's pinned URL, not
-    // the npm package — skip specifiers re-pinned via `peers:` to match the
-    // bundle-load check.
+    // `EXTERNALS_WITHOUT_DEFAULT_EXPORT` describes the host's pinned URL; skip
+    // specifiers overridden via `peers:`.
     let hits: Vec<&'static str> = external_default_imports(js)
         .into_iter()
         .filter(|spec| !overridden.iter().any(|o| o == spec))
@@ -1261,8 +1170,6 @@ pub(super) fn regex_escape(literal: &str) -> String {
 /// (`build.copyPublicDir: false`) so large static trees aren't uploaded as
 /// bundle assets. Uses `fs::metadata` only, capped at `WALK_CAP` entries.
 pub(super) fn scan_skipped_public_dir(repo_root: &Path) -> Option<BuildWarning> {
-    /// Enough to size any real `public/` tree; anything larger is reported as
-    /// "at least".
     const WALK_CAP: usize = 20_000;
 
     let dir = repo_root.join("public");
@@ -1326,22 +1233,15 @@ pub(super) fn scan_skipped_public_dir(repo_root: &Path) -> Option<BuildWarning> 
 /// Uses a ratio rather than a raw count because runtime theme providers and
 /// layout primitives legitimately inject custom properties at runtime (e.g.
 /// `--p-*`, `--radix-*`). References with fallbacks (`var(--x, 1rem)`) are
-/// excluded from the numerator since they are intentional optional hooks.
+/// excluded from the numerator since they are optional hooks.
 pub(super) fn scan_undefined_custom_properties(css: &[u8]) -> Option<BuildWarning> {
     let text = std::str::from_utf8(css).ok()?;
     let declared = collect_declared_custom_properties(text);
-    // The two halves of the ratio use different sets. The denominator is every
-    // property the stylesheet reads at all, since that is the surface being
-    // asked about. The numerator counts only those read without a fallback,
-    // since `var(--x, 1rem)` cannot render anything invisible. Dividing by the
-    // no-fallback set instead put baserow's healthy build at 54%, the same
-    // score as its broken one.
+    // Denominator is all referenced custom properties; numerator is only those
+    // read without a fallback (`var(--x)`). Dividing by the no-fallback set
+    // inflates the ratio on stylesheets that mostly use fallbacks.
     let referenced = collect_referenced_custom_properties(text);
     let at_risk = collect_referenced_custom_properties_without_fallback(text);
-    // A ratio over one or two samples is meaningless: elk's 170-byte broken
-    // bundle referenced exactly one property and scored 100%. That build is
-    // worth reporting, but the class-coverage check has the evidence for it.
-    // Stay quiet until there is a surface to measure.
     if referenced.len() < UNDEFINED_CUSTOM_PROPERTY_MIN_REFS {
         return None;
     }
@@ -1355,9 +1255,6 @@ pub(super) fn scan_undefined_custom_properties(css: &[u8]) -> Option<BuildWarnin
     }
     undefined.sort_unstable();
     let pct = (undefined.len() * 100) / referenced.len();
-    // A third of the surface: above the 5–7% a runtime theme leaves behind and
-    // below vikunja's 62%. The gap is wide, so the exact value does not matter
-    // much.
     if pct < UNDEFINED_CUSTOM_PROPERTY_PCT_THRESHOLD {
         return None;
     }
@@ -1385,27 +1282,21 @@ pub(super) fn scan_undefined_custom_properties(css: &[u8]) -> Option<BuildWarnin
     ))
 }
 
-/// See [`scan_undefined_custom_properties`]. A third of the referenced surface.
-/// Measured: 5–7% on the healthy builds of five real repos (the residue a
-/// runtime theme provider leaves), 61% on vikunja's invisible button.
+/// Percentage threshold for [`scan_undefined_custom_properties`], above typical
+/// runtime theme residue (5-7%).
 pub(super) const UNDEFINED_CUSTOM_PROPERTY_PCT_THRESHOLD: usize = 33;
 
-/// Fewest referenced properties worth computing a ratio over.
+/// Minimum referenced custom properties required before computing a ratio.
 pub(super) const UNDEFINED_CUSTOM_PROPERTY_MIN_REFS: usize = 4;
 
-/// Every `--name` given a value in the stylesheet, i.e. appearing as a
-/// declaration property. Text-scanned rather than parsed: a custom property
-/// can hold anything, including unbalanced braces inside a string, and a real
-/// parser buys nothing a `--name` followed by `:` does not already give.
+/// Collect all `--name:` custom property declarations via lexical scan.
 pub(super) fn collect_declared_custom_properties(css: &str) -> std::collections::HashSet<String> {
     let mut out = std::collections::HashSet::new();
     let bytes = css.as_bytes();
     let mut i = 0;
     while let Some(rel) = css[i..].find("--") {
         let start = i + rel;
-        // A declaration's property is preceded by `{`, `;`, whitespace or the
-        // start of the file, never by an identifier character. That separates
-        // `--x:` from `var(--x)` and from `foo--x:`.
+        // Require a non-ident/non-`(` byte before `--` to exclude `var(--x)` and `foo--x:`.
         let ok_before = start == 0
             || !matches!(bytes[start - 1], b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'_' | b'(');
         let mut end = start + 2;
@@ -1415,7 +1306,6 @@ pub(super) fn collect_declared_custom_properties(css: &str) -> std::collections:
             end += 1;
         }
         if ok_before && end > start + 2 {
-            // Skip whitespace, then require a colon.
             let mut j = end;
             while j < bytes.len() && (bytes[j] as char).is_ascii_whitespace() {
                 j += 1;
@@ -1429,23 +1319,20 @@ pub(super) fn collect_declared_custom_properties(css: &str) -> std::collections:
     out
 }
 
-/// Every `--name` the stylesheet reads through `var()`, fallback or not. The
-/// denominator: the size of the custom-property surface this stylesheet
-/// depends on.
+/// All `--name` properties referenced via `var()`, with or without a fallback.
 pub(super) fn collect_referenced_custom_properties(css: &str) -> std::collections::HashSet<String> {
     collect_var_refs(css, false)
 }
 
-/// Every `--name` read through `var()` with no fallback: the ones that
-/// render nothing when undeclared. The numerator.
+/// All `--name` properties referenced via `var()` with no fallback.
 pub(super) fn collect_referenced_custom_properties_without_fallback(
     css: &str,
 ) -> std::collections::HashSet<String> {
     collect_var_refs(css, true)
 }
 
-/// Shared walk. `require_no_fallback` keeps only `var(--x)` and drops
-/// `var(--x, …)`.
+/// Collect `var(--name)` references; when `require_no_fallback` is true, skip
+/// references with a fallback (`var(--name, ...)`).
 pub(super) fn collect_var_refs(css: &str, require_no_fallback: bool) -> std::collections::HashSet<String> {
     let mut out = std::collections::HashSet::new();
     let bytes = css.as_bytes();
@@ -1467,7 +1354,6 @@ pub(super) fn collect_var_refs(css: &str, require_no_fallback: bool) -> std::col
             while k < bytes.len() && (bytes[k] as char).is_ascii_whitespace() {
                 k += 1;
             }
-            // `var(--x, fallback)` is a deliberate optional hook, so skip it.
             let has_fallback = !(k < bytes.len() && bytes[k] == b')');
             if !(require_no_fallback && has_fallback) {
                 out.insert(css[name_start..j].to_string());
@@ -1494,8 +1380,6 @@ pub(super) fn scan_class_coverage(js: &[u8], css: &[u8]) -> Option<BuildWarning>
     let js = std::str::from_utf8(js).ok()?;
     let css = std::str::from_utf8(css).ok()?;
     let tokens = collect_applied_class_tokens(js);
-    // Below this there is nothing to measure: a handful of tokens is as
-    // easily a design system with no classes at all as a broken build.
     if tokens.len() < CLASS_COVERAGE_MIN_TOKENS {
         return None;
     }
@@ -1574,10 +1458,8 @@ pub fn debug_class_coverage(js: &[u8], css: &[u8]) -> (Vec<String>, Vec<String>)
     (defined, missing)
 }
 
-/// Class names a compiled bundle applies, harvested from `class:` / `class=` /
-/// `className:` string literals. Covers the shapes Vue's and React's compiled
-/// output actually emit (`class: "a b c"`, `class: ["a b", x]`,
-/// `class: u(["a b"])`) by taking the first string literal after the key.
+/// Harvest class names from `class:` / `class=` / `className:` string literals
+/// (covers `class: "a b"`, `class: ["a b", x]`, and Vue's `class: u(["a b"])`).
 pub(super) fn collect_applied_class_tokens(js: &str) -> std::collections::HashSet<String> {
     let mut out = std::collections::HashSet::new();
     for key in ["class", "className"] {
@@ -1585,8 +1467,7 @@ pub(super) fn collect_applied_class_tokens(js: &str) -> std::collections::HashSe
         while let Some(rel) = js[i..].find(key) {
             let at = i + rel;
             i = at + key.len();
-            // Must be a whole word: `class` in `classList` is not a class
-            // attribute, and neither is the tail of `myclass`.
+            // Whole-word match to exclude `classList`, `myclass`, etc.
             let before_ok = at == 0
                 || !matches!(js.as_bytes()[at - 1],
                     b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'_' | b'$');
@@ -1594,14 +1475,11 @@ pub(super) fn collect_applied_class_tokens(js: &str) -> std::collections::HashSe
                 continue;
             }
             let rest = &js[i..];
-            // Only `:` or `=` follows the key of a class binding.
             let after = rest.trim_start();
             if !(after.starts_with(':') || after.starts_with('=')) {
                 continue;
             }
-            // Use a short window to decide if the value is a literal, then a
-            // longer window for the class list itself so long utility strings
-            // aren't truncated before their closing quote.
+            // Short window to verify literal shape, then longer window for the class list.
             let decide = &rest[..floor_char_boundary(rest, CLASS_LITERAL_WINDOW)];
             let Some(q) = literal_class_value_start(decide) else {
                 continue;
@@ -1626,7 +1504,6 @@ pub(super) fn collect_applied_class_tokens(js: &str) -> std::collections::HashSe
 /// by `[` (keeping Vue's `u(["a b"])` while rejecting helper calls/regexes/objects).
 pub(super) fn literal_class_value_start(window: &str) -> Option<usize> {
     let b = window.as_bytes();
-    // Step over the `:` / `=` itself.
     let mut i = 0;
     while i < b.len() && (b[i] as char).is_ascii_whitespace() {
         i += 1;
@@ -1639,11 +1516,8 @@ pub(super) fn literal_class_value_start(window: &str) -> Option<usize> {
             c if (c as char).is_ascii_whitespace() => i += 1,
             b'[' => i += 1,
             b'"' => return Some(i),
-            // A call is allowed only when it opens an array. Vue wraps a real
-            // class list in `normalizeClass`, minified to `u([…])`, so the
-            // identifier has to be stepped over, but `cx("root")`, whose call
-            // opens a string, must not be, and neither must `j(t.cx("icon"))`,
-            // whose call opens another call.
+            // Allow wrapper calls only when followed by `[` (Vue's minified
+            // `normalizeClass` emits `u([...])`); reject `cx("root")` and nested calls.
             c if c.is_ascii_alphabetic() || c == b'_' || c == b'$' => {
                 let mut j = i;
                 while j < b.len()
@@ -1671,18 +1545,13 @@ pub(super) fn literal_class_value_start(window: &str) -> Option<usize> {
     None
 }
 
-/// How far past a `class:` key to look while deciding whether its value is a
-/// string literal at all. Only scaffolding lives in here: `: ["`, `: u(["`.
+/// Lookahead window past a `class:` key to detect literal vs computed values.
 pub(super) const CLASS_LITERAL_WINDOW: usize = 64;
 
-/// Longest class-attribute string we will read once we know it is a literal.
-/// A real class list runs long: elk's checkboxes carry 78 characters of
-/// utilities, and a Tailwind component with responsive variants goes further.
+/// Maximum class-attribute string length scanned after confirming a literal.
 pub(super) const CLASS_LITERAL_MAX_LEN: usize = 1024;
 
-/// Largest index `<= i` that is a `char` boundary in `s`, so slicing a
-/// minified bundle at a fixed offset cannot panic mid-character. Bundles carry
-/// plenty of non-ASCII: elk ships emoji shortcodes and CJK strings.
+/// Largest index `<= i` that lies on a UTF-8 `char` boundary in `s`.
 pub(super) fn floor_char_boundary(s: &str, i: usize) -> usize {
     let mut i = i.min(s.len());
     while i > 0 && !s.is_char_boundary(i) {

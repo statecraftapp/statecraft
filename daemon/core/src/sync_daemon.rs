@@ -179,13 +179,6 @@ struct Inner {
     startup: daemon_status::StartupPhase,
     /// Most recent `reconcile_projects` error, or `None` when healthy.
     projects_error: Option<String>,
-    /// Projects whose engine failed to start, keyed by project id, with the
-    /// backoff that governs when to try again. An entry is removed the moment
-    /// that project's engine starts.
-    ///
-    /// Without this, `added_projects` cannot tell "already syncing" from
-    /// "recorded as current but has no engine", and the second case is never
-    /// retried.
     /// Projects whose folder is gone, and when that was first seen.
     missing_folders: HashMap<String, Instant>,
     /// The ID of the set of deletes that is being sent, by workspace. It stays
@@ -193,32 +186,20 @@ struct Inner {
     delete_batches: HashMap<String, String>,
     /// Projects in Trash whose files could not be removed, and when to try again.
     removal_failures: HashMap<String, EngineFailure>,
+    /// Projects whose engine failed to start, keyed by project id, with backoff
+    /// state. Removed once the project's engine starts.
     engine_failures: HashMap<String, EngineFailure>,
-    /// Epoch-millis timestamp of the most recent successful sync —
-    /// either the background discovery loop's `reconcile_projects` or
-    /// a user-triggered `sync_now`. `None` before the first reconcile.
-    /// Drives the "Last synced X ago" tooltip on the Synced badge.
+    /// Epoch-millis timestamp of the most recent successful sync (`reconcile_projects`
+    /// or `sync_now`). `None` before the first reconcile.
     last_sync_at_ms: Option<f64>,
-    /// How many times the supervisor has (re)started the root watcher this
-    /// session. Reported in status: a climbing count is the signature of a
-    /// watcher that keeps dying, which is a different problem from one that
-    /// died once.
+    /// Number of times the supervisor has restarted the root watcher this session.
     watcher_restarts: u64,
-    /// Last watcher health reported to `on_health_change`, so the hook fires
-    /// on a change rather than on every discovery tick.
+    /// Last watcher health reported to `on_health_change` (emits on transitions only).
     last_health: Option<WatcherStatus>,
-    /// Bumped by every `set_folder` / `stop_all`. `reconcile_projects_inner`
-    /// snapshots it alongside `folder` before its network round-trips and
-    /// aborts the merge if it changed. Otherwise a reconcile in flight across
-    /// a folder switch re-adds engines rooted at the folder it captured, which
-    /// is stale by the time it merges. Same shape as the existing
-    /// "logged out while we were fetching" abort, and fixes that race for the
-    /// UI's "Change sync folder" button too.
+    /// Incremented on `set_folder` and `stop_all`. `reconcile_projects_inner`
+    /// snapshots this before network calls and aborts the merge if it changed.
     folder_epoch: u64,
-    /// When the sync folder last changed. Backstops [`same_folder`]: if any
-    /// path-comparison bug ever slipped through, the discovery loop would
-    /// otherwise tear down and rebuild every engine on every discovery tick. A floor
-    /// turns that from a wedged daemon into a slow one.
+    /// Timestamp of the last sync-folder change; enforces `MIN_FOLDER_SWITCH_INTERVAL`.
     last_folder_switch: Option<Instant>,
     /// Reusable HTTP client across discovery ticks (and cloned into newly
     /// started engines) so `reqwest::Client`'s connection pool and TLS session
@@ -236,19 +217,11 @@ struct Inner {
 }
 
 /// How long the root watcher may go without delivering any filesystem event
-/// before it's judged stalled.
-///
-/// Derived from the canary cadence rather than hardcoded: the liveness loop
-/// touches a dotfile every `CANARY_INTERVAL` and the callback bumps its clock
-/// on every delivery, including the canary's own, so a healthy watcher's age
-/// never exceeds roughly one interval. Three intervals leaves room for a slow
-/// tick without crying stall.
+/// before it is judged stalled (3x `CANARY_INTERVAL` to allow for a slow tick).
 const STALL_GRACE: Duration = Duration::from_secs(3 * CANARY_INTERVAL.as_secs());
 
-/// Read the watcher's health off `Inner`.
-///
-/// A watcher with no folder configured yet is not running but not degraded:
-/// there is nothing to watch, which is a normal state rather than a fault.
+/// Read the watcher's health off `Inner`. Returns non-degraded when no folder
+/// is configured yet.
 fn watcher_status(g: &Inner) -> WatcherStatus {
     let health = g.root_watcher.as_ref().map(|w| w.health());
     let configured = g.folder.is_some();
@@ -263,10 +236,8 @@ fn watcher_status(g: &Inner) -> WatcherStatus {
             panics: 0,
         };
     };
-    // `canary_failing` means we can't write to the sync root at all. Report
-    // that as its own condition rather than folding it into "degraded": the
-    // remedy is the user's (the folder moved or went read-only), and the
-    // supervisor deliberately does not restart on it.
+    // Report `canary_failing` separately from `degraded`: the sync root is
+    // missing or read-only, so the supervisor does not restart the watcher.
     let sync_root_missing = h.canary_failing;
     WatcherStatus {
         running: h.alive,
@@ -381,10 +352,7 @@ pub struct StatusSnapshot {
     /// as "Last synced X ago" on the Synced badge's tooltip; the 3-second
     /// `getStatus()` poll keeps it fresh without a dedicated event.
     pub last_sync_at_ms: Option<f64>,
-    /// Health of the single root file watcher. This was previously
-    /// unrepresented anywhere, so the tray reported "Synced — /path" with
-    /// equal confidence whether files were flowing or the watcher had been
-    /// dead for hours.
+    /// Health of the root file watcher.
     pub watcher: WatcherStatus,
 }
 
@@ -393,9 +361,7 @@ pub struct StatusSnapshot {
 pub struct WatcherStatus {
     /// A watcher exists and its liveness loop is running.
     pub running: bool,
-    /// The folder it is actually watching, not necessarily `folder`, which is
-    /// the folder it should be watching. A mismatch between the two was the
-    /// original bug.
+    /// The folder the watcher is currently watching (may differ from `folder` if stale).
     pub root: Option<String>,
     pub last_event_age_ms: Option<u64>,
     /// Not delivering events, or not running at all. Distinct from
@@ -405,8 +371,7 @@ pub struct WatcherStatus {
     /// restarting one would storm. The user has to fix it; retrying will not.
     pub sync_root_missing: bool,
     pub restarts: u64,
-    /// Panics contained in the watcher callback. Non-zero means a real file is
-    /// repeatedly exploding, worth reporting even while sync keeps working.
+    /// Panics contained in the watcher callback.
     pub panics: u64,
 }
 
@@ -618,9 +583,7 @@ impl SyncDaemon {
         g.ws_watchers.clear();
         g.projects.clear();
         g.workspaces.clear();
-        // Clear the retry backoffs too: a project that failed under the old
-        // session or sync folder must get a fresh, immediate attempt rather
-        // than sitting out a stale 15-minute wait against a different account.
+        // Clear retry backoffs so projects start fresh under the next session or folder.
         g.engine_failures.clear();
         g.removal_failures.clear();
         g.missing_folders.clear();
@@ -773,9 +736,7 @@ impl SyncDaemon {
         // error callout. `projects_error` mirrors the latest result.
         let mut g = self.inner.lock().await;
         g.projects_loaded = true;
-        // Terminal either way. A reconcile that failed is finished starting up;
-        // `projects_error` reports what went wrong, and leaving `startup`
-        // mid-flight would make a failure read as a hang.
+        // Always mark startup Ready; `projects_error` surfaces any reconcile failure.
         g.startup = daemon_status::StartupPhase::Ready;
         let error = result.as_ref().err().map(|e| format!("{e:#}"));
         // This runs every few seconds, so log a problem once, when it starts.
@@ -791,8 +752,7 @@ impl SyncDaemon {
             g.last_sync_at_ms = Some(now_epoch_ms());
         }
         drop(g);
-        // Readers in another process see the outcome now rather than on the
-        // next health tick.
+        // Flush heartbeat immediately for out-of-process readers.
         self.write_heartbeat().await;
         result
     }
@@ -801,10 +761,7 @@ impl SyncDaemon {
     /// projects, and force `pull_now` on all workspace engines concurrently.
     /// Individual workspace pull failures are logged without failing the call.
     pub async fn sync_now(&self) -> Result<()> {
-        // Make this a repair rather than only a refresh. When the menu is
-        // showing "Restart file watching" these two lines are the fix: adopt a
-        // folder change made from the CLI, and rebuild a watcher that has died
-        // or gone deaf. Both are no-ops when everything is healthy.
+        // Adopt any CLI folder change and restart a dead/stalled watcher (no-ops when healthy).
         self.follow_settings_folder(true).await;
         if let Some(folder) = self.folder().await {
             self.ensure_root_watcher(&folder).await;
@@ -812,10 +769,7 @@ impl SyncDaemon {
 
         self.reconcile_projects().await?;
 
-        // Snapshot the engine list under the lock, then release it before
-        // awaiting any per-engine pulls. pull_and_apply makes Backend
-        // round-trips and we don't want to hold the AppState lock across
-        // that.
+        // Snapshot engines under the lock, then release before network round-trips.
         let engines: Vec<Arc<WorkspaceSyncEngine>> = {
             let g = self.inner.lock().await;
             g.ws_engines.clone()
@@ -933,9 +887,7 @@ impl SyncDaemon {
                 .and_then(|(url, id)| (url == &auth.deployment_url).then(|| id.clone()));
             let ws_ids: HashSet<String> =
                 g.ws_engines.iter().map(|e| e.workspace_id.clone()).collect();
-            // The projects that actually have a running engine. Deliberately
-            // not `g.projects`, which is built from the fetched list whether or
-            // not the engine started; see `added_projects` below.
+            // Projects with a running engine (not `g.projects`, which includes failed starts).
             let engine_ids: HashSet<String> =
                 g.engines.iter().map(|e| e.project_id.clone()).collect();
             (
@@ -1087,7 +1039,7 @@ impl SyncDaemon {
             .map(|(id, _, _)| id.clone())
             .collect();
 
-        // Filter against live engines rather than `current_statuses` (which
+        // Filter against live engines instead of `current_statuses` (which
         // includes projects whose start failed) so failed starts are retried
         // once their backoff expires. Retrying is safe because folder claims
         // are seeded only from live engines.
@@ -1096,8 +1048,7 @@ impl SyncDaemon {
             .iter()
             .filter(|p| !engine_project_ids.contains(&p.id))
             .filter(|p| {
-                // Back off a project that keeps failing rather than re-running
-                // several Backend round trips for it every 8 seconds.
+                // Skip projects still in retry backoff.
                 engine_failures
                     .get(&p.id)
                     .is_none_or(|f| now >= f.retry_after)
@@ -1388,9 +1339,7 @@ impl SyncDaemon {
                 None => break,
             }
             started += 1;
-            // Cheap and worth it: the heartbeat is written on its own loop, so
-            // without a counter to read it would report "starting up" without
-            // saying whether that means ten seconds or ten minutes.
+            // Update startup progress for out-of-process heartbeat readers.
             self.inner.lock().await.startup = daemon_status::StartupPhase::Watching {
                 done: started.min(total_to_start),
                 total: total_to_start,
@@ -1533,17 +1482,9 @@ impl SyncDaemon {
             .cloned()
             .collect();
 
-        // The framework comes off the fetched row, not the folder's own
-        // `project.json`. A workspace holds both React and Vue projects, so it
-        // has to be per-project — but reading the file here is wrong, because
-        // this runs in the same reconcile pass that started the project's
-        // `SyncEngine`, and `start` only does `create_dir_all`: `project.json`
-        // is written later, on the disk loop. So a newly-created project reads
-        // as `read_project_framework`'s `"react"` default, and this is the only
-        // pass that would ever regenerate the doc (`ws_needing_regen` is keyed
-        // on project-set membership), which left every new Vue project marked
-        // React in AGENTS.md permanently — the exact failure the marker exists
-        // to prevent.
+        // Use `framework` from the fetched row instead of `project.json`: this
+        // runs before the disk loop writes `project.json` for newly-started
+        // projects, and `ws_needing_regen` only triggers on membership changes.
         let all_project_folders: HashMap<String, PathBuf> = {
             let g = self.inner.lock().await;
             g.engines.iter().map(|e| (e.project_id.clone(), e.project_folder.clone())).collect()
@@ -1920,15 +1861,11 @@ mod tests {
         assert!(same_folder(Some(&dir), &dir));
     }
 
-    /// The case that would wedge the discovery loop: on macOS `/tmp` is a
-    /// symlink to `/private/tmp`, so the CLI (which canonicalises before
-    /// writing settings.json) and a hand-edit can spell one directory two
-    /// ways. Comparing them literally restarts every engine on every discovery tick.
     #[test]
     fn same_folder_resolves_symlinked_spellings() {
         let a = PathBuf::from("/tmp");
         let Ok(b) = a.canonicalize() else {
-            return; // platform without /tmp — nothing to assert
+            return; // platform without /tmp
         };
         if a == b {
             return; // platform where /tmp isn't a symlink
@@ -1937,7 +1874,6 @@ mod tests {
         assert!(same_folder(Some(&b), &a));
     }
 
-    /// A trailing slash is the same directory.
     #[test]
     fn same_folder_ignores_a_trailing_slash() {
         let dir = std::env::temp_dir();
@@ -1945,8 +1881,6 @@ mod tests {
         assert!(same_folder(Some(&dir), &with_slash));
     }
 
-    /// Genuinely different folders must still compare unequal, or the tray
-    /// would never adopt a CLI folder change at all.
     #[test]
     fn same_folder_detects_a_real_change() {
         let a = std::env::temp_dir();
@@ -1954,8 +1888,6 @@ mod tests {
         assert!(!same_folder(Some(&a), &b));
     }
 
-    /// Neither side existing on disk must not collapse to "equal": a folder
-    /// the user has not created yet is still a real folder change.
     #[test]
     fn same_folder_compares_nonexistent_paths_literally() {
         let base = std::env::temp_dir().join("statecraft-nonexistent");
@@ -1965,9 +1897,6 @@ mod tests {
 
     #[test]
     fn first_engine_failure_retries_immediately() {
-        // A start failure is usually a transient blip (a network hiccup during
-        // `pull_and_apply`), so the first retry must not be delayed. It should
-        // land on the very next discovery tick.
         let f = EngineFailure::next(None);
         assert_eq!(f.attempts, 1);
         assert!(f.retry_after <= Instant::now());
@@ -1979,17 +1908,12 @@ mod tests {
         let b = EngineFailure::next(Some(&a));
         let c = EngineFailure::next(Some(&b));
         assert_eq!((b.attempts, c.attempts), (2, 3));
-        // Strictly increasing waits: a project that is genuinely broken must
-        // stop re-running several Backend round trips every 8 seconds.
         assert!(b.retry_after > a.retry_after);
         assert!(c.retry_after > b.retry_after);
     }
 
     #[test]
     fn backoff_saturates_instead_of_panicking() {
-        // Indexing `ENGINE_RETRY_BACKOFF` by attempt count must clamp: a
-        // long-broken project keeps failing indefinitely and must not panic on
-        // an out-of-range index.
         let mut f = EngineFailure::next(None);
         for _ in 0..50 {
             f = EngineFailure::next(Some(&f));

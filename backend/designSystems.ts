@@ -53,10 +53,7 @@ import {
 import { isLive } from './lib/liveProject';
 import { NOT_LIVE_SOURCE, SENT_MANIFEST_NOT_LIVE, yamlIsLiveSource } from './lib/liveSource';
 
-// Inverse of `slugify` for the cosmetic "display name" we stamp on a
-// CI-bootstrapped row when the manifest omits a top-level `name:`. Engineers
-// can rename the DS in the editor at any time; this just keeps the picker
-// from showing a literal "acme-ui" until they do.
+// Fallback display name for CI-bootstrapped rows when statecraft.yaml omits name:.
 function humaniseSlug(slug: string): string {
   const out = slug
     .split('-')
@@ -66,14 +63,8 @@ function humaniseSlug(slug: string): string {
   return out || slug;
 }
 
-// Bundle blob caps come from `bundleByteLimits()`. A team server's operator
-// sets them, with defaults of 30 MB of JS, 16 MB of CSS and 40 MB for all the
-// files of a code-split bundle together. Local mode has no byte caps. The
-// daemon reads the same caps through `bundleLimits` below before it uploads.
-//
-// The file-count cap, `BUNDLE_MAX_ASSET_COUNT`, is fixed in every mode. It
-// stops a build minting thousands of upload URLs and storage blobs, and keeps
-// the asset list (about 140 bytes per file) under Backend's 1 MB document limit.
+// Byte caps come from bundleByteLimits() (null in Local mode).
+// BUNDLE_MAX_ASSET_COUNT is fixed to keep the asset list under the 1 MB doc cap.
 
 /**
  * The bundle caps this server applies, so the daemon can refuse an oversized
@@ -90,9 +81,7 @@ export const bundleLimits = query({
   }),
 });
 
-// Optional multi-asset publish args, shared by `publishLiveBundle` (desktop)
-// and `publishLiveManifestViaToken` (CI). Absent on single-file publishes,
-// which keep rotating just `bundleStorageId` (+ optional CSS).
+// Optional multi-asset publish args for code-split / Web Worker bundles.
 /** The exports that come from an installed npm package (`schema.ts`). */
 const packageExportsArg = v.optional(v.array(v.object({ name: v.string(), package: v.string() })));
 
@@ -331,22 +320,11 @@ async function validateBundleBlobs(
   return { jsBytes: jsMeta.size, cssBytes };
 }
 
-// Both bundle blobs carry the JSDoc-style placeholder strings in the YAML the
-// importer produces (`bundle:<placeholder>` / `bundle-css:<placeholder>`). The
-// server rewrites them to the real storage ids after validating the uploads,
-// so a hostile client can't forge the association between a yaml and blobs
-// that belong to someone else's workspace.
+// Placeholders emitted by the importer, rewritten server-side to validated storage ids.
 const BUNDLE_JS_PLACEHOLDER = 'bundle:<placeholder>';
 const BUNDLE_CSS_PLACEHOLDER = 'bundle-css:<placeholder>';
 
-/**
- * Strip any `- bundle-css:<placeholder>` list item from the YAML. Called
- * when the bundle pipeline produced no CSS (pure CSS-in-JS designs,
- * styled-components / Emotion with no stylesheet imports in view). The
- * YAML builder emits the placeholder optimistically because it can't
- * know in advance whether Vite will emit a `bundle.css`; this cleanup
- * runs server-side so orphan placeholders never reach the resolver.
- */
+/** Remove `- bundle-css:<placeholder>` lines when a build produces no CSS. */
 function stripCssPlaceholder(yaml: string): string {
   return yaml
     .split('\n')
@@ -354,11 +332,7 @@ function stripCssPlaceholder(yaml: string): string {
     .join('\n');
 }
 
-/**
- * Everything about a design system apart from its YAML bodies. Shared by
- * `listSlimForWorkspace` (which returns exactly this) and `listForWorkspace`
- * (which adds the bodies on top for the daemon).
- */
+/** Design system metadata without YAML bodies (used by `listSlimForWorkspace` and `listForWorkspace`). */
 function slimRow(
   r: Doc<'designSystems'>,
   viewerFailure: Doc<'memberBuildFailures'> | null,
@@ -378,37 +352,25 @@ function slimRow(
     name: r.name,
     slug: r.slug,
     updatedAt: r.updatedAt,
-    // These change when a running dev server starts or stops, so the editor
-    // re-sends the design system to the canvas. The first is the team
-    // server's, the second the caller's own desktop app's.
+    // Updated when a dev server starts/stops so the editor refreshes the canvas.
     devServerStartedAtMs:
       hostingOn && isRunningDevServer(r.devServer) ? r.devServer!.startedAtMs : undefined,
     personalDevServerStartedAtMs,
-    // Startup failure or live warnings from the dev server, for the settings page.
     devServerNotice: devServerNoticeFor(personalDevServers, r.devServer, hostingOn),
-    // Shown on the settings page next to "Update from repo".
     repoUpdate: r.repoUpdate,
     repoSourceFromManifest: r.repoSourceFromManifest ?? false,
     builtinKey: r.builtinKey,
-    // Provenance for the new-project DS picker: distinguishes installed
-    // gallery clones from user imports of the same name.
+    // Distinguishes installed gallery clones from user imports.
     installedFromBuiltinKey: r.installedFromBuiltinKey,
     status: r.status && cleanStatus(r.status),
-    // The failed build the YAML and design system pages show to the caller,
-    // or null. Only the title and time: the detail is on the "On this Mac"
-    // row of the computer that ran the build. See `sharedBuildFailure`.
+    // Title and time only; details live on the machine that ran the build.
     buildFailure: sharedBuildFailure(r, viewerFailure, now),
     framework: r.framework ?? 'react',
-    // Editor reads these to decide whether to flip read-only and render
-    // the "Managed in <repo>/statecraft.yaml" banner.
     publishedBundle: r.publishedBundle,
     manifestSource: r.manifestSource,
     bundleExports: r.bundleExports,
     packageExports: r.packageExports,
-    // PR-review preview marker, set when this row is an ephemeral DS
-    // minted by `_mintEphemeralPublishTokenFromHttp` and claimed by a
-    // prReviewRuns row. Picker UIs hide rows where this is set; the
-    // editor's adapter resolution uses them to render preview projects.
+    // Set on ephemeral PR-review preview rows (hidden from pickers).
     prReviewRunId: r.prReviewRunId,
     // Component-editing preview marker for the editor's Live ⇄ Preview toggle.
     previewOfDesignSystemId: r.previewOfDesignSystemId,
@@ -431,12 +393,7 @@ async function memberFailuresFor(ctx: QueryCtx, userId: Id<'users'> | null) {
   return out;
 }
 
-/**
- * `row` with its `status` and `lastBuild` text cleaned. Text is cleaned when
- * it is written. This also cleans rows written before that, until
- * `_cleanStoredBuildText` has run on the deployment. The list queries clean
- * `status` the same way.
- */
+/** Clean `status` and `lastBuild` text on read for rows written before write-time cleaning. */
 function withCleanBuildText<T extends Pick<Doc<'designSystems'>, 'status' | 'lastBuild'>>(row: T): T {
   return {
     ...row,
@@ -457,9 +414,7 @@ function withCleanBuildText<T extends Pick<Doc<'designSystems'>, 'status' | 'las
 export const listSlimForWorkspace = query({
   args: { workspaceId: v.id('workspaces') },
   handler: async (ctx, { workspaceId }) => {
-    // Degrade to empty rather than throwing for non-members, so a mid-session
-    // membership change doesn't surface as Bugsink noise. The route gate
-    // already renders <NoWorkspaceAccess />. See `hasMembership`.
+    // Degrade to empty for non-members (reactive query; route gate handles UI).
     if (!(await hasMembership(ctx, workspaceId))) return [];
     const rows = await ctx.db
       .query('designSystems')
@@ -515,26 +470,15 @@ export const listForWorkspace = query({
     return rows.map((r) => ({
       ...slimRow(r, failures.get(r._id) ?? null, now, personalByDs.get(r._id) ?? [], hostingOn),
       yaml: bodies.get(r._id)!.yaml,
-      // Full unstripped statecraft.yaml. The YAML view renders this for
-      // CI/desktop-managed rows so users see (and can copy) the same shape
-      // their repo has. Absent until the next publish for legacy rows; the
-      // editor falls back to `yaml`.
+      // Full unstripped statecraft.yaml for CI/desktop-managed rows (editor falls back to yaml).
       manifestYaml: bodies.get(r._id)!.manifestYaml,
-      // Present only on agent-imported rows. Editor reads it to surface a
-      // "Download config files (.zip)" button.
+      // Present only on agent-imported rows.
       generatedStatecraftYaml: bodies.get(r._id)!.generatedStatecraftYaml,
     }));
   },
 });
 
-/**
- * Lightweight meta listing for the sync daemon: returns just the
- * identity + updatedAt of each row in the workspace, without the full
- * `yaml` body. The daemon polls this cheaply, diffs `updatedAt` against
- * its local state, and then calls `getYamlByIds` only for rows that
- * changed. This keeps idle polls near-zero bandwidth instead
- * of re-downloading every yaml body every tick.
- */
+/** Lightweight workspace listing (no YAML bodies) for daemon delta polling via `getYamlByIds`. */
 export const listMetaForWorkspace = query({
   args: { workspaceId: v.id('workspaces') },
   handler: async (ctx, { workspaceId }) => {
@@ -558,12 +502,7 @@ export const listMetaForWorkspace = query({
   },
 });
 
-/**
- * A design system as the sync daemon reads it from `getYamlByIds`.
- * `packageExports` is here because a live build compares its own record of
- * npm components with it. Without it, every build would differ and publish
- * again.
- */
+/** Row shape for the sync daemon (includes `packageExports` so live builds don't re-publish unnecessarily). */
 export function daemonRow(row: Doc<'designSystems'>, yaml: string) {
   return {
     _id: row._id,
@@ -584,12 +523,7 @@ export function daemonRow(row: Doc<'designSystems'>, yaml: string) {
   };
 }
 
-/**
- * Batched body fetch for the sync daemon: returns full rows for a set
- * of design-system ids, with per-workspace membership enforcement. Paired
- * with `listMetaForWorkspace` to move from "full list every poll" to
- * "full list once, then only deltas".
- */
+/** Batched full-row fetch for the sync daemon, enforcing membership per workspace. */
 export const getYamlByIds = query({
   args: { ids: v.array(v.id('designSystems')) },
   handler: async (ctx, { ids }) => {
@@ -598,9 +532,7 @@ export const getYamlByIds = query({
     for (const id of ids) {
       const row = await ctx.db.get(id);
       if (!row) continue;
-      // Ephemeral PR-review DS rows are invisible to the sync daemon. They
-      // exist only inside one PR-review run's render path and must not land
-      // in the user's `_design-systems/` folder.
+      // Skip ephemeral PR-review rows so they never sync to _design-systems/.
       if (row.prReviewRunId !== undefined) continue;
       if (!checkedWorkspaces.has(row.workspaceId)) {
         await requireMembership(ctx, row.workspaceId);
@@ -612,12 +544,7 @@ export const getYamlByIds = query({
   },
 });
 
-/**
- * Batched YAML body fetch for the editor (companion to `listSlimForWorkspace`),
- * enforcing membership per distinct workspace. Kept separate from the daemon's
- * `getYamlByIds` (which omits `manifestYaml` and skips ephemerals per the
- * shipped-binary contract).
- */
+/** Batched YAML body fetch for the editor (companion to `listSlimForWorkspace`). */
 export const getBodiesByIds = query({
   args: { ids: v.array(v.id('designSystems')) },
   handler: async (ctx, { ids }) => {
@@ -704,8 +631,6 @@ export const connectRepoSource = mutation({
     if (ds!.workspaceId !== workspaceId) {
       throwAppError('FORBIDDEN_MEMBERSHIP', { resource: 'design-system' });
     }
-    // A built-in's components live in Statecraft rather than in any repo, so
-    // connecting one could only produce a handoff that edits files nobody owns.
     if (ds!.builtinKey) {
       throwAppError('PRECONDITION', {
         resource: 'design-system',
@@ -732,22 +657,17 @@ export const connectRepoSource = mutation({
           message: 'Enter the repository as owner/name — for example statecraftapp/statecraft.',
         });
       }
-      // No GitHub App or token needed: a public repository is fetched without
-      // one. A private one fails the update that connecting starts, and the
-      // settings page shows why. Sending work back asks for access when needed.
+      // Public repos fetch anonymously; private repos fail the queued update with details on settings.
       await ctx.db.patch(designSystemId, {
         repoSource: { kind: 'github', repo: spec, ref: source.ref?.trim() || undefined },
         updatedAt: Date.now(),
       });
-      // The team server fetches the repo, publishes it and starts its dev
-      // server, so frames use the repo's own code from the start.
       await queueRepoUpdate(ctx, designSystemId, member.userId);
       return { kind: 'github' as const, repo: spec };
     }
 
     if (source.kind === 'git') {
-      // A stored credential is used when there is one. Without one the
-      // repository is fetched anonymously, as on the github arm.
+      // Uses stored credential if available, otherwise fetches anonymously.
       const resolved = await checkGitRepoSource(ctx, member.userId, source, 'design-system');
       await ctx.db.patch(designSystemId, {
         repoSource: {
@@ -896,9 +816,7 @@ export const update = mutation({
       }
     }
     if (yaml !== undefined) {
-      // Manifest-managed rows (`'ci'` or `'desktop'`) reject web YAML edits
-      // since `statecraft.yaml` is authoritative. Use "Duplicate this design
-      // system" to fork into a web-managed copy.
+      // Manifest-managed rows reject web YAML edits; use duplicateDesignSystem to fork.
       if (row.manifestSource === 'ci' || row.manifestSource === 'desktop') {
         const via =
           row.manifestSource === 'ci'
@@ -986,8 +904,7 @@ export const updateStatus = mutation({
     const role = await membershipRole(ctx, row.workspaceId);
     if (role !== 'owner' && role !== 'editor') return;
     if (row.status && row.status.checkedAt > status.checkedAt) return;
-    // Every member reads the status, so home folders and credentials are
-    // removed before it is stored.
+    // Strip home paths and credentials before storing shared status.
     await ctx.db.patch(designSystemId, { status: cleanStatus(status) });
   },
 });
@@ -1059,7 +976,6 @@ type BuildStateUpdate =
       };
     };
 
-/** What the build stopped before it finished reports. */
 const CANCELLED_ERROR = {
   title: 'The build stopped before it finished',
   detail: 'Statecraft quit while the build was running. It builds again the next time it starts.',
@@ -1089,16 +1005,12 @@ export function applyBuildStateUpdate(
         userId: writer.userId,
       };
     case 'phase': {
-      // Out-of-order: a stale `phase` arriving after `ok`/`failed` would
-      // resurrect the build. Drop it.
+      // Drop stale phase updates arriving after completion.
       if (!prev || prev.status !== 'building') return null;
       return { ...prev, phase: update.phase };
     }
     case 'ok':
-      // No prior `starting` (daemon restart, lost message): synthesise
-      // enough state so the row is still queryable rather than refusing.
-      // `error` is not carried over, since terminal-ok clears any prior
-      // failure.
+      // Synthesize state if starting was missed; terminal ok clears prior errors.
       return {
         attemptId: prev?.attemptId ?? crypto.randomUUID(),
         startedAtMs: prev?.startedAtMs ?? update.completedAtMs,
@@ -1218,8 +1130,6 @@ export const recordBuildState = mutation({
  * the published bundle if it reaches none.
  */
 async function devServersFor(ctx: QueryCtx, row: Doc<'designSystems'>, userId: Id<'users'>) {
-  // Every computer's record, newest first. The canvas uses the first one it
-  // can reach, so another computer's record is skipped.
   const personal = await ctx.db
     .query('personalDevServers')
     .withIndex('by_design_system_user', (q) => q.eq('designSystemId', row._id).eq('userId', userId))
@@ -1271,13 +1181,7 @@ export const setDevServer = mutation({
   },
 });
 
-/**
- * Token-authed sibling of `recordBuildState`. Plumbed now so the CI publish
- * path can wire it later without a schema migration. v1 of `statecraft
- * publish` doesn't call this, so CI-published rows have no `lastBuild` until
- * the CLI is upgraded to emit it (and the row's `lastBuild.publisherKind`
- * stays `'desktop'` from the prior daemon publish, if any).
- */
+/** Token-authed sibling of `recordBuildState` for CI publishes. */
 export const recordBuildStateViaToken = mutation({
   args: {
     token: v.string(),
@@ -1289,13 +1193,7 @@ export const recordBuildStateViaToken = mutation({
   },
 });
 
-/**
- * Slim polling target for `statecraft live status --wait`. Returns only the
- * fields the wait loop actually reads (`_id`, `lastBuild`, the
- * publishedAt/publisherKind slice of `publishedBundle`) so each poll moves
- * ~200 bytes instead of the full row + YAML body. Returns null when the
- * (workspace, slug) pair doesn't resolve; caller treats as exit code 3.
- */
+/** Slim polling target for `statecraft live status --wait`. Returns null if not found. */
 export const getMetaBySlug = query({
   args: { workspaceId: v.id('workspaces'), slug: v.string() },
   handler: async (ctx, { workspaceId, slug }) => {
@@ -1308,23 +1206,12 @@ export const getMetaBySlug = query({
       lastBuild: withCleanBuildText(row).lastBuild ?? null,
       publishedAt: row.publishedBundle?.publishedAt ?? null,
       publisherKind: row.publishedBundle?.publisherKind ?? null,
-      // Non-fatal findings from the last check, such as a stopped rebuild
-      // loop, for `statecraft design-system status`.
       warnings: (row.status && cleanStatus(row.status).warnings) ?? [],
     };
   },
 });
 
-/**
- * Cleans text stored before the server cleaned it on write: removes home
- * folders and URL credentials from every design system's `status` and
- * `lastBuild`. Works through the table one page at a time, and schedules the
- * next page until it reaches the end, so no single run reads too much. Safe
- * to run again: rows that are already clean are not written.
- *
- * The local stack and team server invoke this automatically on startup
- * (`scripts/local/stack.mjs`).
- */
+/** Paginated backfill to clean stored home paths and URL credentials in `status`/`lastBuild`. */
 export const _cleanStoredBuildText = internalMutation({
   args: {
     cursor: v.optional(v.union(v.string(), v.null())),
@@ -1370,8 +1257,7 @@ export const remove = mutation({
       .query('projects')
       .withIndex('by_workspace', (q) => q.eq('workspaceId', row.workspaceId))
       .collect();
-    // Exclude component projects from the "in use" check: they are pending edits
-    // to this DS and cascade-delete below.
+    // Exclude component-import projects; they are pending edits and cascade-delete below.
     const referencing = projects.filter(
       (p) => p.designSystemId === designSystemId && p.source !== 'component-import',
     );
@@ -1388,8 +1274,6 @@ export const remove = mutation({
       });
     }
 
-    // Cascade-delete the system's component projects so their yjs logs,
-    // snapshots, presence, and images do not leak.
     const componentProjects = projects.filter(
       (p) => p.designSystemId === designSystemId && p.source === 'component-import',
     );
@@ -1397,12 +1281,8 @@ export const remove = mutation({
       await deleteProjectCascade(ctx, p._id);
     }
 
-    // Cascade-delete component-editing preview rows so they are not stranded.
     await deletePreviewRowsFor(ctx, designSystemId);
-
-    // Cached palette screenshots are blobs only this row's shots can reach.
     await deleteShotsFor(ctx, designSystemId);
-
     await deleteDesignSystemBody(ctx, designSystemId);
     await deletePersonalDevServers(ctx, designSystemId);
     await deleteMemberBuildFailures(ctx, designSystemId);
@@ -1412,17 +1292,7 @@ export const remove = mutation({
   },
 });
 
-/**
- * Resolve the bundle blob URLs for a design system. Called by the frontend
- * resolver when it encounters `source.url: "bundle:<id>"`. The URL itself
- * is a signed Backend Storage URL that expires, so we fetch it per-load
- * rather than persisting a stale link in the YAML.
- *
- * Both fields are optional because tokens-only designs have no bundle, and
- * the CSS blob is optional even for component designs (a design can ship
- * JS-only if all styling comes from Tailwind/globalCss emitted at render
- * time).
- */
+/** Resolve signed bundle URLs (or `/api/ds-assets/` URLs for multi-asset bundles) and dev servers. */
 export const getBundleUrls = query({
   args: { designSystemId: v.id('designSystems') },
   handler: async (ctx, { designSystemId }) => {
@@ -1430,13 +1300,7 @@ export const getBundleUrls = query({
     if (!row) throwAppError('NOT_FOUND', { resource: 'design-system' });
     const { userId } = await requireMembership(ctx, row!.workspaceId);
     const devServers = await devServersFor(ctx, row!, userId);
-    // Multi-asset (code-split / Web Worker) bundle: the entry references the
-    // worker + split chunks by relative URL, so it can't be served from an
-    // opaque signed storage URL (siblings wouldn't resolve). Return the
-    // path-addressable `/api/ds-assets/<id>/<hash>/<path>` entry URL instead;
-    // `import.meta.url` inside the bundle then resolves siblings against the
-    // same base. Built server-side so the client never learns the dev/prod
-    // base divergence and the `{ js, css }` contract is unchanged.
+    // Multi-asset bundles use path-addressable /api/ds-assets/ URLs so relative worker/chunk imports resolve.
     if (row.bundleContentHash && row.bundleEntryPath) {
       const base = (
         process.env.DS_ASSET_BASE_URL ??
@@ -1468,15 +1332,7 @@ export const getBundleUrls = query({
   },
 });
 
-/**
- * Resolve one asset of a multi-asset bundle for the `/api/ds-assets/` HTTP
- * route. Internal-only: the route is the sole caller. The `contentHash` is the
- * capability, so access is gated on it matching the row's current
- * `bundleContentHash`, the same threat model as a signed storage URL (an
- * attacker can't enumerate other design systems' content and can never reach a
- * storage blob that isn't listed in this row's manifest). The storage id is
- * never returned to the client; the route streams the blob server-side.
- */
+/** Internal lookup for `/api/ds-assets/`; gates access on matching `bundleContentHash`. */
 export const lookupBundleAsset = internalQuery({
   args: {
     designSystemId: v.id('designSystems'),
@@ -1517,45 +1373,27 @@ async function generateBundleAssetUploadUrlsCore(
   return urls;
 }
 
-/**
- * Produce two presigned upload URLs, one for the JS bundle, one for the
- * optional CSS. The client (the live-source daemon / CLI publish) PUTs the
- * blobs directly to Backend Storage, then hands the returned `_storage` ids
- * to `updateBundle` / `publishLiveBundle`. Gated on editor membership so a
- * viewer cannot fill storage by generating unlimited URLs.
- */
+/** Mint presigned JS and CSS upload URLs for the daemon/CLI (editor-gated). */
 export const generateBundleUploadUrls = mutation({
   args: { workspaceId: v.id('workspaces') },
   handler: async (ctx, { workspaceId }) =>
     generateBundleUploadUrlsCore(ctx, { kind: 'desktop', workspaceId }),
 });
 
-/**
- * Mint `count` presigned upload URLs for a multi-asset (code-split / Web
- * Worker) bundle, one per emitted file. Sibling of `generateBundleUploadUrls`
- * for the code-split path; returns a plain `string[]` the daemon zips with its
- * dist/ tree. Same membership gate; `count` is bounded so a pathological build
- * cannot mint thousands of URLs.
- */
+/** Mint `count` presigned upload URLs for a multi-asset bundle (editor-gated). */
 export const generateBundleAssetUploadUrls = mutation({
   args: { workspaceId: v.id('workspaces'), count: v.number() },
   handler: async (ctx, { workspaceId, count }) =>
     generateBundleAssetUploadUrlsCore(ctx, count, { kind: 'desktop', workspaceId }),
 });
 
-/**
- * Replace an existing design system's bundle blobs in-place. Used by the
- * re-import action. Prior blobs are deleted patch-before-delete so a
- * mid-flight failure can't orphan both generations. Blob validation
- * (size + content type) mirrors `publishLiveBundle`.
- */
+/** Replace a design system's bundle blobs in-place (patch-before-delete). */
 export const updateBundle = mutation({
   args: {
     designSystemId: v.id('designSystems'),
     bundleStorageId: v.id('_storage'),
     bundleCssStorageId: v.optional(v.id('_storage')),
-    // Optional yaml refresh when the re-import regenerated the catalog too.
-    // If present we rewrite the bundle placeholders to the real storage ids.
+    // Optional yaml refresh; rewrites bundle placeholders to real storage ids.
     yaml: v.optional(v.string()),
   },
   handler: async (
@@ -1615,8 +1453,7 @@ export const updateBundle = mutation({
       await writeDesignSystemBody(ctx, designSystemId, { yaml: patch.yaml });
     }
 
-    // Patch-before-delete: the new blobs are live before the old ones
-    // disappear, so a concurrent render can never see a broken reference.
+    // Delete old blobs after patching so concurrent renders never see a missing blob.
     await deleteStorageBlobs(ctx, [priorJs, priorCss]);
   },
 });
@@ -1627,10 +1464,7 @@ const legacyBundlePublishArgs = {
   bundleCssStorageId: v.optional(v.id('_storage')),
   jsHash: v.string(),
   cssHash: v.optional(v.string()),
-  // Snapshot of the bundle's named exports. Pure metadata, surfaced
-  // in `_design-systems/<slug>.exports.txt` and the editor's
-  // available-exports hint. Optional so older clients that haven't
-  // upgraded to send it keep working; new clients always send it.
+  // Bundle named exports metadata (optional for older clients).
   bundleExports: v.optional(v.array(v.string())),
 };
 
@@ -1721,11 +1555,7 @@ async function publishBundleCore(
       });
     }
 
-    // CI-managed rows reject the legacy token mutations: once the engineer has
-    // ejected to a repo manifest and switched their CI to
-    // `publishLiveManifestViaToken`, an older binary running in parallel would
-    // otherwise rotate the bundle without rewriting the YAML and the row's
-    // manifest would diverge from the repo.
+    // Reject legacy token mutations on CI-managed rows so older binaries cannot rotate bundles without updating YAML.
     if (opts.rejectCiManaged && row.manifestSource === 'ci') {
       throwAppError('CONFLICT', {
         resource: 'design-system',
@@ -1757,11 +1587,7 @@ async function publishBundleCore(
   await ctx.db.patch(designSystemId, {
     bundleStorageId,
     bundleCssStorageId,
-    // For a multi-asset bundle `bundleBytes` carries the non-CSS total (entry
-    // + worker + chunks) and `bundleCssBytes` the CSS, so the two sum to the
-    // true on-disk size. `bundleAssets`/`bundleEntryPath`/`bundleContentHash`
-    // are set for multi-asset and cleared (undefined) for single-file so a DS
-    // that drops its worker reverts to one-file cleanly.
+    // For multi-asset bundles, bundleBytes excludes CSS; clear multi-asset fields on single-file publishes.
     bundleBytes: multi ? multi.totalBytes - (cssBytes ?? 0) : jsBytes,
     bundleCssBytes: cssBytes,
     ...(opts.supportsMultiAsset
@@ -1773,8 +1599,7 @@ async function publishBundleCore(
       : {}),
     bundleExports: bundleExports ?? row.bundleExports,
     ...(packageExports !== undefined ? { packageExports } : {}),
-    // Mirror the stripped manifest onto the row and flip to manifest-managed
-    // when the caller sends it. Absent → older daemon → leave untouched.
+    // Flip to manifest-managed when yaml is sent; omit for older daemons.
     ...(yaml !== undefined ? { manifestSource: actor.kind } : {}),
     ...(hasFrame !== undefined ? { hasFrame } : {}),
     publishedBundle: {
@@ -1789,14 +1614,12 @@ async function publishBundleCore(
     updatedAt: now,
   });
 
-  // `yaml` is absent when an older daemon publishes. Mirror the row's
-  // conditional exactly, or a legacy publish would blank the stored body.
+  // Only update body when yaml/manifestYaml was sent (older daemons omit both).
   if (yaml !== undefined || manifestYaml !== undefined) {
     await writeDesignSystemBody(ctx, designSystemId, { yaml, manifestYaml });
   }
 
-  // Patch-before-delete: the new blobs are live before the old ones
-  // disappear, so a concurrent render can never see a broken reference.
+  // Delete old blobs after patching so concurrent renders never see a missing blob.
   await deleteStorageBlobs(ctx, [priorJs, priorCss, ...priorAssetIds]);
 }
 
@@ -1840,8 +1663,7 @@ async function updateManifestCore(
   }
 
   if (opts.skipIfUnchanged) {
-    // Idempotence guard: nothing to do when the row already matches what we'd
-    // write, avoiding `updatedAt` churn on repeated no-op rebuilds.
+    // Skip patching if nothing changed to avoid updatedAt churn.
     const exportsUnchanged =
       params.bundleExports === undefined ||
       JSON.stringify(params.bundleExports) === JSON.stringify(row.bundleExports ?? []);
@@ -1894,13 +1716,8 @@ export const publishLocalBundle = mutation({
 });
 
 /**
- * Token-authed sibling of `generateBundleUploadUrls`. CI publishers don't have
- * a Backend Auth session; they present a `workspaceApiTokens` bearer token,
- * which resolves to the token creator's userId. The presigned URLs and
- * downstream `publishLocalBundleViaToken` mutation use that resolved userId
- * for membership checks, so a leaked token can only publish to design systems
- * in its own workspace and stops working when its creator leaves the
- * workspace.
+ * Token-authed sibling of `generateBundleUploadUrls` for CI.
+ * Membership is checked against the token creator's userId.
  */
 export const generateBundleUploadUrlsViaToken = mutation({
   args: { token: v.string() },
@@ -1942,17 +1759,13 @@ export const publishLocalBundleViaToken = mutation({
 export const publishLiveBundle = mutation({
   args: {
     ...legacyBundlePublishArgs,
-    // Stripped manifest YAML mirrored from `statecraft.yaml`; when present,
-    // overwrites `yaml` and flips `manifestSource` to `'desktop'` (read-only).
+    // Stripped manifest YAML; when present, overwrites yaml and sets manifestSource = 'desktop'.
     yaml: v.optional(v.string()),
-    // Full unstripped `statecraft.yaml` for the in-app YAML view. Optional
-    // for back-compat; daemon binaries pre-dating the field skip it.
+    // Full unstripped statecraft.yaml for the in-app YAML view (optional for older daemons).
     manifestYaml: v.optional(v.string()),
-    // Whether the manifest declares a frame wrapper (path or inline source).
-    // Stamped so row-only consumers (journey import) know the canvas already
-    // supplies global theme context. Absent → leave the column untouched.
+    // Whether the manifest declares a frame wrapper; omit to leave unchanged.
     hasFrame: v.optional(v.boolean()),
-    // Absent from an older daemon, which leaves the column untouched.
+    // Absent from older daemons (leaves column untouched).
     packageExports: packageExportsArg,
     ...multiAssetPublishArgs,
   },
@@ -1974,20 +1787,12 @@ export const pushLiveManifest = mutation({
   args: {
     designSystemId: v.id('designSystems'),
     yaml: v.string(),
-    // Full unstripped `statecraft.yaml` for the in-app YAML view. Optional
-    // for back-compat with older CLI binaries; the row falls back to `yaml`
-    // when absent.
+    // Full unstripped statecraft.yaml (optional for older CLIs).
     manifestYaml: v.optional(v.string()),
-    // Always sent so the row's scope-vs-export diff reflects the current
-    // build rather than carrying a stale list; mirrors `publishLiveBundle`.
     bundleExports: v.optional(v.array(v.string())),
-    // Manifest frame flag (path or inline source). Stamped here too so a
-    // no-op rebuild that adds or removes a frame still updates the column.
-    // A frame change leaves the bundle bytes (and stripped row YAML)
-    // identical, so this is the only signal that it changed.
+    // Frame flag (stamped here because adding/removing a frame may not change bundle bytes).
     hasFrame: v.optional(v.boolean()),
-    // Repo-relative manifest path (used by component-editing preview builds).
-    // Optional; absent must never overwrite a known value.
+    // Repo-relative manifest path; omit to leave unchanged.
     manifestPath: v.optional(v.string()),
   },
   handler: async (ctx, args) =>
@@ -1998,23 +1803,12 @@ export const pushLiveManifest = mutation({
 });
 
 /**
- * `publishLocalBundleViaToken` under its post-rename name. Behaviour is
- * identical: same args, same token resolution, same workspace match, same
- * builtin / non-live / blob-cap / patch-before-delete guards, same
- * `publisherKind: 'ci'` + `publisherTokenId` stamp.
- *
- * Why both names exist: see the rename plan. `publishLocalBundleViaToken`
- * stays as a back-compat entry point for the Linux CLI binary at
- * `statecraftapp/statecraft-cli` until the hard-cutover follow-up PR retires
- * it.
+ * Post-rename alias of `publishLocalBundleViaToken` for CI (kept alongside the
+ * legacy name for older CLI binaries).
  */
 export const publishLiveBundleViaToken = mutation({
   args: {
     token: v.string(),
-    // Optional export list; older CLI binaries don't send it. New
-    // binaries call `publishLiveManifestViaToken` instead, which always
-    // sends both the YAML and the exports together; this legacy entry
-    // point is kept only for back-compat.
     ...legacyBundlePublishArgs,
   },
   handler: async (ctx, { token, ...args }) =>
@@ -2036,18 +1830,16 @@ export const publishLiveManifestViaToken = mutation({
     token: v.string(),
     designSystemId: v.id('designSystems'),
     yaml: v.string(),
-    // Full unstripped `statecraft.yaml`. Optional for back-compat: older
-    // CLI binaries don't send it and the editor falls back to `yaml`.
+    // Full unstripped statecraft.yaml (optional for older CLIs).
     manifestYaml: v.optional(v.string()),
     bundleExports: v.array(v.string()),
-    // Absent from an older CLI, which leaves the column untouched.
+    // Absent from older CLIs (leaves column untouched).
     packageExports: packageExportsArg,
     bundleStorageId: v.id('_storage'),
     bundleCssStorageId: v.optional(v.id('_storage')),
     jsHash: v.string(),
     cssHash: v.optional(v.string()),
-    // Manifest frame flag, stamped so row-only consumers (journey import)
-    // know the canvas supplies global theme context. Mirrors the daemon path.
+    // Whether the manifest declares a frame wrapper.
     hasFrame: v.optional(v.boolean()),
     ...multiAssetPublishArgs,
   },
@@ -2071,16 +1863,13 @@ export const updateManifestViaToken = mutation({
     token: v.string(),
     designSystemId: v.id('designSystems'),
     yaml: v.string(),
-    // Full unstripped `statecraft.yaml`. Optional for back-compat; falls
-    // back to the existing column when absent.
+    // Full unstripped statecraft.yaml (optional for older CLIs).
     manifestYaml: v.optional(v.string()),
     bundleExports: v.array(v.string()),
     packageExports: packageExportsArg,
-    // Manifest frame flag, stamped so a frame add/remove on a hash-match
-    // (no bundle rotation) publish still propagates to row-only consumers.
+    // Frame flag (propagated on hash-match publishes).
     hasFrame: v.optional(v.boolean()),
-    // Repo-relative manifest path (see `pushLiveManifest`). Optional; absent
-    // must never clear a previously recorded path.
+    // Repo-relative manifest path; omit to leave unchanged.
     manifestPath: v.optional(v.string()),
   },
   handler: async (ctx, { token, ...args }) =>
@@ -2091,16 +1880,8 @@ export const updateManifestViaToken = mutation({
 });
 
 /**
- * Editor's "Duplicate this design system" escape hatch on the
- * read-only banner shown for CI-managed rows. Copies the row's YAML and
- * framework into a fresh row under the same workspace with a new name +
- * slug; never copies the bundle pointer (the duplicate has no bundle
- * until its own publish flow runs) or the `manifestSource` (the new
- * row is `'web'` so the editor can edit it).
- *
- * Lets engineers inspect or mutate a CI-published manifest's contents
- * without racing the deploy pipeline. The original CI-managed row stays
- * untouched.
+ * Fork a design system into a fresh web-managed row (copies YAML and framework only;
+ * omits bundle pointers, `manifestSource`, and published provenance).
  */
 export const duplicateDesignSystem = mutation({
   args: {
@@ -2123,9 +1904,7 @@ export const duplicateDesignSystem = mutation({
         message: `A design system named "${collision.name}" already exists in this workspace`,
       });
     }
-    // Read through the body table rather than `row.yaml`: for a migrated row
-    // the column is stale (or gone), and a duplicate carrying an empty manifest
-    // would look like a corrupt fork rather than a copy.
+    // Read YAML from the body table (row.yaml may be stale or absent on migrated rows).
     const body = await readDesignSystemBody(ctx, row);
     const _id = await ctx.db.insert('designSystems', {
       workspaceId: row.workspaceId,
@@ -2134,13 +1913,6 @@ export const duplicateDesignSystem = mutation({
       createdBy: member.userId,
       updatedAt: Date.now(),
       framework: row.framework ?? 'react',
-      // Intentionally absent: bundleStorageId, publishedBundle,
-      // manifestSource, bundleExports. The duplicate is a fresh,
-      // web-managed row with no bundle until the engineer publishes it.
-      //
-      // `manifestYaml` / `generatedStatecraftYaml` are deliberately not copied
-      // either: both describe a published provenance the duplicate doesn't
-      // have yet.
     });
     await writeDesignSystemBody(ctx, _id, { yaml: body.yaml });
     return { _id, slug: newSlug };
@@ -2158,9 +1930,7 @@ export const bootstrapDesignSystemForToken = mutation({
     token: v.string(),
     slug: v.string(),
     yaml: v.string(),
-    // Full unstripped `statecraft.yaml`. Optional for back-compat, and seeded
-    // on bootstrap so the row carries the full manifest from its very first
-    // moment, before the subsequent publish patch.
+    // Full unstripped statecraft.yaml (optional for older CLIs).
     manifestYaml: v.optional(v.string()),
     framework: v.union(v.literal('react'), v.literal('vue')),
     name: v.optional(v.string()),
@@ -2197,14 +1967,7 @@ export const bootstrapDesignSystemForToken = mutation({
       });
     }
 
-    // Collision-tolerant: `findBySlug` is workspace-scoped, so a hit means a
-    // same-workspace same-slug row exists, which is exactly what bootstrap
-    // intended to create. Happens when two CI runs race
-    // to first-publish a fresh slug, or a designer created the row in
-    // the editor between the CLI's resolve and bootstrap calls. The
-    // subsequent `publishLiveManifestViaToken` rotates the bundle on
-    // the existing row; framework mismatches (if any) get caught by the
-    // existing `FrameworkMismatch` check after the CLI re-resolves.
+    // Idempotent on same-workspace slug collisions (e.g. concurrent CI first-publishes).
     const collision = await findBySlug(ctx, resolved.workspaceId, slug);
     if (collision) {
       return { designSystemId: collision._id };
@@ -2254,25 +2017,15 @@ export const resolveDesignSystemForToken = query({
       designSystemId: ds._id,
       framework: ds.framework ?? 'react',
       publishedJsHash: ds.publishedBundle?.jsHash ?? null,
-      // Returned so the publisher's no-change check can compare the CSS
-      // hash too. A CSS-only rebuild (a Tailwind/token/postcss change
-      // with byte-identical JS) must still rotate the bundle, and comparing
-      // only `publishedJsHash` silently skipped those.
+      // Returned alongside publishedJsHash so CSS-only rebuilds still rotate the bundle.
       publishedCssHash: ds.publishedBundle?.cssHash ?? null,
     };
   },
 });
 
 /**
- * Best-effort cleanup the live build loop / CI publish calls when an
- * upload-then-mutation sequence fails between the blob upload and the
- * publish mutation. Deletes only storage ids under a workspace the caller
- * is a member of. This is not a general-purpose deletion surface.
- *
- * We deliberately don't cross-check that the ids aren't referenced from
- * any `designSystems` row: the importer never hands in an id that has
- * been adopted by a row (adoption happens inside the same mutation as
- * row insert), so this is always safe for the importer's own orphans.
+ * Best-effort cleanup for orphaned storage uploads when a publish fails between
+ * upload and mutation. Editor-gated; callers only pass freshly uploaded orphan ids.
  */
 export const deleteStorageIds = mutation({
   args: {

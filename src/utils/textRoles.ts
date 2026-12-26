@@ -12,11 +12,8 @@ export type TextRole =
     | 'p' | 'small' | 'label' | 'blockquote' | 'span';
 
 export interface TextRoleDef {
-    /** Stable role key (also the HTML tag). */
     role: TextRole;
-    /** The HTML element this role renders as. */
     tag: string;
-    /** Designer-facing label shown in the role switcher. */
     label: string;
 }
 
@@ -34,41 +31,32 @@ export const TEXT_ROLES: readonly TextRoleDef[] = [
     { role: 'span', tag: 'span', label: 'Inline' },
 ];
 
-/** Every HTML tag that counts as "text" for the role switcher. */
 export const TEXT_TAGS: ReadonlySet<string> = new Set(TEXT_ROLES.map(r => r.tag));
 
-/** True when `tagName` is a plain-HTML text element the role switcher applies to. */
 export const isTextTag = (tagName: string): boolean => TEXT_TAGS.has(tagName);
 
-/** Look up the role label for a tag (falls back to the tag itself). */
 export const roleLabelForTag = (tagName: string): string =>
     TEXT_ROLES.find(r => r.tag === tagName)?.label ?? tagName;
 
 /**
- * One option in the Text tool's style dropdown + the inspector's text-style
- * switcher. Either a design-system-declared style (from `typography:`) or, when
- * none are declared, a plain-HTML role (Heading 1, Paragraph, …).
+ * Option in the Text tool dropdown and inspector text-style switcher: either a
+ * declared `typography:` style or a plain-HTML role fallback.
  */
 export interface TextStyle {
-    /** Stable key for React lists (role name or `decl:<index>`). */
+    /** Role name or `decl:<index>`. */
     id: string;
-    /** Designer-facing label. */
     label: string;
-    /** JSX dropped on insert / applied on re-style. */
     snippet: string;
 }
 
-/** Minimal adapter shape these helpers read. It keeps the module parser-free
- *  and importable by both the editor and the cross-origin canvas bundle. */
+/** Minimal adapter shape so this module stays parser-free and importable from the canvas bundle. */
 interface TextStyleAdapter {
     typography?: { label: string; snippet: string }[];
 }
 
 /**
- * The effective text styles for an adapter: its declared `typography:` list when
- * non-empty, otherwise the plain-HTML roles mapped to bare `<tag>Text</tag>`
- * snippets. Both the Add-text dropdown and the inspector switcher read this one
- * source, so each gets the plain-HTML fallback.
+ * Returns declared `typography:` styles when non-empty, otherwise plain-HTML
+ * roles mapped to `<tag>Text</tag>` snippets.
  */
 export const resolveTextStyles = (adapter: TextStyleAdapter | null | undefined): TextStyle[] => {
     const declared = adapter?.typography;
@@ -79,95 +67,71 @@ export const resolveTextStyles = (adapter: TextStyleAdapter | null | undefined):
 };
 
 /**
- * How an attribute's value was written, classified the way the framework's own
- * `getElementInfo` classifies the same syntax on a real element. `matchTextStyle`
- * compares a snippet against an element, so the two have to agree about what a
- * value *is* before they can agree about whether two values are equal.
+ * Attribute value classification matching each framework's `getElementInfo`
+ * so `matchTextStyle` can compare snippets against live elements.
  */
 export type SnippetAttrValue =
-    /** Valueless: `<input disabled>`, `v-else`. Only presence is comparable. */
+    /** Valueless (`<input disabled>`, `v-else`). Only presence is comparable. */
     | { kind: 'none' }
-    /** A scalar the framework resolves at parse time. Compared by `String()`. */
+    /** Parse-time scalar, compared via `String()`. */
     | { kind: 'literal'; value: string | number | boolean }
-    /** Anything else. Compared as source, whitespace-insensitively. */
+    /** Expression source, compared whitespace-insensitively. */
     | { kind: 'expression'; code: string };
 
 /**
- * What kind of thing an attribute is, which decides whether a style may govern
- * it. Only a `prop` is ever governed: a directive is the author's behaviour and
- * a spread names no fixed attribute at all, so neither can belong to a type
- * scale. Without this a snippet containing `{...props}` would make `props` a
- * governed name and delete an element attribute that happened to share it.
+ * Only `prop` attributes are governed by text styles. Directives and spreads
+ * are excluded so e.g. `{...props}` does not govern an attribute named `props`.
  */
 export type SnippetAttrKind = 'prop' | 'directive' | 'spread';
 
-/** One CSS property inside an inline-style object, as `key -> value source`. */
+/** Inline style object entries as `property -> value source`. */
 export type StylePropMap = Record<string, string>;
 
-/** A snippet's root attribute, as its framework's parser reads it. */
 export interface SnippetAttr {
-    /** The key the panel looks a prop up by: the JSX attribute name on React,
-     *  `propDisplayName` on Vue, so `:size` and `size` both read `size`. Null
-     *  for a spread, which names no fixed prop and can never be governed. */
+    /** JSX attribute name (React) or `propDisplayName` (Vue, normalizing `:size` to `size`). Null for spreads. */
     name: string | null;
     kind: SnippetAttrKind;
-    /** Byte-for-byte source. `applyTextStyle` writes this back verbatim. */
+    /** Verbatim source written back by `applyTextStyle`. */
     source: string;
     value: SnippetAttrValue;
-    /** The value as plain text when the snippet states one literally.
-     *  `class="a b"`, `className={"a b"}` and `:class="'a b'"` all read `a b`.
-     *  Null when the value is computed. Only the class list reads this — every
-     *  other consumer reads `value`, which mirrors `getElementInfo` instead. */
+    /** Plain text for literal values (`class="a b"`, `className={"a b"}`, `:class="'a b'"`), or null if computed. Used only for class lists. */
     literalText: string | null;
-    /** For the inline-style attribute only: its properties in source order, so
-     *  a switch can merge per property rather than replacing the whole bag.
-     *  Null when the value is not a literal object. */
+    /** Inline style properties in source order for per-property merging, or null if not a literal object. */
     styleProps: StylePropMap | null;
 }
 
-/** A parsed snippet's root opening element. */
 export interface SnippetOpening {
     tagName: string;
     attrs: SnippetAttr[];
 }
 
-/** `astUtils` and `vueAstUtils` each export one; the panel picks by framework,
- *  exactly as it picks `getElementInfo`. Null when the snippet does not parse. */
+/** Exported by `astUtils` and `vueAstUtils`. Returns null if the snippet fails to parse. */
 export type SnippetParser = (snippet: string) => SnippetOpening | null;
 
 /** Why a style cannot be applied to a given element. See `textStyleProblem`. */
 export type TextStyleProblem =
-    /** The snippet did not parse — most often authored for the other framework. */
+    /** Snippet failed to parse (usually authored for the other framework). */
     | 'unparsed'
-    /** The snippet's own class list is computed, so there is nothing to copy. */
+    /** Snippet's own class list is computed. */
     | 'computed-class'
-    /** The snippet's root is not an element name `applyTextStyle` will write. */
+    /** Snippet's root tag is not a valid element name for `applyTextStyle`. */
     | 'bad-tag'
-    /** The element's class list is an expression and this style sets classes. */
+    /** Element's class list is an expression and this style sets classes. */
     | 'class-edit-blocked'
-    /** The element's inline style is an expression and this style sets one. */
+    /** Element's inline style is an expression and this style sets inline styles. */
     | 'style-edit-blocked';
 
-/** A declared style with its snippet parsed once. Parsing is the expensive part
- *  and every consumer needs the same result, so it is carried rather than
- *  repeated — and a snippet that failed to parse stays a value the panel can
- *  render, instead of an empty result indistinguishable from a style that
- *  governs nothing. */
+/** Declared style with its snippet parsed once. `opening` is null on parse failure. */
 export interface ParsedTextStyle extends TextStyle {
     opening: SnippetOpening | null;
 }
 
-/** Parses every style's snippet with the framework's parser. */
 export const parseTextStyles = (
     styles: readonly TextStyle[],
     parse: SnippetParser,
 ): ParsedTextStyle[] => styles.map(s => ({ ...s, opening: parse(s.snippet) }));
 
-/**
- * The set of root tags across a style list. Used to gate the inspector switcher:
- * a design-system text element (`<Text>` / `<Heading>`) counts as "text-like",
- * and so gets the switcher, when its tag is the root of a declared style.
- */
+/** Root tag names across a style list; gates the inspector switcher for custom text components. */
 export const textStyleRootTags = (styles: readonly ParsedTextStyle[]): ReadonlySet<string> => {
     const out = new Set<string>();
     for (const s of styles) {
@@ -176,80 +140,50 @@ export const textStyleRootTags = (styles: readonly ParsedTextStyle[]): ReadonlyS
     return out;
 };
 
-/**
- * `class` and `className` are one attribute wearing two spellings. A snippet is
- * authored in its design system's framework and the element lives in the
- * project's, so every comparison here folds them together; only the AST writers
- * care which spelling goes back into source.
- */
+/** Both spellings of the class attribute, folded together during comparison. */
 export const CLASS_ATTR_NAMES: ReadonlySet<string> = new Set(['class', 'className']);
 
-/** True for the class-list attribute under either spelling. */
 export const isClassAttr = (name: string): boolean => CLASS_ATTR_NAMES.has(name);
 
-/** True for the inline-style attribute. One spelling on both frameworks: React
- *  writes `style`, and Vue's `:style` normalises to `style` through
- *  `propDisplayName`, the same way `:class` normalises to `class`. */
+/** Matches `style` on both frameworks (Vue's `:style` normalizes to `style` via `propDisplayName`). */
 export const isStyleAttr = (name: string): boolean => name === 'style';
 
-/** A class list's tokens in source order. Tokenised by the Properties panel's
- *  own `parseClassName`, so an arbitrary value (`text-[13px]`) and a variant
- *  prefix (`md:text-lg`) split here exactly as they do everywhere else. */
+/** Splits a class list in source order using `parseClassName` so arbitrary values and variant prefixes match the Properties panel. */
 export const classTokensOf = (className: string): string[] => {
     const { base, passthrough } = parseClassName(className);
     return [...base, ...passthrough].sort((a, b) => a.index - b.index).map(t => t.raw);
 };
 
-/** The class tokens a style snippet's root element carries, in source order.
- *  Reads `literalText`, so `class="a b"`, `className={"a b"}` and
- *  `:class="'a b'"` all yield the same three-token list and no quote character
- *  can reach a token. Empty when the snippet's own class list is computed —
- *  there is nothing to copy onto an element. */
+/** Class tokens on a snippet's root element in source order, or empty if the class list is computed. */
 export const snippetClassTokens = (opening: SnippetOpening | null): string[] => {
     const attr = opening?.attrs.find(a => a.name && isClassAttr(a.name));
     return attr?.literalText ? classTokensOf(attr.literalText) : [];
 };
 
-/** The inline-style properties a style snippet's root element sets, in source
- *  order. Empty when it sets none or when its `style` is not a literal object. */
+/** Inline style properties on a snippet's root element in source order, or `{}` if absent or non-literal. */
 export const snippetStyleProps = (opening: SnippetOpening | null): StylePropMap => {
     const attr = opening?.attrs.find(a => a.name && isStyleAttr(a.name));
     return attr?.styleProps ?? {};
 };
 
 /**
- * What a text style is allowed to take away when another one is applied.
- *
- * A type scale is declared either as props (`<Text size="1">`) or as classes
- * (`<span class="text-base-medium">`), and switching style has to clear the
- * outgoing style's half without touching the element's own work. Collecting the
- * names across the *whole* declared list rather than the style being replaced
- * means the answer does not depend on correctly identifying what the element was
- * before: an attribute is either part of the type scale or it is the user's.
+ * Union of tokens, style properties, props, and root tags across all declared
+ * styles. Used to strip outgoing style attributes without needing to identify
+ * which style was previously active.
  */
 export interface TextStyleGovernance {
-    /** Every class token any declared style sets. */
     classTokens: ReadonlySet<string>;
-    /** Every CSS property any declared style sets inline. */
     styleProps: ReadonlySet<string>;
-    /** Every other prop name any declared style sets. Directives and spreads are
-     *  excluded: neither can be part of a type scale, and a spread names nothing. */
+    /** Governed prop names (excludes directives and spreads). */
     propNames: ReadonlySet<string>;
-    /** Every declared style's root tag. An element already wearing one of these
-     *  (or a plain text tag) takes the new style's tag; anything else keeps its
-     *  own, so a `<div>` carrying a type class does not become a `<span>`. */
+    /** Declared root tags; non-text tags (e.g. `<div>`) keep their own tag on re-style. */
     rootTags: ReadonlySet<string>;
 }
 
 /**
- * Collects the governance sets across a style list.
- *
- * `class` and `style` are *bags*, and are governed per token and per property
- * rather than whole. Taking `style` as one atomic prop would mean a switch
- * deletes the element's entire `style={{ … }}` attribute — which is the same
- * attribute the panel's own CSS editors write into, so the user's padding and
- * border-radius would disappear when they changed type size. That is the
- * `data-transition` loss this merge design exists to prevent, one attribute over.
+ * Collects governed sets across a style list. `class` and `style` are governed
+ * per token / per property so switching text styles preserves user classes and
+ * inline styles (e.g. padding, border-radius).
  */
 export const textStyleGovernance = (styles: readonly ParsedTextStyle[]): TextStyleGovernance => {
     const classTokens = new Set<string>();
@@ -267,20 +201,15 @@ export const textStyleGovernance = (styles: readonly ParsedTextStyle[]): TextSty
     return { classTokens, styleProps, propNames, rootTags: textStyleRootTags(styles) };
 };
 
-/** True when the element's tag is part of the declared scale, and so should be
- *  replaced by the tag of the style being applied. */
+/** True when the element's tag is part of the text scale and should be replaced on re-style. */
 export const adoptsStyleTag = (tagName: string, governance: TextStyleGovernance): boolean =>
     isTextTag(tagName) || governance.rootTags.has(tagName);
 
-/** The element as the matcher reads it. `props` is `getElementInfo`'s map;
- *  only the values are compared, so any `{ value }` shape will do. */
 export interface TextElementDescriptor {
     tagName: string;
-    /** The element's class tokens. Empty when it has none, or when its class
-     *  list is an expression the panel cannot read. */
+    /** Empty when the element has no classes or its class list is a computed expression. */
     classTokens: readonly string[];
-    /** The element's inline-style properties, from `getStyleObjectEntries`.
-     *  Null when its `style` is not a literal object. */
+    /** Inline style entries from `getStyleObjectEntries`, or null if non-literal. */
     styleProps: StylePropMap | null;
     props: Record<string, { value: unknown } | undefined>;
 }
@@ -307,9 +236,7 @@ export const matchTextStyle = (
         if (!s.opening) continue;
         const tokens = snippetClassTokens(s.opening);
         if (!tokens.every(t => have.has(t))) continue;
-        // Inline style is a subset test for the same reason the class list is:
-        // the element carries the scale's properties alongside its own padding
-        // and margin, so it is a superset of the snippet and never equal to it.
+        // Subset check so extra user inline styles (padding, margin) don't break matching.
         const styleProps = snippetStyleProps(s.opening);
         const styleKeys = Object.keys(styleProps);
         if (styleKeys.length > 0) {
@@ -332,8 +259,7 @@ export const matchTextStyle = (
         });
         if (!attrsOk) continue;
         const tagOk = s.opening.tagName === el.tagName;
-        // A style that sets nothing readable is identified by its tag alone,
-        // which is the plain-HTML `TEXT_ROLES` fallback.
+        // Tag-only match for styles that set no classes or inline styles (plain-HTML fallback).
         const specificity = tokens.length + styleKeys.length;
         if (!tagOk && specificity === 0) continue;
         const cand = { id: s.id, tagOk, specificity };
@@ -349,12 +275,8 @@ export const matchTextStyle = (
 };
 
 /**
- * The class list an element should carry after a style is applied: the outgoing
- * style's tokens removed, the incoming style's added, and every other token left
- * exactly where the author put it. This is `applyUtility.ts`'s invariant — a
- * write never reorders, rewrites or drops a token it was not asked to change —
- * applied to the type class, so the colour class travelling in the same
- * attribute survives the switch.
+ * Replaces governed class tokens with `snippetTokens` while leaving all other
+ * tokens in their original positions.
  */
 export const mergeStyleClassList = (
     existing: string,
@@ -363,8 +285,7 @@ export const mergeStyleClassList = (
 ): string => {
     const incoming = new Set(snippetTokens);
     const out: string[] = [];
-    // The new style's tokens take the slot the outgoing style's held, so the
-    // type class stays where the author put it and the diff reads as a swap.
+    // Insert incoming tokens at the first outgoing governed slot to keep diffs minimal.
     let placed = false;
     const place = () => {
         if (placed) return;
@@ -380,12 +301,8 @@ export const mergeStyleClassList = (
 };
 
 /**
- * The inline-style properties an element should carry after a style is applied.
- * The class-list rule one attribute over: the outgoing style's properties
- * replaced, the incoming style's added, and every property the user set left
- * exactly where they put it. `style` is a bag, so governing it whole would throw
- * away the padding and border-radius the panel's own CSS editors wrote into the
- * same attribute.
+ * Replaces governed inline style properties with `incoming` while preserving
+ * user-defined properties in place.
  */
 export const mergeStyleProps = (
     existing: StylePropMap,
@@ -394,9 +311,7 @@ export const mergeStyleProps = (
 ): Array<[string, string]> => {
     const out: Array<[string, string]> = [];
     const incomingEntries = Object.entries(incoming);
-    // The new style's properties take the slot the outgoing style's held, so the
-    // type declarations stay where the author put them and the diff reads as a
-    // swap rather than a move.
+    // Insert incoming properties at the first outgoing governed slot to keep diffs minimal.
     let placed = false;
     const place = () => {
         if (placed) return;
@@ -434,8 +349,6 @@ export const textStyleProblem = (
     return null;
 };
 
-/** Designer-facing explanation for each problem, shown under the switcher and as
- *  the disabled row's tooltip. */
 export const textStyleProblemMessage = (problem: TextStyleProblem): string => {
     switch (problem) {
         case 'unparsed':
@@ -452,13 +365,8 @@ export const textStyleProblemMessage = (problem: TextStyleProblem): string => {
 };
 
 /**
- * Builds the default snippet the Text tool drops on a plain click / `T` press.
- * Resolution order: the first declared `typography:` style → a configured DS
- * text component (resolved tagName, if it still exists in the adapter) → a plain
- * `<p>`. The dropdown (when there's more than one style) lets the user pick a
- * non-default style; this is just what a no-choice insert uses. The placeholder
- * text is "Text" so the element renders something immediately selectable and
- * editable. React and Vue share the same markup here.
+ * Default snippet for the Text tool: first declared `typography:` style, then
+ * `configuredTagName` if present in the adapter, else `<p>Text</p>`.
  */
 export const buildTextSnippet = (opts: {
     configuredTagName?: string;
@@ -475,20 +383,13 @@ export const buildTextSnippet = (opts: {
 };
 
 /**
- * Recognises a snippet produced by the Text tool: a single root element whose
- * text is exactly "Text" (attributes allowed, so declared `typography:` snippets
- * like `<Heading size="7">Text</Heading>` still match). Lets the canvas
- * distinguish a Text placement (spawn-a-frame on empty canvas, auto-edit on
- * drop) from a palette-component placement, without threading a flag through
- * the editor→canvas projection.
+ * Recognizes a Text-tool snippet (single root element with text `"Text"`).
+ * Used by the canvas to distinguish Text placement (auto-edit, frame-spawn)
+ * from palette-component placement without an extra bridge flag.
  */
 export const isTextToolSnippet = (snippet: string): boolean => {
-    // Anchored on the tag name and the tail rather than scanning the attribute
-    // region, because a `>` inside an attribute value ends a `[^>]*` scan early.
-    // Its input is not always a string we generated: `buildTextSnippet` returns
-    // a declared `typography:` snippet verbatim, so a design system whose scale
-    // uses a Tailwind arbitrary variant (`class="[&>*]:mt-2"`) would otherwise
-    // lose auto-edit-on-place and empty-canvas frame-spawning.
+    // Match tag name and closing tail instead of `[^>]*` because attribute values
+    // in declared `typography:` snippets can contain `>` (e.g. Tailwind `[&>*]:mt-2`).
     const src = snippet.trim();
     const tag = src.match(/^<([A-Za-z][\w.-]*)(?=[\s/>])/)?.[1];
     if (!tag) return false;
@@ -496,14 +397,8 @@ export const isTextToolSnippet = (snippet: string): boolean => {
 };
 
 /**
- * Builds the snippet the Div tool drops on a plain click / `D` press: an empty
- * generic container with just a min-size, so it is a visible, grabbable target
- * with no layout opinions baked in. A div is intentionally a framework-agnostic
- * primitive (no DS-component override, unlike the Text tool), but the style
- * attribute differs: React takes a `style={{ … }}` object with numeric px,
- * whereas Vue's `:style` object does not auto-append `px`, so the values are
- * strings with units. The snippet carries no `data-pid`; the insert primitives
- * mint one.
+ * Default snippet for the Div tool: empty container with a minimum size.
+ * Vue's `:style` requires explicit `px` units; React accepts numbers.
  */
 export const buildDivSnippet = (opts: { isVue: boolean }): string =>
     opts.isVue
@@ -511,14 +406,9 @@ export const buildDivSnippet = (opts: { isVue: boolean }): string =>
         : `<div style={{ minWidth: 120, minHeight: 80 }}></div>`;
 
 /**
- * Recognises a snippet produced by the Div tool: an empty `<div>` (attributes
- * allowed, no children). Palette components are never bare empty `<div>`s, so
- * this unambiguously flags a Div placement. Unlike `isTextToolSnippet` this may
- * stay a structural match: `buildDivSnippet` is its only producer (the Div tool
- * deliberately takes no design-system override), so no authored attribute value
- * ever reaches it. The canvas can then auto-select the
- * new element (rather than auto-edit it like text) without threading a flag
- * through the editor→canvas projection.
+ * Recognizes an empty `<div>` from `buildDivSnippet` so the canvas auto-selects
+ * it instead of entering text edit mode. Safe as a simple regex because
+ * `buildDivSnippet` is its only producer.
  */
 export const isDivToolSnippet = (snippet: string): boolean =>
     /^<div(\s[^>]*)?>\s*<\/div>$/.test(snippet.trim());

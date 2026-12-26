@@ -77,59 +77,44 @@ use legacy_vite::*;
 #[allow(unused_imports)]
 use scratch::*;
 
-/// One emitted file from the design-system build's `dist/` tree. For a
-/// single-file design system this is just `bundle.js` (+ optionally
-/// `bundle.css`); for a code-split design system (one whose components
-/// lazy-import or spawn a Web Worker, e.g. a Shiki/Monaco code block) it
-/// also includes the worker chunk and every split chunk under `assets/`.
+/// One emitted file from the design-system build's `dist/` tree (`bundle.js`,
+/// optional `bundle.css`, and any code-split chunks or workers under `assets/`).
 #[derive(Debug, Clone)]
 pub struct BundleAsset {
-    /// Forward-slash path relative to `dist/`, e.g. `bundle.js`,
-    /// `bundle.css`, `assets/shiki.worker-DWT1L777.js`.
+    /// Forward-slash path relative to `dist/` (e.g. `bundle.js`, `assets/shiki.worker-DWT1L777.js`).
     pub relative_path: String,
     pub bytes: Vec<u8>,
-    /// HTTP `Content-Type` inferred from the extension, sent when the
-    /// asset is uploaded and served back by the `/api/ds-assets/` route.
+    /// HTTP `Content-Type` inferred from the extension for `/api/ds-assets/`.
     pub content_type: String,
 }
 
 #[derive(Debug, Clone)]
 pub struct BundleArtifacts {
-    /// The entry bundle (`dist/bundle.js`). Kept as a dedicated field so the
-    /// single-file publish/scan paths (export extraction, hashing, sentinel
-    /// checks) read it directly without scanning `assets`.
+    /// Entry bundle (`dist/bundle.js`).
     pub js_bytes: Vec<u8>,
     /// `dist/bundle.css` if the build emitted non-empty CSS.
     pub css_bytes: Option<Vec<u8>>,
-    /// The complete `dist/` tree, including `bundle.js` and `bundle.css`.
-    /// Used by the multi-asset upload path; for a single-file build this
-    /// holds just the entry (+ css) and `is_multi_asset()` is false.
+    /// Complete `dist/` tree, including `bundle.js` and `bundle.css`.
     pub assets: Vec<BundleAsset>,
     /// Relative path of the entry within `assets` (always `bundle.js`).
     pub entry_path: String,
     pub scratch_dir: PathBuf,
     pub build_log: PathBuf,
-    /// Non-fatal findings about the artifact. Empty on a clean build; forwarded
-    /// into status JSON (`run_ci_publish`) and `status.warnings` (`run_live_build`).
+    /// Non-fatal build warnings forwarded to status JSON and `status.warnings`.
     pub warnings: Vec<BuildWarning>,
-    /// Absolute paths in the repo that the build's own process wrote, as the
-    /// build driver reported them. The folder watcher ignores changes to
-    /// them, so they do not start another build.
+    /// Absolute repo paths written by the build process so the watcher can ignore them.
     pub repo_writes: Vec<PathBuf>,
 }
 
-/// An export of the bundle that comes from an installed npm package, as the
-/// build driver records it in `<scratch>/package-exports.json`. The editor
-/// does not offer to edit such a component, because its source is not in the
-/// repository.
+/// Bundle export originating from an installed npm package, recorded in
+/// `<scratch>/package-exports.json` so the editor does not offer to edit it.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct PackageExport {
     pub name: String,
     pub package: String,
 }
 
-/// The exports the build driver recorded as coming from an installed
-/// package. Empty when the bundler wrote no record.
+/// Exports recorded by the build driver as coming from installed packages.
 pub fn read_package_exports(scratch: &std::path::Path) -> Vec<PackageExport> {
     let Ok(text) = std::fs::read_to_string(scratch.join("package-exports.json")) else {
         return Vec::new();
@@ -144,26 +129,20 @@ pub fn read_package_exports(scratch: &std::path::Path) -> Vec<PackageExport> {
 }
 
 impl BundleArtifacts {
-    /// True when the build emitted code-split chunks or a worker beyond the
-    /// entry + css (i.e. anything under `assets/`). Drives the choice between
-    /// the legacy single-blob publish path and the multi-asset path.
+    /// True when the build emitted chunks or workers beyond `bundle.js` and `bundle.css`.
     pub fn is_multi_asset(&self) -> bool {
         self.assets
             .iter()
             .any(|a| a.relative_path != self.entry_path && a.relative_path != "bundle.css")
     }
 
-    /// Total bytes across every emitted asset, the figure enforced against
-    /// the multi-asset total-size cap.
+    /// Total byte count across all emitted assets.
     pub fn total_bytes(&self) -> usize {
         self.assets.iter().map(|a| a.bytes.len()).sum()
     }
 
-    /// Stable content hash over the whole asset set (sorted by path, then
-    /// path + bytes hashed in order). Used as the multi-asset bundle's
-    /// capability + cache key in the `/api/ds-assets/<id>/<hash>/` URL: it
-    /// changes iff any asset's path or content changes, so an `immutable`
-    /// cache header is safe.
+    /// Deterministic SHA-256 hash over sorted asset paths and bytes. Used as
+    /// the cache key in `/api/ds-assets/<id>/<hash>/` for immutable caching.
     pub fn content_hash(&self) -> String {
         use sha2::{Digest, Sha256};
         let mut ordered: Vec<&BundleAsset> = self.assets.iter().collect();
@@ -179,9 +158,8 @@ impl BundleArtifacts {
     }
 }
 
-/// Infer a conservative HTTP `Content-Type` for an emitted asset from its
-/// path extension. Anything unrecognised falls back to a generic binary type
-/// (the asset is still served verbatim; only the header differs).
+/// Infer HTTP `Content-Type` from an asset's file extension, defaulting to
+/// `application/octet-stream`.
 fn infer_asset_content_type(relative_path: &str) -> String {
     let ext = relative_path
         .rsplit('.')
@@ -209,8 +187,8 @@ fn infer_asset_content_type(relative_path: &str) -> String {
     ty.to_string()
 }
 
-/// Recursively collect every file under `dir` into `out` as [`BundleAsset`]s,
-/// keying each by its forward-slash path relative to `base` (the `dist/` root).
+/// Recursively collect files under `dir` as [`BundleAsset`]s keyed by
+/// forward-slash path relative to `base`.
 pub(super) fn collect_bundle_assets(
     dir: &Path,
     base: &Path,
@@ -239,13 +217,7 @@ pub(super) fn collect_bundle_assets(
     Ok(())
 }
 
-
-
-/// Authoring framework for the bundle being built. Drives plugin choice,
-/// baseline externals, entry-file synthesis, and components-dir scanning.
-/// Statecraft is single-framework per design system. The value is set by
-/// the CLI flag (`--framework`) at init / import time and stored in the
-/// sidecar (for `kind: live`) or inferred from shape (for `import`).
+/// Authoring framework for a design system (single-framework per design system).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Framework {
     React,
@@ -401,17 +373,16 @@ fn host_peers() -> &'static DerivedHostPeers {
     })
 }
 
-/// Externalised for a `kind: npm` bundle, inlined for a `kind: live` one — the
-/// complement of React's identity externals within `HOST_PEERS.react`'s
-/// `externalSpec` set. Derived from `src/adapters/host-peers.json`.
+/// Externalised for `kind: npm`, inlined for `kind: live`: the complement of
+/// React's identity externals within `HOST_PEERS.react`'s `externalSpec` set.
+/// Derived from `src/adapters/host-peers.json`.
 pub fn react_dropped_externals() -> &'static [String] {
     &host_peers().react_dropped_externals
 }
 
 /// Whether `specifier` names a host pin that must stay a singleton with the
-/// host. The union across both frameworks is deliberate — one manifest schema
-/// serves React and Vue, and nothing legitimate wants to repoint the other
-/// framework's runtime. Derived from `src/adapters/host-peers.json`.
+/// host. Unioned across both frameworks because one manifest schema serves
+/// React and Vue. Derived from `src/adapters/host-peers.json`.
 pub fn is_locked_peer_specifier(specifier: &str) -> bool {
     let peers = host_peers();
     peers.locked_peer_specifiers.iter().any(|s| s == specifier)
@@ -427,9 +398,8 @@ fn externals_without_default_export() -> &'static [String] {
     &host_peers().externals_without_default_export
 }
 
-/// Default Vue 3 version for the scratch SFC compiler (`@vue/compiler-sfc`)
-/// and the in-iframe runtime. Loaded from `src/adapters/host-peers.json`; a
-/// per-DS `vueVersion` overrides both.
+/// Default Vue 3 version for `@vue/compiler-sfc` and the in-iframe runtime.
+/// Loaded from `src/adapters/host-peers.json`; a per-DS `vueVersion` overrides both.
 pub fn default_vue_version() -> &'static str {
     &host_peers().default_vue_version
 }
@@ -445,10 +415,8 @@ fn identity_externals(framework: Framework) -> &'static [String] {
 /// Specifiers marked `external` when building a design-system bundle.
 ///
 /// Built-in externals are the identity set only, so live bundles keep the
-/// repo's own styling/utility libraries unless declared in `peers:`.
-/// `user_peers` are appended in declaration order so the host importmap
-/// resolves them at render time. Duplicates are collapsed with identity
-/// entries taking precedence.
+/// repo's own styling and utility libraries unless declared in `peers:`.
+/// `user_peers` are appended in declaration order with duplicates collapsed.
 pub fn default_externals(framework: Framework, user_peers: &[String]) -> Vec<String> {
     let mut out: Vec<String> = identity_externals(framework).to_vec();
     for p in user_peers {
@@ -459,222 +427,122 @@ pub fn default_externals(framework: Framework, user_peers: &[String]) -> Vec<Str
     out
 }
 
-/// Inputs the daemon hands to [`build_live_bundle`] each time the watcher
-/// fires for a `kind: live` slug. Paths must be absolute and canonical.
+/// Inputs passed to [`build_live_bundle`] for a `kind: live` slug. Paths must
+/// be absolute and canonical.
 pub struct LiveBundleSpec<'a> {
     pub repo_root: &'a Path,
-    /// Persistent scratch dir for this slug. Created on first call and
-    /// reused on every subsequent build so npm install only runs once.
+    /// Persistent scratch directory for this slug, reused across builds so
+    /// toolchain install only runs once.
     pub scratch: PathBuf,
-    /// Absolute path to the engineer's bundle entry file (the barrel).
+    /// Absolute path to the bundle entry file.
     pub entry_abs: PathBuf,
-    /// Inline entry module source (`build.entrySource`). When set, the barrel
-    /// is synthesised into the scratch and `entry_abs` is ignored, so a repo
-    /// with no component barrel of its own can still be described entirely
-    /// by its manifest.
+    /// Inline entry module source (`build.entrySource`). When set, synthesised
+    /// into scratch and `entry_abs` is ignored.
     pub entry_source: Option<String>,
-    /// Optional provider wrapper module. Re-exported as the bundle's named
-    /// `frameComponent` export — picked up by `extractFrameComponent` in the
-    /// resolver (React) or wrapped around the user template by the
-    /// in-iframe Vue runtime (Vue).
+    /// Optional provider wrapper module, re-exported as `frameComponent`.
     pub frame_abs: Option<PathBuf>,
-    /// Optional inline frame wrapper source, an alternative to
-    /// `frame_abs` for when no suitable wrapper file exists in the repo.
-    /// The bundler writes it into the scratch dir as `import-frame.<ext>`
-    /// (extension from `frame_language` / `framework`), rewrites its
-    /// repo-relative imports to scratch-relative, and re-exports its
-    /// default as `frameComponent`, identical downstream to `frame_abs`.
-    /// Mutually exclusive with `frame_abs`; only the CI publish path
-    /// (`statecraft publish` reading `build.frameSource`) ever sets it.
+    /// Optional inline frame wrapper source (`build.frameSource`), mutually
+    /// exclusive with `frame_abs`. Written to scratch as `import-frame.<ext>`
+    /// with repo-relative imports rewritten.
     pub frame_source: Option<String>,
-    /// Language tag for `frame_source` (`tsx` / `jsx` / `vue`), choosing
-    /// the scratch frame file's extension. `None` falls back to the
-    /// `framework` default (React → `tsx`, Vue → `vue`).
+    /// Language tag for `frame_source` (`tsx` / `jsx` / `vue`). Defaults to
+    /// `tsx` for React and `vue` for Vue.
     pub frame_language: Option<String>,
-    /// Optional Vue app-install hook module. Re-exported as the bundle's
-    /// named `installFrame` export and called with the frame's `app`
-    /// before it mounts, on the canvas and in the agent render harness
-    /// alike. It carries a library that installs as a plugin
-    /// (Vuetify's `createVuetify()`, PrimeVue, vue-i18n) rather than as a
-    /// wrapper component, since `frame_abs` cannot call `app.use()`.
+    /// Optional Vue app-install hook module, re-exported as `installFrame` and
+    /// called with `app` before mount for plugin libraries (`app.use()`).
     pub frame_install_abs: Option<PathBuf>,
-    /// Optional inline app-install hook source, an alternative to
-    /// `frame_install_abs`, mirroring `frame_source`. Written into the
-    /// scratch dir as `import-frame-install.ts` with its repo-relative
-    /// imports rewritten. Mutually exclusive with `frame_install_abs`.
+    /// Optional inline app-install hook source, mutually exclusive with
+    /// `frame_install_abs`. Written to scratch as `import-frame-install.ts`.
     pub frame_install_source: Option<String>,
-    /// Optional path to a module whose default export is an array of Vite
-    /// plugins, spread into the generated config after the framework plugin.
-    ///
-    /// The escape hatch for a transform the repo's own build applies and ours
-    /// does not. We emit our own Vite config and never read theirs, so every
-    /// identifier their plugins would have injected is a free variable in our
-    /// bundle: the build goes green and the bundle throws `X is not defined`
-    /// at evaluation. A table of library names we know how to wire would be
-    /// wrong the moment a library ships something not in it.
+    /// Optional module whose default export is an array of Vite plugins, spread
+    /// into the generated Vite config after the framework plugin.
     pub plugins_abs: Option<PathBuf>,
-    /// Optional inline plugin-array source, mirroring `frame_source`. Written
-    /// into the scratch as `statecraft.plugins.mjs` with its repo-relative
-    /// imports rewritten. Mutually exclusive with `plugins_abs`.
+    /// Optional inline plugin-array source, mutually exclusive with `plugins_abs`.
+    /// Written to scratch as `statecraft.plugins.mjs`.
     pub plugins_source: Option<String>,
-    /// Extra npm packages installed into the build scratch (`name -> semver`
-    /// from `build.extraPackages`). Needed when scratch-synthesised modules
-    /// (`pluginsSource`, `frameInstallSource`) import packages that only exist
-    /// transitively in the repo (unresolvable under pnpm's strict layout)
-    /// without mutating the repo's `package.json`.
+    /// Extra npm packages installed into scratch (`build.extraPackages`) for
+    /// scratch-synthesised modules that import transitive repo deps under pnpm.
     pub extra_packages: std::collections::BTreeMap<String, String>,
-    /// User-declared peers (Mechanism 2). Threaded into the externals
-    /// list so the bundler emits bare imports the host importmap can
-    /// catch instead of inlining a private copy.
+    /// User-declared peers added to Rollup externals so the host importmap
+    /// resolves them at render time.
     pub user_peers: &'a [String],
-    /// Authoring framework — drives the Vite plugin choice
-    /// (`@vitejs/plugin-react` vs `@vitejs/plugin-vue`), the externals
-    /// baseline (React vs Vue), and the synthesised entry filename
-    /// (`.tsx` vs `.ts`). The build loop reads this from the sidecar entry
-    /// (`SidecarEntry::framework_or_default()`).
+    /// Authoring framework (controls Vite plugin, externals, and entry extension).
     pub framework: Framework,
-    /// Optional Vue version override (manifest `vueVersion` / `--vue-version`);
-    /// `None` falls back to [`DEFAULT_VUE_VERSION`]. Pinned exact (not `^`) so
-    /// `@vue/compiler-sfc` stays off freshly published patches whose lockstep
-    /// `@vue/compiler-*` siblings haven't propagated yet. Ignored for React.
+    /// Optional exact Vue version override for `@vue/compiler-sfc` (pinned exact
+    /// so lockstep `@vue/compiler-*` siblings stay aligned). Ignored for React.
     pub vue_version: Option<String>,
-    /// User-supplied install configuration captured at `import` time and
-    /// persisted in the sidecar. Default (all `None` / `false`) = today's
-    /// behaviour: install runs at repo root with the package manager named
-    /// in package.json. See [`InstallOverrides`] for the override semantics.
+    /// Install configuration captured at init time. See [`InstallOverrides`].
     pub install: InstallOverrides,
-    /// Repo-relative path(s) to SCSS files whose contents are prepended,
-    /// in order, to every `<style lang="scss">` block during bundling
-    /// (Vite `css.preprocessorOptions.scss.additionalData`). Resolved
-    /// absolutely against `repo_root` before being threaded into the
-    /// synthesised vite.config.mjs. Empty when unset.
+    /// Repo-relative SCSS files prepended to every `<style lang="scss">` block
+    /// via `css.preprocessorOptions.scss.additionalData`.
     pub scss_shared: Vec<String>,
-    /// Repo-relative directories added to Sass's load path, so a shared
-    /// file's own bare `@use 'abstracts/x'` resolves. Empty when unset.
+    /// Repo-relative directories added to Sass's load path.
     pub scss_load_paths: Vec<String>,
-    /// Vite `resolve.alias` entries — bare-import name → repo-relative
-    /// directory or file. Resolved absolutely at build time. Empty by
-    /// default; co-exists with `vite-tsconfig-paths`.
+    /// Vite `resolve.alias` entries. Co-exists with `vite-tsconfig-paths`.
     pub aliases: Vec<BundleAlias>,
-    /// Extra Vite `resolve.conditions` entries to honor when reading
-    /// package.json `exports` maps (e.g. Storybook's `code` condition).
-    /// Vite merges these with its built-in defaults at config-resolve
-    /// time, so callers only list the additional conditions their
-    /// dependencies require. Empty by default.
+    /// Extra Vite `resolve.conditions` entries merged with Vite's defaults.
     pub resolve_conditions: Vec<String>,
-    /// Tailwind authoring mode picked at `import` time and persisted in
-    /// the sidecar — drives the scratch `package.json` devDeps,
-    /// `postcss.config.js` emission, and `vite.config.mjs` plugin chain.
-    /// Defaults to `TailwindMode::None` for sidecars written before this
-    /// field shipped. Replaces the previous `probe_local_tailwind`
-    /// heuristic which silently mis-classified monorepo layouts.
+    /// Tailwind authoring mode driving scratch devDeps, PostCSS config, and
+    /// Vite plugins.
     pub tailwind_mode: TailwindMode,
-    /// Repo-relative paths to globals CSS file(s) the synthesised
-    /// scratch index.css should `@import` (v4) or read for `@tailwind`
-    /// statements (v3). Resolved absolutely against `repo_root` inside
-    /// the build path. Empty when `tailwind_mode == TailwindMode::None`.
+    /// Repo-relative globals CSS paths imported (v4) or inlined (v3).
     pub tailwind_globals_css: Vec<String>,
-    /// Repo-relative path to the user's `tailwind.config.*` file —
-    /// embedded in the scratch `postcss.config.js` when `tailwind_mode ==
-    /// TailwindMode::V3`. `None` for v4 / none.
+    /// Repo-relative path to `tailwind.config.*` for Tailwind v3.
     pub tailwind_config: Option<String>,
     /// Optional absolute glob strings appended to Tailwind v3's `content:` via
-    /// a scratch wrapper preset (used for monorepo shared-preset configs whose
-    /// `content:` resolves against an empty dir). Kept as strings since globs
-    /// cannot be canonicalised. Empty uses the user's config as-is.
+    /// a scratch wrapper preset. Kept as strings since globs cannot be canonicalised.
     pub tailwind_content: Vec<String>,
-    /// Optional build-time CSS-in-JS engine spec (vanilla-extract,
-    /// linaria, pigment-css, stylex, compiled, macaron, panda). When
-    /// `Some`, the bundler wires its npm devDeps + vite/babel/postcss
-    /// plugins + (panda only) pre-build codegen subprocess into the
-    /// scratch toolchain. `None` is the default — no engine.
+    /// Optional CSS-in-JS engine spec.
     pub css_engine: Option<&'a crate::importer::css_engines::CssEngineSpec>,
-    /// `styleCache.kind` names a runtime CSS-in-JS library, so a bundle with
-    /// no CSS file is expected.
+    /// True when `styleCache.kind` names a runtime CSS-in-JS library, so a
+    /// bundle with no CSS file is expected.
     pub runtime_style_cache: bool,
-    /// Repo-relative path to `panda.config.*`. Required when
-    /// `css_engine == Some(panda)`; ignored otherwise. The bundler
-    /// canonicalises this against `repo_root` before passing
-    /// `--config <abs>` to the `panda codegen` subprocess.
+    /// Repo-relative path to `panda.config.*`. Required when `css_engine` is Panda.
     pub panda_config: Option<String>,
-    /// User-declared `import '<path>';` specifiers (relative or virtual)
-    /// prepended to `bundle-entry.tsx` alongside the engine's registry defaults
-    /// (e.g. Panda's user-authored `@layer` stylesheet, or extra resets/virtual
-    /// modules). Appended after engine defaults unless
-    /// `css_engine_imports_replace_defaults` is true.
+    /// User-declared `import '<path>';` specifiers prepended to the entry
+    /// alongside the engine's defaults.
     pub css_engine_imports: Vec<String>,
-    /// When `true`, the engine's registry-default `entry_imports` are
-    /// skipped and only `css_engine_imports` is prepended to the
-    /// scratch entry. Escape hatch for non-standard setups (a
-    /// remapped StyleX virtual module, a Panda config with a custom
-    /// `outdir`, etc.). Defaults to `false` — defaults are required
-    /// in the typical case (the engine's plugin can't emit CSS
-    /// without them).
+    /// Skip the engine's default `entry_imports` and prepend only `css_engine_imports`.
     pub css_engine_imports_replace_defaults: bool,
-    /// UnoCSS build-time configuration. `None` when the manifest /
-    /// sidecar has no `unocss.build:` block (the common case for
-    /// repos that don't use UnoCSS). When `Some`, the bundler adds
-    /// `unocss` to scratch devDeps, wires the `Unocss()` plugin into
-    /// `vite.config.mjs` (before `react()`), prepends
-    /// `import 'virtual:uno.css'` to the entry, and pulls in any
-    /// `globals_css` files. Lives as a peer of `css_engine` rather
-    /// than under it because UnoCSS is config-heavy enough
-    /// (presets, theme tokens, transformers) to warrant a dedicated
-    /// shape — mirrors how Tailwind has its own `tailwind.build:`
-    /// block rather than riding a flat `cssEngine: tailwind`.
+    /// UnoCSS build-time configuration (`unocss.build:`).
     pub unocss_build: Option<UnocssBuildSpec>,
-    /// Class names to safelist for UnoCSS on top of the shared utility
-    /// surface: the manifest's `unocss.build.safelist:` plus icon classes
-    /// harvested from `components[].snippet`. See `utility_surface`.
+    /// Extra UnoCSS safelist entries (manifest safelist plus icon classes
+    /// harvested from `components[].snippet`).
     pub unocss_extra_safelist: Vec<String>,
-    /// Vite `define:` entries as `(key, json_encoded_value)` rendered verbatim
-    /// into `vite.config.mjs`. Values are not parsed by the bundler (strings
-    /// must include quotes). Used for repos that read build-time globals at
-    /// module init.
+    /// Vite `define:` entries as `(key, json_encoded_value)` rendered verbatim.
     pub defines: &'a [(String, String)],
-    /// Emit source maps alongside the bundle (`build.sourcemap`). Enabled only
-    /// on `publish --build-only --emit-bundle` so the headless render harness
-    /// can map evaluation-time stack frames back to source files. Kept false
-    /// on published builds because `collect_bundle_assets` walks all of `dist/`.
+    /// Emit source maps alongside the bundle (`publish --build-only --emit-bundle`).
+    /// Kept false on published builds because `collect_bundle_assets` walks all of `dist/`.
     pub sourcemap: bool,
-    /// Build with the repo's own bundler instead (`build.bundler`). `None`
-    /// keeps the built-in bundler.
+    /// Build with the repo's own bundler (`build.bundler`) when set.
     pub native: Option<super::native_build::NativeBuildOptions>,
 }
 
-/// Where an alias points. Modelled as an enum rather than two `Option`s
-/// deliberately: the post-`workspaceBuildCommand` existence re-check does
-/// `repo_root.join(&path)`, and with an empty string that resolves to
-/// `repo_root`, which exists, so an inline alias would pass a check meant
-/// to be protecting it. The enum turns every consumer into a compile error
-/// instead.
+/// Where an alias points. Modelled as an enum so callers cannot accidentally
+/// join an empty path onto `repo_root` during post-build existence checks.
 #[derive(Debug, Clone)]
 pub enum AliasTarget {
-    /// Repo-relative path. The bundler resolves it against `repo_root`.
+    /// Repo-relative path resolved against `repo_root`.
     Path(String),
-    /// Inline module source from `aliases[].source`, written into the
-    /// scratch and resolved against `__dirname` rather than `repo_root` —
-    /// the only thing in the generated config anchored that way.
+    /// Inline module source from `aliases[].source`, written into scratch and
+    /// resolved against `__dirname`.
     Source(String),
 }
 
 /// One Vite alias entry passed to [`build_live_bundle`]. Mirrors
-/// [`crate::live_source::init::AliasEntry`] but lives here so the bundler
-/// crate doesn't depend on init-side types.
+/// [`crate::live_source::init::AliasEntry`] without coupling to init-side types.
 #[derive(Debug, Clone)]
 pub struct BundleAlias {
     pub name: String,
     pub target: AliasTarget,
-    /// Position in the manifest's `aliases:` list. Part of the scratch
-    /// filename, so two names that slug identically (`@` and `#` both
-    /// reduce to nothing) can't collide.
+    /// Position in the manifest's `aliases:` list, included in the scratch
+    /// filename so names with identical slugs (`@` and `#`) do not collide.
     pub index: usize,
 }
 
 impl BundleAlias {
-    /// Filesystem-safe scratch filename for an inline alias, `None` for a
-    /// path alias. Deterministic — the scratch snapshot verifier compares
-    /// file contents, so this must not vary between builds of one config.
+    /// Deterministic filesystem-safe scratch filename for an inline alias, or
+    /// `None` for a path alias. Must be deterministic for scratch snapshot checks.
     pub fn scratch_filename_if_inline(&self) -> Option<String> {
         match self.target {
             AliasTarget::Source(_) => Some(format!(
@@ -687,9 +555,7 @@ impl BundleAlias {
     }
 }
 
-/// Lowercase, collapse anything outside `[a-z0-9_-]` to `-`, trim, cap at
-/// 40. Alias names in the wild include `#imports`, `@`, `@scope/name` and
-/// `#build/nuxt-icon-client-bundle`, none of which are filename-safe.
+/// Lowercase, collapse non-`[a-z0-9_]` runs to `-`, trim, cap at 40 chars.
 fn slug_for_alias(name: &str) -> String {
     let mut out = String::new();
     let mut last_dash = false;
@@ -707,64 +573,33 @@ fn slug_for_alias(name: &str) -> String {
     trimmed.chars().take(40).collect()
 }
 
-/// UnoCSS build-time configuration extracted from the manifest's /
-/// sidecar's `unocss.build:` block. Parallel in shape to the Tailwind
-/// `tailwind.build:` group (mode + globalsCss + config) but lives here
-/// instead of under `cssEngine:` because UnoCSS is config-heavy enough
-/// (presets, theme tokens, transformers, attributify mode) to warrant
-/// its own block.
+/// UnoCSS build-time configuration extracted from `unocss.build:`.
 #[derive(Debug, Clone, Default)]
 pub struct UnocssBuildSpec {
-    /// Optional repo-relative path to `uno.config.{ts,js,mjs,cjs}`.
-    /// When set, the bundler passes it to UnoCSS's Vite plugin via
-    /// `configFile: <abs-path>`. When `None`, UnoCSS falls back to
-    /// its built-in resolver (which scans for a conventionally-named
-    /// config in the user's repo). Captured via CLI prompt at
-    /// `statecraft import` time so we don't filesystem-detect.
+    /// Optional repo-relative path to `uno.config.{ts,js,mjs,cjs}`. Passed via
+    /// `configFile`; when `None`, UnoCSS uses its own config resolver.
     pub config: Option<String>,
-    /// Repo-relative paths to globals CSS file(s) the bundler also
-    /// `@import`s into the scratch entry alongside `virtual:uno.css`.
-    /// Empty when the user has no extra global stylesheets — UnoCSS's
-    /// own virtual module is sufficient for most projects.
+    /// Repo-relative globals CSS paths imported alongside `virtual:uno.css`.
     pub globals_css: Vec<String>,
-    /// Optional list of preset package names — `uno`, `attributify`,
-    /// `icons`, `web-fonts`, etc. Each entry becomes an additional
-    /// scratch devDep (`@unocss/preset-<name>`). When empty, the
-    /// bundler trusts the user's `uno.config.*` to declare its own
-    /// presets (or the UnoCSS default-preset bundle). Captured
-    /// explicitly so we don't filesystem-walk the user's config.
+    /// Preset package names (`uno`, `attributify`, `icons`, etc.) installed as
+    /// `@unocss/preset-<name>` in scratch devDeps.
     pub presets: Vec<String>,
-    /// Class names to safelist, from the manifest's `unocss.build.safelist:`
-    /// merged with icon classes harvested from `components[].snippet`.
+    /// Class names to safelist (manifest safelist merged with snippet icon classes).
     pub safelist: Vec<String>,
 }
 
 impl UnocssBuildSpec {
-    /// Whether this block asks us to wire UnoCSS ourselves, as opposed to only
-    /// feeding a safelist to an UnoCSS somebody else wired.
-    ///
-    /// A `safelist:`-only block is the jellyfin shape: the author writes their
-    /// own `UnoCSS({ configFile: … })` call in `build.pluginsSource:` — the only
-    /// route that can point the plugin at a config inside a workspace package —
-    /// and needs a safelist for it. Emitting our own `Unocss()` beside theirs
-    /// would put two instances of the plugin in one build. The safelist reaches
-    /// either wiring anyway, because it travels through the scanner rather than
-    /// through plugin options.
+    /// True when Statecraft should wire the `Unocss()` plugin itself. A
+    /// `safelist`-only block feeds a user-wired `UnoCSS(...)` plugin in
+    /// `build.pluginsSource` without adding a duplicate plugin instance.
     pub fn wires_the_plugin(&self) -> bool {
         self.config.is_some() || !self.globals_css.is_empty() || !self.presets.is_empty()
     }
 }
 
-
-
-/// Continuous-build entry point used by `daemon/core/src/live_source/build_loop.rs`.
-/// Mirrors [`build_bundle`] but driven by an explicit entry rather than a
-/// scanned components dir, and with a warm scratch dir.
-/// `p` with every symlink resolved, such as `/tmp/app` to `/private/tmp/app`
-/// on macOS. Works for a path that does not exist yet, such as a scratch
-/// folder: the longest part that exists is resolved and the rest is added
-/// back. A relative path is taken from the current folder. Returns `p`
-/// unchanged when no part of it can be resolved.
+/// Resolve all symlinks in `p` (e.g. `/tmp/app` -> `/private/tmp/app` on macOS).
+/// Works for paths that do not exist yet by canonicalising the longest existing
+/// prefix and re-attaching the remaining segments.
 pub fn real_path(p: &Path) -> PathBuf {
     let mut missing: Vec<std::ffi::OsString> = Vec::new();
     let mut cursor = std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf());
@@ -787,10 +622,9 @@ pub async fn build_live_bundle(
     run_install_scripts: bool,
     registry: Option<&Arc<BuildProcessRegistry>>,
 ) -> Result<BundleArtifacts, ImportError> {
-    // Imports in the scratch are paths relative to it. With a symlink in one
-    // path and not the other, such as `/tmp` and `/private/tmp` on macOS, the
-    // relative path climbs through the symlink and Vite, which resolves real
-    // paths, finds nothing there. Every path is made real first.
+    // Canonicalise paths so scratch-relative imports do not cross symlink
+    // boundaries (e.g. `/tmp` vs `/private/tmp` on macOS) where Vite's realpath
+    // resolution fails.
     let repo_root = real_path(spec.repo_root);
     let spec = LiveBundleSpec {
         repo_root: &repo_root,
@@ -799,9 +633,9 @@ pub async fn build_live_bundle(
         ..spec
     };
     // Clear any prior build's npm export record so switching away from a
-    // bundler that writes `package-exports.json` never republishes stale data.
+    // bundler that writes `package-exports.json` does not republish stale data.
     let _ = std::fs::remove_file(spec.scratch.join("package-exports.json"));
-    // Worked out before the build, which may install.
+    // Computed before the build, which may run an install.
     let install_cwd = resolve_install_cwd(spec.repo_root, spec.install.install_cwd.as_deref()).ok();
     let hint = install_cwd
         .as_deref()

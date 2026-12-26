@@ -11,12 +11,6 @@
     "style": 0,
     "colour": 1
   },
-  "src/adapters/yamlSchema.ts": {
-    "cssImports": 0,
-    "className": 1,
-    "style": 0,
-    "colour": 0
-  },
   "src/canvas/Canvas.tsx": {
     "cssImports": 0,
     "className": 0,
@@ -149,12 +143,6 @@
     "style": 1,
     "colour": 0
   },
-  "src/components/palette/rasterizeFrame.ts": {
-    "cssImports": 0,
-    "className": 0,
-    "style": 0,
-    "colour": 1
-  },
   "src/main.tsx": {
     "cssImports": 1,
     "className": 0,
@@ -223,8 +211,8 @@
   },
   "src/utils/textRoles.ts": {
     "cssImports": 0,
-    "className": 2,
-    "style": 4,
+    "className": 1,
+    "style": 2,
     "colour": 0
   }
 }

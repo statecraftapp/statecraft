@@ -43,7 +43,7 @@ pub const MAX_APPLY_FILES: usize = 64;
 pub const MAX_APPLY_TOTAL_BYTES: usize = 8_000_000;
 
 /// Extensions we will write. Port of `writeGuard.ts:WRITABLE_EXTENSIONS`.
-/// Deliberately excludes `.sh`, binaries, and extensionless files.
+/// Excludes `.sh`, binaries, and extensionless files.
 const WRITABLE_EXTENSIONS: &[&str] = &[
     "tsx", "ts", "jsx", "js", "mjs", "cjs", "vue", "svelte", "css", "scss", "sass", "less",
     "json", "html", "md", "mdx", "svg", "txt", "yml", "yaml", "graphql", "gql",
@@ -54,23 +54,19 @@ const WRITABLE_EXTENSIONS: &[&str] = &[
 /// is run by a toolchain.
 const NEW_FILE_EXTENSIONS: &[&str] = &["png", "jpg", "gif", "webp", "avif"];
 
-/// Asks the user to approve a set of file writes, showing them the list.
+/// Asks the user to approve a set of file writes.
 ///
-/// Injected rather than called directly so `core` stays free of Tauri: the tray
-/// supplies a native dialog, and tests supply a closure. It returns `false` for
-/// "no", and a confirm that cannot be shown must also return `false` rather
-/// than defaulting to yes.
+/// Injected so `core` stays independent of Tauri (native dialog in the tray,
+/// closure in tests). Must return `false` if confirmation is denied or cannot
+/// be shown.
 pub type ConfirmApply = std::sync::Arc<
     dyn Fn(Vec<PlannedFile>) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send>>
         + Send
         + Sync,
 >;
 
-/// What a serve socket is permitted to do. The import commands construct
-/// `ReadOnly` as a literal; only the tray's apply command, which shows a
-/// native confirmation first, can construct `Apply`. A `write` frame arriving
-/// on an import socket is not rejected by a check; it reaches no code at
-/// all.
+/// What a serve socket is permitted to do. Import commands construct `ReadOnly`;
+/// only the tray's apply command constructs `Apply` after user confirmation.
 pub enum ServeMode {
     ReadOnly,
     Apply(ApplySession),
@@ -78,10 +74,8 @@ pub enum ServeMode {
 
 /// State for one apply: what was proposed, and what has been staged so far.
 pub struct ApplySession {
-    /// Repo-relative prefixes writes are confined to (the design system's own
-    /// source tree). `None` means unresolved, which denies everything here.
-    /// The read path is more permissive, but an unscoped write is not a safe
-    /// default.
+    /// Repo-relative prefixes writes are confined to (the design system's
+    /// source tree). `None` fails closed and denies all writes.
     pub allowed_prefixes: Option<Vec<String>>,
     /// Where staged bodies land, outside the repo being modified.
     pub staging_dir: PathBuf,
@@ -89,17 +83,14 @@ pub struct ApplySession {
     pub plan: Vec<PlannedFile>,
     /// Whether the user has confirmed this plan.
     pub confirmed: bool,
-    /// The native confirmation. Non-suppressible: there is no "don't ask
-    /// again", because each apply is a separate decision about the user's own
-    /// working tree.
+    /// Non-suppressible user confirmation callback invoked for each apply.
     pub confirm: ConfirmApply,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PlannedFile {
     pub rel: String,
-    /// sha256 of the file as the worker materialized it. A staleness interlock
-    /// rather than a security control; see [`check_preconditions`].
+    /// sha256 of the file as read by the worker (staleness check; see [`check_preconditions`]).
     #[serde(rename = "sha256Before")]
     pub sha256_before: String,
     #[serde(rename = "sha256After")]
@@ -111,8 +102,7 @@ pub struct PlannedFile {
     pub create: bool,
 }
 
-/// Why a planned file was refused. Returned per-path so the UI can say which
-/// file and why, rather than "the apply failed".
+/// Per-path refusal reason surfaced in the UI.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RejectedPath {
     pub rel: String,
@@ -129,12 +119,8 @@ fn normalized(rel: &str) -> String {
 /// Port of `writeGuard.ts:EXECUTABLE_CONFIG_PATTERNS`, plus `.git/**` and
 /// `.github/**` which are unconditional here.
 ///
-/// Kept separate from the secret deny-list on purpose. On the read path a
-/// leaked `.git/config` is a confidentiality problem; on the write path a
-/// written `.git/hooks/post-commit` is arbitrary code execution at the
-/// engineer's next commit. The list is the same but the blast radius is not,
-/// and a future edit to the deny-list must not be able to silently weaken
-/// this.
+/// Kept separate from the read-path secret deny-list so edits to secret
+/// filtering cannot weaken write-path code-execution guards.
 pub fn is_execution_capable_rel(rel: &str) -> bool {
     let lower = normalized(rel);
     let segments: Vec<&str> = lower.split('/').collect();
@@ -148,7 +134,7 @@ pub fn is_execution_capable_rel(rel: &str) -> bool {
 
     let base = segments.last().copied().unwrap_or("");
 
-    // `*.config.{js,cjs,mjs,ts,mts,cts}` — vite/webpack/rollup/babel/jest/…
+    // `*.config.{js,cjs,mjs,ts,mts,cts}` (vite, webpack, rollup, babel, jest, etc.)
     if let Some(stem) = base.strip_suffix(".js")
         .or_else(|| base.strip_suffix(".cjs"))
         .or_else(|| base.strip_suffix(".mjs"))
@@ -239,9 +225,7 @@ pub fn reject_reason_with_limit(
         return Some("file type is not writable".to_string());
     }
     match allowed_prefixes {
-        // An unresolved scope denies on the write path. The read path treats
-        // an unresolvable manifest as "unscoped, with a warning" because a
-        // wrong read is recoverable, and a wrong write is not.
+        // Fail closed when write scope is unresolved.
         None => return Some("the design system's source tree could not be determined".to_string()),
         Some(prefixes) if !within_prefixes(&norm, prefixes) => {
             return Some("outside the design system's source tree".to_string());
@@ -648,13 +632,10 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
 /// Confirm every target still matches what the worker read.
 ///
 /// Returns the paths that have drifted. The caller rejects the whole plan on
-/// any drift, so a change is never half-applied against a file someone edited
-/// underneath us.
+/// any drift so a change is never half-applied against locally edited files.
 ///
-/// This is a staleness interlock rather than a security control, and it does
-/// not need to be trusted: a lying worker can only make us overwrite a file we
-/// were already about to overwrite, one that passed every rule in
-/// [`reject_reason`]. It exists to stop a stale preview clobbering newer work.
+/// Staleness check only (not a security boundary): prevents a stale preview
+/// from overwriting newer local edits.
 pub fn check_preconditions(root: &Path, plan: &[PlannedFile]) -> Result<Vec<String>> {
     let mut drifted = Vec::new();
     for f in plan {
@@ -684,15 +665,10 @@ pub fn check_preconditions(root: &Path, plan: &[PlannedFile]) -> Result<Vec<Stri
 /// Resolve a target for writing, refusing symlinks and anything whose real
 /// parent escapes the root.
 ///
-/// We never write through a link: a benign-looking `src/components/Button.tsx`
-/// could be a symlink to `~/.zshrc`, and following it would place agent output
-/// outside everything above.
+/// Never write through a symlink (e.g. a component path pointing outside the repo).
 pub fn resolve_write_target(root: &Path, rel: &str) -> Result<PathBuf> {
-    // Canonicalize the root here rather than trusting the caller to have done
-    // it. `serve_folder_run` does, but this is a security primitive and must
-    // hold in isolation. On macOS the difference is not hypothetical:
-    // `/var/...` is a symlink to `/private/var/...`, so comparing a realpath'd
-    // parent against a non-realpath'd root rejects every legitimate write.
+    // Canonicalize root here so this guard holds in isolation (on macOS, /var
+    // symlinks to /private/var, so real_parent would not match a non-canonical root).
     let root = fs::canonicalize(root)
         .with_context(|| format!("resolving root {}", root.display()))?;
     let root = root.as_path();
@@ -758,8 +734,7 @@ pub fn resolve_create_target(root: &Path, rel: &str) -> Result<PathBuf> {
     Ok(candidate)
 }
 
-/// One entry in the on-disk journal, so a crash mid-apply is diagnosable and
-/// reversible rather than mysterious.
+/// One entry in the on-disk journal for crash recovery and undo.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct JournalEntry {
     pub rel: String,
@@ -818,11 +793,10 @@ pub fn commit_staged(
 /// Copy each target aside, then write the approved bytes over it.
 ///
 /// `bodies[i]` is the content of `plan[i]`, already checked against its
-/// `sha256_after`. Each file is written to a new temporary file in its own
-/// folder and renamed into place there ([`crate::confined_fs::write_file`]),
-/// so each file is atomic. Whole-plan atomicity is not provided; see the
-/// module header. Returns the paths actually written, in order, so the
-/// caller can report "14 of 17" instead of implying all-or-nothing.
+/// `sha256_after`. Each file is written to a temporary file in its own folder
+/// and renamed into place ([`crate::confined_fs::write_file`]). Whole-plan
+/// atomicity is not provided; see the module header. Returns the paths written,
+/// in order.
 pub fn commit_bytes(
     root: &Path,
     run_id: &str,
@@ -1058,21 +1032,17 @@ mod tests {
             commit_staged(root, "run_commit_test", &plan, staging.path(), 1_700_000_000_000)
                 .expect("commit");
 
-        // The working tree actually changed…
         assert_eq!(written, vec!["src/components/Button.tsx".to_string()]);
         assert_eq!(
             fs::read(root.join("src/components/Button.tsx")).unwrap(),
             b"after"
         );
 
-        // …the original is recoverable…
         let backup = apply_state_dir("apply-backups", "run_commit_test")
             .unwrap()
             .join("src/components/Button.tsx");
         assert_eq!(fs::read(&backup).unwrap(), b"before");
 
-        // …and the journal records what happened, so a crash mid-pass is
-        // diagnosable rather than mysterious.
         let j: ApplyJournal =
             serde_json::from_slice(&fs::read(&journal).unwrap()).unwrap();
         assert_eq!(j.entries.len(), 1);

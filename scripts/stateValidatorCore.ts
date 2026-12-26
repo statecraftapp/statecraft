@@ -18,31 +18,15 @@ export interface ValidateInput {
   scope: string[];
   scopeNamespaces: string[];
   framework: Framework;
-  // Optional: alias entries like "default as Button" extracted from
-  // `scope:`. When present, the alias name is what JSX should reference;
-  // the validator allows the alias and quietly ignores the source name.
-  // Unmodified scope strings can be passed through; the validator re-parses
-  // them.
+  // Optional alias entries like "default as Button"; the alias name is allowed in JSX.
   scopeAliases?: string[];
-  // Optional: flat list of every named export from the published bundle.
-  // Used as a fallback known-good set: any identifier present here resolves
-  // even if it isn't listed in `scope:`. Dotted access `<Foo.Bar>` checks
-  // `Foo` against this union; `Bar` is not checked at all (the bundle
-  // export shape is flat, so sub-property checks need a runtime render).
+  // Optional named exports from the published bundle, used only to improve error hints.
   bundleExports?: string[];
-  // Optional: DS token groups, used to flag inline-style color literals
-  // that match a defined token's value. When omitted, the color-literal
-  // check is skipped entirely. Only `colors` is checked today — other
-  // token groups (spacing/radii/fontSizes) commonly use values shared by
-  // non-token CSS (`16px`, `8px`) so a value-match warning there would
-  // false-positive too often.
+  // Optional DS color tokens; inline color literals matching a token emit a warning.
   tokens?: {
     colors?: Record<string, unknown>;
   };
-  // Optional: class names extracted from the DS's emitted CSS (the sole
-  // authority; no hardcoded class table). When present, static `class` /
-  // `className` tokens are checked against it. Omit when Tailwind CDN is loaded
-  // in-frame or when CSS cannot be fetched, which disables the check.
+  // Optional class names extracted from the DS's CSS; omit to disable static class checking.
   cssClassNames?: string[];
 }
 
@@ -62,10 +46,7 @@ export interface ValidateError {
   identifier?: string;
   hintTitle?: string;
   hintSuggestion?: string;
-  // Severity: 'error' breaks the render, 'warning' is informational
-  // (rendered as a hint, doesn't fail `ok`). Defaults to 'error' when
-  // absent; existing CLI callers treat absence as 'error', preserving
-  // the original exit-code-1-on-any-error contract.
+  // Defaults to 'error' when absent; 'warning' does not fail ok.
   severity?: 'error' | 'warning';
 }
 
@@ -74,8 +55,7 @@ export interface ValidateResult {
   errors: ValidateError[];
 }
 
-// Re-exported aliases preserve the original CLI wrapper's named imports so
-// `validate-state.ts` doesn't need a rename pass.
+// Back-compat aliases for validate-state.ts.
 export type InputEnvelope = ValidateInput;
 export type ErrorJson = ValidateError;
 export type Result = ValidateResult;
@@ -117,11 +97,7 @@ const BANNED_MEMBER_PATTERNS: ReadonlyArray<{ object: string; property: string }
 
 const ALWAYS_IN_SCOPE = new Set(['React', 'Fragment']);
 
-// PascalCase JS globals. Only consulted by the JSX-expression identifier check
-// below, since tag names cannot be these, but `{Math.round(x)}` /
-// `{JSON.stringify(v)}` inside a prop or a child expression are ordinary and
-// must not be flagged.
-// Deliberately excludes anything in BANNED_GLOBALS, which has its own walker.
+// PascalCase JS globals allowed in JSX expressions (excludes BANNED_GLOBALS).
 const GLOBAL_BUILTINS = new Set([
   'Math', 'JSON', 'Object', 'Array', 'String', 'Number', 'Boolean', 'Date',
   'Promise', 'Map', 'Set', 'WeakMap', 'WeakSet', 'Symbol', 'RegExp', 'Error',
@@ -306,18 +282,9 @@ function collectJsxRefs(ast: AnyNode): JsxRef[] {
 }
 
 /**
- * Identifiers referenced from inside a `{…}` expression: prop values, children
- * expressions, ternary branches.
- *
- * `collectJsxRefs` above only sees `JSXOpeningElement` names, so an identifier
- * that never appears as a tag was invisible to the scope check. `Icon={IconFoo}`
- * is the case that matters: icon-prop APIs are common in component libraries,
- * and an undeclared icon there throws the same `ReferenceError` as an undeclared
- * tag, but used to reach the canvas unchallenged.
- *
- * Value position only: object keys, non-computed member properties, shorthand
- * values and binding targets are skipped, so `style={{ color: … }}` and
- * `{Math.round(x)}`-shaped code stay quiet. Locals are filtered by the caller.
+ * Identifiers referenced in value positions inside `{...}` JSX expressions
+ * (e.g. `Icon={IconFoo}`), skipping object keys, non-computed member properties,
+ * shorthand values, and binding targets.
  */
 function collectJsxExpressionRefs(ast: AnyNode): JsxRef[] {
   const refs: JsxRef[] = [];
@@ -356,8 +323,7 @@ function collectJsxExpressionRefs(ast: AnyNode): JsxRef[] {
           seen.add(key);
           refs.push({
             topName: name,
-            // `Foo.Bar` in an expression resolves the same way `<Foo.Bar>`
-            // does: only the root has to be bound.
+            // For Foo.Bar in an expression, only the root identifier needs to be bound.
             isMember: parent?.type === 'MemberExpression' && parent.object === anyNode,
             line,
             column,
@@ -480,16 +446,8 @@ function collectBannedReferences(ast: AnyNode, locals: ReadonlySet<string>): Ban
   return hits;
 }
 
-// Color-literal vs design-token check. The journey-import agent receives a
-// list of available tokens with values in its system prompt; this check
-// fires (as a warning, not an error) when an inline style literal matches a
-// known token value, so the agent can swap to the `var(--…)` form on
-// subsequent commits. It stays warning-only because forcing a fix doubles
-// round-trips for tokenized DSes that already have many literals. The prompt is
-// the primary fix; this is a teaching signal.
-//
-// Mirror of `cssVarSuffix` in services/journey-worker/src/dsReference.ts and
-// the resolver's TOKEN_CSS_PREFIX behavior; keep all three in sync.
+// Color-literal vs design-token warning check (warning-only to avoid extra round-trips).
+// Keep cssVarSuffix in sync with backend/lib/dsReference.ts and src/adapters/resolver.ts.
 function cssVarSuffix(name: string): string {
   return name
     .trim()
@@ -504,8 +462,7 @@ interface ColorHit {
   column: number;
 }
 
-// Canonical form for value-based equality. Returns null when `raw` doesn't
-// look like a CSS color the resolver would expose as a `var(--color-…)`.
+// Canonical color string for value matching, or null if not a supported CSS color.
 function normalizeColor(raw: string): string | null {
   const s = raw.trim().toLowerCase();
   if (s === '') return null;
@@ -541,10 +498,7 @@ interface TokenCandidate {
   varName: string;
 }
 
-// Multi-candidate lookup: a single normalized color value can map to many
-// tokens (e.g. demo-calendly's `#ffffff` is `textOnPrimary`, `bgPage` and
-// `bgCard` at once). The caller picks the right one based on the CSS property
-// the literal is used for, via pickColorToken().
+// Map normalized color values to candidate tokens (multiple tokens can share a value).
 function buildColorTokenLookup(
   colors: Record<string, unknown> | undefined,
 ): Map<string, TokenCandidate[]> {
@@ -562,13 +516,8 @@ function buildColorTokenLookup(
   return out;
 }
 
-// Pick the best token-candidate for a given CSS property. The bias is
-// intentionally minimal: only the three common property buckets where
-// "wrong but value-matched" would be visible after a rebrand.
-//   background* → tokens with bg/surface/page/card in the key
-//   border*     → tokens with border in the key
-//   color/fill/stroke → tokens with text/fg in the key
-// Anything else falls back to the first candidate (YAML insertion order).
+// Bias ambiguous color-token matches by CSS property (background -> bg/surface/page/card,
+// border -> border, color/fill/stroke -> text/fg); falls back to first candidate.
 function pickColorToken(
   candidates: TokenCandidate[],
   propertyName: string | null,
@@ -685,19 +634,8 @@ function colorHitErrors(hits: ColorHit[]): ValidateError[] {
   }));
 }
 
-// ---- Unknown-class-name check -------------------------------------------
-//
-// The backstop for a class name the agent wrote from memory. A journey run on
-// primefaces/sakai-vue committed `class="layout-main"`; the design system's
-// 2 MB of emitted CSS contains that string zero times, and the rule that
-// actually clears the fixed sidebar is `.layout-static .layout-main-container`.
-// Content rendered under the sidebar, and nothing reported a problem: the SSR
-// render check returned ok/0-failures, because class names are invisible to
-// `renderToString`.
-//
-// Only static class values are checked. A bound `:class` / `className={expr}`
-// is skipped, since its value is not knowable here and guessing would produce
-// false positives.
+// Static class-name check against the DS's emitted CSS.
+// Dynamic bindings (:class / className={expr}) are skipped.
 
 interface ClassSlot {
   token: string;
@@ -705,14 +643,10 @@ interface ClassSlot {
   column: number;
 }
 
-// Tokens we never flag, because absence from the CSS says nothing about them.
+// Skip tokens that aren't plain CSS class identifiers.
 function isUncheckableClassToken(token: string): boolean {
   if (token.length === 0) return true;
-  // Interpolation leftovers, Vue/JSX expression fragments and Tailwind
-  // arbitrary values with a literal inside are not plain class names.
   if (/[{}$()[\]'"\\]/.test(token)) return true;
-  // A leading digit is not a valid CSS identifier start; whatever it is, it
-  // isn't something the DS's stylesheet could have defined under that name.
   if (/^\d/.test(token)) return true;
   return false;
 }
@@ -728,13 +662,8 @@ function splitClassAttr(value: string, line: number, column: number): ClassSlot[
 }
 
 /**
- * Nearest plausible class name, biased toward the failure this check exists for.
- *
- * `findNearMatch`'s edit-distance-1 rule is right for component identifiers
- * and useless here: `layout-main` → `layout-main-container` is ten edits away
- * and is the mistake actually being made. So prefix relationships come first,
- * covering an agent that dropped or invented a trailing segment, and edit
- * distance is the fallback for an ordinary typo.
+ * Find the nearest CSS class name: prefers prefix matches (e.g. `layout-main` ->
+ * `layout-main-container`) before falling back to edit distance 1.
  */
 function findNearClassName(token: string, candidates: readonly string[]): string | null {
   let bestPrefix: string | null = null;
@@ -788,8 +717,7 @@ function collectReactClassSlots(ast: AnyNode): ClassSlot[] {
     if (name.name !== 'className' && name.name !== 'class') return;
     const value = node.value as AnyNode | undefined;
     if (!value) return;
-    // `className="a b"` is the only fully-static form. An expression container
-    // holding a bare string literal counts too; anything computed does not.
+    // Check static string literals and single-string expression containers only.
     let text: string | null = null;
     let loc: { line: number; column: number } | undefined;
     if (value.type === 'StringLiteral') {
@@ -820,9 +748,7 @@ function banErrorHint(name: string): { hintTitle: string; hintSuggestion: string
   };
 }
 
-// Resolve scope + aliases into a single "names that should resolve" set.
-// Plain entries pass through unchanged. An `"X as Y"` entry contributes the
-// alias (Y) rather than the source (X), because JSX references the alias.
+// Resolve scope + aliases into bound names ("X as Y" contributes Y).
 // Mirrors `buildScope` in src/adapters/resolverShared.ts.
 function resolveScopeNames(scope: readonly string[], scopeAliases: readonly string[] | undefined): Set<string> {
   const out = new Set<string>();
@@ -842,14 +768,10 @@ function resolveScopeNames(scope: readonly string[], scopeAliases: readonly stri
 }
 
 /**
- * Mirror of the frontend `wrapMultiRootJsx` (src/utils/astUtils.ts, issue #91).
- * React forces a single root, but Statecraft lets designers author N top-level
- * elements and wraps them in a Fragment so the daemon `_status.md` validator
- * agrees with the canvas instead of emitting a false "Adjacent JSX elements"
- * parse error. Detect 2+ top-level JSX statements (or a same-line `<div/><div/>`
- * that only parses once wrapped) and wrap on a single line so interior line
- * numbers in downstream diagnostics are preserved. Non-JSX/genuinely broken
- * source is left unwrapped so its real error still surfaces.
+ * Mirror of `wrapMultiRootJsx` (`src/utils/astUtils.ts`).
+ * Wraps multi-root JSX in a single-line Fragment so line numbers are preserved
+ * and the validator matches canvas behavior. Leaves genuinely invalid syntax
+ * unwrapped so parse errors report their original location.
  */
 export function fragmentWrapIfMultiRoot(code: string): { code: string; wrapped: boolean } {
   let topLevelJsxCount = -1;
@@ -869,10 +791,7 @@ export function fragmentWrapIfMultiRoot(code: string): { code: string; wrapped: 
       }
     }
   } catch {
-    // Bare program parse failed. A same-line wrap rescues genuine multi-root
-    // (`<div/><div/>`); if that does not parse either, it is a real syntax
-    // error, so leave it unwrapped and let validateReact report the original
-    // location.
+    // Retry wrapped in a fragment for same-line multi-root JSX (<div/><div/>); otherwise leave unwrapped.
     try {
       babelParse(`<>${code}</>`, { sourceType: 'module', plugins: ['jsx'], errorRecovery: false });
       return { code: `<>${code}</>`, wrapped: true };
@@ -937,9 +856,7 @@ function validateReact(input: ValidateInput): ValidateResult {
     if (GLOBAL_BUILTINS.has(ref.topName)) continue;
     if (!isPascalCase(ref.topName)) continue;
     if (!haveAnyKnownSet) {
-      // Empty scope and empty bundle-exports leave no way to validate
-      // identifiers. Emit a soft warning so agents are not silently
-      // rewarded for using anything they want. It does not fail `ok`.
+      // Warn (without failing ok) when neither scope nor bundleExports is configured.
       errors.push({
         class: 'scopeUnknown',
         severity: 'warning',
@@ -953,21 +870,12 @@ function validateReact(input: ValidateInput): ValidateResult {
       });
       continue;
     }
-    // Only what the runtime binds counts as resolved. Both render paths bind
-    // exactly the YAML `scope:` list plus a `scopeNamespace` alias; see
+    // Only names bound at runtime (YAML `scope:` + `scopeNamespaces`, matching
     // `resolveByNames` in `buildReactFrameSrcdoc.ts` and `buildScope` in
-    // `src/adapters/resolverShared.ts`. A name that the bundle merely exports
-    // is never put in the react-live scope.
-    //
-    // Accepting `bundleExports` here made the validator's allow-list larger
-    // than the runtime's bind-list, which let a state validate green and then
-    // throw `ReferenceError` on the canvas as a blank frame. The set is kept
-    // only to sharpen the hint below.
+    // `src/adapters/resolverShared.ts`) count as resolved. `bundleExports` is
+    // only used for error hints below.
     if (ref.isMember) {
-      // For `<Foo.Bar />` the leftmost identifier must be in scope or be a
-      // namespace alias (which binds the whole module object). The
-      // sub-property (`Bar`) is not validated: runtime-attached statics
-      // (`Header.LeftItem = LeftItem`) can only be confirmed by a real render.
+      // For <Foo.Bar />, only Foo is checked; sub-properties may be attached at runtime.
       if (scope.has(ref.topName) || namespaces.has(ref.topName)) continue;
     } else {
       if (scope.has(ref.topName)) continue;
@@ -987,8 +895,6 @@ function validateReact(input: ValidateInput): ValidateResult {
       identifier: ref.topName,
     };
     if (bundleExports.has(ref.topName)) {
-      // It exists but is not wired up: a design-system manifest gap rather than
-      // a typo, and the fix is a one-line YAML edit.
       error.message = `<${ref.topName}> is exported by the design system's bundle but not declared in its \`scope:\``;
       error.hintTitle = `\`${ref.topName}\` isn't bound at render`;
       error.hintSuggestion = `Only names listed in the design-system YAML's \`scope:\` array are available to a state — a bundle export alone isn't enough. Add \`${ref.topName}\` to \`scope:\`, or use a component that's already declared.`;
@@ -1025,16 +931,9 @@ function collectVueSfcBlockErrors(root: unknown): ValidateError[] {
   const children = (root as { children?: unknown[] } | null)?.children;
   if (!Array.isArray(children)) return out;
 
-  // The first top-level element decides which failure this is. `parse` was
-  // called with `comments: false`, so only whitespace text can precede it —
-  // the same thing `extractTemplate`'s leading-whitespace skip allows.
+  // Leading whitespace/comments are legal before <template> (matches extractTemplate).
   let sfcTemplateSeen = false;
-  // Whether ordinary markup has already appeared at the top level. It changes
-  // what the "no template yet" message can truthfully say: with nothing before
-  // it, the file literally starts with the offending block; with markup before
-  // it, the block sits inside what the compiler is treating as the template,
-  // and telling the author to "move <template> to the top" names a block that
-  // may not exist.
+  // Tracks whether top-level markup appeared before a <script>/<style> block.
   let markupSeen = false;
   for (const child of children) {
     const n = child as
@@ -1046,12 +945,10 @@ function collectVueSfcBlockErrors(root: unknown): ValidateError[] {
         })
       | null;
     if (!n || typeof n !== 'object') continue;
-    // TEXT (2) that is pure whitespace, and COMMENT (3), are skipped rather
-    // than ending the scan: both are legal above the template block.
+    // Skip whitespace TEXT (2) and COMMENT (3) nodes.
     if (n.type === 2) {
       if (typeof n.content === 'string' && n.content.trim() === '') continue;
-      // Real top-level text before the template means this is a bare fragment,
-      // not an SFC. Nothing to say about it.
+      // Non-whitespace top-level text means a bare fragment, not an SFC.
       return out;
     }
     if (n.type === 3) continue;
@@ -1059,8 +956,6 @@ function collectVueSfcBlockErrors(root: unknown): ValidateError[] {
 
     const tag = n.tag.toLowerCase();
     if (tag === 'template' && !sfcTemplateSeen && !isSlotTemplate(n.props)) {
-      // This is the block `extractTemplate` will take. Anything after it is
-      // discarded.
       sfcTemplateSeen = true;
       continue;
     }
@@ -1127,10 +1022,7 @@ function collectVueSfcBlockErrors(root: unknown): ValidateError[] {
   return out;
 }
 
-// `<template #icon>` / `<template v-slot:icon>` is slot syntax, not an SFC
-// block. `extractTemplate` makes the same exclusion, for the same reason: a
-// halo-dev import once had its layout eaten because the inner slot template
-// was taken as the SFC opener.
+// Exclude slot templates (<template #icon> / <template v-slot:icon>), matching extractTemplate.
 function isSlotTemplate(props: unknown): boolean {
   if (!Array.isArray(props)) return false;
   return props.some((p) => {
@@ -1164,8 +1056,7 @@ function validateVue(input: ValidateInput): ValidateResult {
     offsetColumn: number;
   }
   const exprs: Expr[] = [];
-  // Also collect the component tags we see. Vue templates reference components
-  // by tag rather than via JSX identifiers, so we walk separately.
+  // Component tags in Vue templates (resolved separately from JS expressions).
   interface VueTagRef {
     name: string;
     line: number;
@@ -1173,9 +1064,7 @@ function validateVue(input: ValidateInput): ValidateResult {
   }
   const tagRefs: VueTagRef[] = [];
 
-  // Style attributes/bindings discovered during the walk. We pass them
-  // through buildColorTokenLookup later so the AST walk doesn't need to
-  // know about token state.
+  // Style attributes/bindings collected for the color-token check.
   interface StyleSlot {
     kind: 'static' | 'bound';
     source: string;
@@ -1183,8 +1072,7 @@ function validateVue(input: ValidateInput): ValidateResult {
     offsetColumn: number;
   }
   const styleSlots: StyleSlot[] = [];
-  // Static `class="…"` values. `:class` / `v-bind:class` are deliberately not
-  // collected; see the ClassSlot block above.
+  // Static class="..." values only (:class / v-bind:class are skipped).
   const classSlots: ClassSlot[] = [];
 
   const walkVueNode = (node: unknown): void => {
@@ -1201,11 +1089,7 @@ function validateVue(input: ValidateInput): ValidateResult {
       value?: unknown;
       loc?: { start?: { line: number; column: number } };
     };
-    // ELEMENT (type 1): records the tag name. Vue compiler's ElementNode
-    // distinguishes "component" from "element" via `tagType` (0=ELEMENT,
-    // 1=COMPONENT, 2=SLOT, 3=TEMPLATE). For our purposes any PascalCase
-    // tag is a component-like reference; Vue runtime would attempt to
-    // resolve it from the iframe's import scope.
+    // Treat any PascalCase element tag as a component reference.
     if (n.type === 1 /* ELEMENT */ && typeof n.tag === 'string') {
       const start = n.loc?.start;
       if (n.tag.length > 0 && isPascalCase(n.tag)) {
@@ -1216,7 +1100,7 @@ function validateVue(input: ValidateInput): ValidateResult {
         });
       }
     }
-    // ATTRIBUTE (type 6) with `name === 'class'` — a static class list.
+    // Static class attribute.
     if (n.type === 6 && (n.name === 'class' || n.name === 'className')) {
       const v = n.value as { content?: string; loc?: { start?: { line: number; column: number } } } | undefined;
       if (v && typeof v.content === 'string') {
@@ -1225,8 +1109,7 @@ function validateVue(input: ValidateInput): ValidateResult {
         );
       }
     }
-    // ATTRIBUTE (type 6) with `name === 'style'` — static CSS string. Vue's
-    // AttributeNode shape: `{ name, value: { content, loc } }`.
+    // Static style attribute.
     if (n.type === 6 && n.name === 'style') {
       const v = n.value as { content?: string; loc?: { start?: { line: number; column: number } } } | undefined;
       if (v && typeof v.content === 'string') {
@@ -1238,9 +1121,7 @@ function validateVue(input: ValidateInput): ValidateResult {
         });
       }
     }
-    // DIRECTIVE (type 7) — `v-bind:style` / `:style`. We also want bind
-    // arg.content === 'style'. The `exp` is a SIMPLE_EXPRESSION whose
-    // content is the source JS.
+    // Bound :style / v-bind:style directive.
     if (n.type === 7 && n.name === 'bind') {
       const arg = n.arg as { content?: unknown } | undefined;
       if (arg && arg.content === 'style') {
@@ -1275,16 +1156,12 @@ function validateVue(input: ValidateInput): ValidateResult {
   };
   walkVueNode(parsed);
 
-  // Color-literal vs token check. Runs against discovered style slots so the
-  // agent gets the same nudge in Vue projects as in React projects.
   const colorLookup = buildColorTokenLookup(input.tokens?.colors);
   if (colorLookup.size > 0) {
     const hits: ColorHit[] = [];
     for (const slot of styleSlots) {
       if (slot.kind === 'static') {
-        // A plain CSS string. Split it into `prop:value` declarations so token
-        // selection can use the property name (`background: #fff` should
-        // prefer a bg-* token over a textOnPrimary-named one).
+        // Parse CSS declarations so pickColorToken can use the property name.
         const decls = slot.source.split(';');
         for (const decl of decls) {
           const colon = decl.indexOf(':');
@@ -1307,8 +1184,6 @@ function validateVue(input: ValidateInput): ValidateResult {
           }
         }
       } else {
-        // A bound expression. Try to parse it as a JS object literal and walk
-        // it.
         let exprAst: AnyNode;
         try {
           exprAst = babelParseExpression(slot.source, { plugins: [] }) as unknown as AnyNode;
@@ -1352,10 +1227,7 @@ function validateVue(input: ValidateInput): ValidateResult {
     }
   }
 
-  // Vue parity check (new in v2): component-tag references resolve against
-  // `scope ∪ namespaces`, the names the runtime binds, mirroring the React
-  // path. Sub-property references (`<icons.heart>` in templates) are not a
-  // standard Vue pattern, so no dotted-member handling is needed.
+  // Check PascalCase Vue component tags against scope and namespaces (matching React).
   const scope = resolveScopeNames(input.scope, input.scopeAliases);
   const namespaces = new Set(input.scopeNamespaces);
   const bundleExports = new Set(input.bundleExports ?? []);
@@ -1377,8 +1249,6 @@ function validateVue(input: ValidateInput): ValidateResult {
       });
       continue;
     }
-    // See the React path for why `bundleExports` is not accepted here: it
-    // records what the bundle exports, not what the runtime binds.
     if (scope.has(ref.name) || namespaces.has(ref.name)) continue;
 
     const candidates = [...scope, ...namespaces, ...bundleExports];

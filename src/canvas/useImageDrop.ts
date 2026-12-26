@@ -1,19 +1,7 @@
-// Canvas-side capture layer for dropping/pasting image files onto the canvas
-// (issue #198).
-//
-// Native drag-drop and clipboard-paste fire INSIDE the cross-origin canvas
-// iframe, which has no Backend auth and can't upload anything. So this hook
-// catches the `File`, ships it up to the editor over the command port
-// (`request-image-upload`), and waits for the editor to upload it and reply
-// with a ready-to-insert `<img>` snippet (`image-upload-result`). The snippet
-// then commits through `commitSnippetAtTarget` — the exact same drop machinery
-// the component palette uses (intra-frame / cross-frame / empty-canvas-spawns-
-// a-frame).
-//
-// Native DnD (`dragover`/`drop`/`paste`) is a disjoint event family from the
-// canvas's pointer-based drag, so there's no collision with frame/element drag.
-// The sandbox (`allow-scripts allow-same-origin`) does not block reading
-// `dataTransfer.files` / `clipboardData`.
+// Canvas-side handler for image drag-and-drop and clipboard paste.
+// Ships the `File` to the editor over `commandPort` (`request-image-upload`)
+// since the cross-origin canvas has no Backend auth, then commits the returned
+// `<img>` snippet via `commitSnippetAtTarget`.
 
 import { useEffect, useRef } from 'react';
 import { useProject } from './contexts/CanvasProjectContext';
@@ -36,12 +24,9 @@ import {
 } from '../utils/canvasDragRegistry';
 import { showHint } from '../utils/transientHintStore';
 
-// Where a pending upload will land once its result returns. The frame is held
-// by id (not the live API object) so it re-resolves correctly across the async
-// upload gap — a frame may unmount/re-register meanwhile. `canvasTarget` is
-// always a viable fallback point: if the target frame is gone by the time the
-// upload returns, we spawn a fresh frame there instead of silently dropping the
-// (already-recorded, already-stored) image.
+// Target captured at drop/paste time. Holds `frameId` rather than the live
+// frame object so it re-resolves after the async upload, falling back to
+// `canvasTarget` if the frame unmounted in the meantime.
 interface PendingDrop {
     frameId: string | null;
     target: CommitTarget | null;
@@ -54,9 +39,8 @@ export function useImageDrop(): void {
     const depsRef = useRef({ addFrame, isReadOnly, isVue, enteredFrameId, activeStateId });
     depsRef.current = { addFrame, isReadOnly, isVue, enteredFrameId, activeStateId };
 
-    // requestId → drop target, resolved at drop/paste time and consumed on result.
+    // requestId -> drop target, resolved at drop/paste time.
     const pendingRef = useRef<Map<string, PendingDrop>>(new Map());
-    // Frame currently showing a drop indicator during a drag-over.
     const hoverFrameRef = useRef<ReturnType<typeof findStateFrameAtPoint>>(null);
 
     useEffect(() => {
@@ -83,16 +67,13 @@ export function useImageDrop(): void {
             setCanvasDropPreview(null);
         };
 
-        // dragover/drop carry no File metadata, but `types` reports 'Files' when
-        // OS files are being dragged — enough to know to take over.
+        // `dragover` doesn't expose File objects, only `types` containing `'Files'`.
         const isFileDrag = (dt: DataTransfer | null): boolean =>
             !!dt && Array.from(dt.types).includes('Files');
 
         const onDragOver = (e: DragEvent) => {
             if (!isFileDrag(e.dataTransfer)) return;
-            // Cancel the browser default for ANY file drag — otherwise the drop
-            // (below) falls through to the browser opening the file, replacing
-            // the canvas iframe. Must happen before the read-only bail.
+            // Prevent default on any file drag before the read-only check so the browser doesn't navigate to the file.
             e.preventDefault();
             if (depsRef.current.isReadOnly) {
                 if (e.dataTransfer) e.dataTransfer.dropEffect = 'none';
@@ -107,10 +88,7 @@ export function useImageDrop(): void {
                 hoverFrameRef.current = frame;
             }
             if (!frame) {
-                // Empty canvas → drop spawns a new frame. Show a plain dashed
-                // placeholder box at the cursor (no URL yet to render, and a
-                // framework-specific snippet would break in the other runtime,
-                // so empty `code` renders just the ghost box).
+                // Empty canvas: show a ghost drop box (empty `code` avoids framework-specific markup).
                 const pt = clientToCanvas(e.clientX, e.clientY);
                 if (pt) setCanvasDropPreview({ x: pt.x, y: pt.y, width: 240, height: 160, code: '' });
                 else setCanvasDropPreview(null);
@@ -126,8 +104,7 @@ export function useImageDrop(): void {
         };
 
         const onDragLeave = (e: DragEvent) => {
-            // Fires for inner-element boundaries too; only clear when the pointer
-            // has actually left the document (no related target).
+            // Only clear when leaving the document (ignore child element boundaries).
             if (e.relatedTarget) return;
             clearIndicator();
         };
@@ -150,7 +127,7 @@ export function useImageDrop(): void {
                 naturalWidth: w,
                 naturalHeight: h,
             };
-            // The File is structured-CLONED across the port — never transferred.
+            // Structured-cloned across the port (Blobs are not transferable).
             postOnPort<CommandPortMessage>(port, msg);
         };
 
@@ -166,9 +143,7 @@ export function useImageDrop(): void {
         };
 
         const onDrop = (e: DragEvent) => {
-            // Cancel the browser default for ANY file drag first (even read-only
-            // or non-image) — an un-cancelled file drop navigates the iframe to
-            // the file and blanks the canvas.
+            // Cancel default navigation for any file drop, even when read-only or non-image.
             if (!isFileDrag(e.dataTransfer)) return;
             e.preventDefault();
             clearIndicator();
@@ -176,14 +151,11 @@ export function useImageDrop(): void {
 
             const files = Array.from(e.dataTransfer?.files ?? []).filter((f) => f.type.startsWith('image/'));
             if (files.length === 0) {
-                // A non-image file (PDF/zip/folder) or a tab-drag with no File —
-                // nothing to place, but we already stopped the navigation.
                 showHint('Only image files can be dropped onto the canvas.');
                 return;
             }
 
-            // Canvas point under the cursor is the drop target for an empty-canvas
-            // drop AND the fallback if a targeted frame vanishes mid-upload.
+            // Used for empty-canvas drops and as fallback if the target frame unmounts mid-upload.
             const canvasTarget = clientToCanvas(e.clientX, e.clientY);
             const frame = findStateFrameAtPoint(e.clientX, e.clientY);
             let base: PendingDrop;
@@ -211,17 +183,13 @@ export function useImageDrop(): void {
                     if (f) files.push(f);
                 }
             }
-            // Not an image paste (plain text / internal element copy) — let the
-            // canvas's own Cmd-V element-paste keydown handler deal with it.
+            // Non-image paste: let the canvas keydown paste handler run.
             if (files.length === 0) return;
             e.preventDefault();
-            // Tell the keydown element-paste (deferred a frame) to stand down, so
-            // an image paste doesn't ALSO re-paste a stale copied element (#198).
+            // Suppress the deferred keydown element-paste handler so a stale copied element isn't also pasted.
             markImagePasteHandled();
 
-            // No pointer position → target the entered/active frame, else a new
-            // frame at viewport center. The viewport-center point is also the
-            // fallback if the targeted frame vanishes during upload.
+            // Target the entered/active frame, or spawn a new frame at viewport center.
             const canvasTarget = clientToCanvas(window.innerWidth / 2, window.innerHeight / 2);
             const frameId = depsRef.current.enteredFrameId || depsRef.current.activeStateId || null;
             const frame = frameId ? getStateFrame(frameId) : null;
@@ -249,10 +217,7 @@ export function useImageDrop(): void {
                 showHint(cmd.error || 'Could not add image.');
                 return;
             }
-            // Re-resolve the frame now (it may have unmounted/re-registered
-            // during upload). If it's gone, `frame` is null and
-            // commitSnippetAtTarget falls back to spawning a fresh frame at the
-            // stashed canvasTarget — so a recorded image is never silently lost.
+            // Re-resolve frame after async upload; if gone, commitSnippetAtTarget falls back to canvasTarget.
             const frame = pending.frameId ? getStateFrame(pending.frameId) : null;
             const committed = commitSnippetAtTarget({
                 snippet: cmd.snippet,

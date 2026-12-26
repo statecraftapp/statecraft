@@ -59,11 +59,7 @@ export const me = query({
   },
 });
 
-// The sign-in identities linked to the current user, read straight off the
-// Backend-Auth `authAccounts` table (one row per provider). Read-only display
-// for Account → Profile → "Connected accounts" (issue #235); connect/disconnect
-// management is deferred. Providers configured in backend/auth.ts are
-// 'github' / 'google' / 'password'.
+// Linked sign-in providers ('github' | 'google' | 'password') for Account -> Profile.
 export const myConnectedAccounts = query({
   args: {},
   handler: async (ctx): Promise<{ provider: string }[]> => {
@@ -148,7 +144,7 @@ export const removeAvatar = mutation({
       try {
         await ctx.storage.delete(prior as Id<'_storage'>);
       } catch {
-        // Ignore — already deleted.
+        // Ignore if already deleted.
       }
     }
   },
@@ -191,8 +187,6 @@ export const applyUnsubscribe = internalMutation({
       .withIndex('by_unsubscribe_token', (q) => q.eq('unsubscribeToken', token))
       .unique();
     if (!row) return false;
-    // A lookup keyed by the category, so adding a fourth one is a single line
-    // here rather than another arm on a chain that silently defaults.
     const column = {
       invites: 'workspaceInvites',
       comments: 'commentNotifications',
@@ -212,8 +206,7 @@ export const getNotificationPreferences = query({
       .query('emailPreferences')
       .withIndex('by_user', (q) => q.eq('userId', userId))
       .unique();
-    // Default-on so the UI can render without a prior write. `runNotifications`
-    // is additionally optional on the row, so pre-existing rows also land here.
+    // Default all preferences to true when no row exists or optional fields are unset.
     return {
       workspaceInvites: prefs?.workspaceInvites ?? true,
       commentNotifications: prefs?.commentNotifications ?? true,
@@ -222,11 +215,7 @@ export const getNotificationPreferences = query({
   },
 });
 
-/**
- * Workspaces this person owns alone that other people are in. Deleting the
- * account would delete each of them and everyone's work in it, so the
- * account cannot be deleted until someone else is made an owner.
- */
+/** Workspaces where this user is the sole owner and other members exist; blocks account deletion. */
 export async function sharedWorkspacesOwnedAlone(
   ctx: QueryCtx,
   userId: Id<'users'>,
@@ -262,17 +251,9 @@ export const mySharedWorkspacesOwnedAlone = query({
   },
 });
 
-/**
- * Deletes an account and everything that belongs only to it. A workspace the
- * person owns alone is deleted with them; in any other workspace they are just
- * removed. Used by Account > Profile (deleting your own account) and by a
- * server admin on the Server setup page.
- */
+/** Delete an account, cascade-deleting sole-owner workspaces and removing memberships elsewhere. */
 export async function deleteUserAndData(ctx: MutationCtx, user: Doc<'users'>): Promise<void> {
   const userId = user._id;
-  // For each workspace the user belongs to: if they're the sole owner,
-  // cascade-delete the whole workspace; otherwise just drop their
-  // membership and leave the workspace intact for the remaining owners.
   const memberships = await ctx.db
     .query('workspaceMembers')
     .withIndex('by_user', (q) => q.eq('userId', userId))
@@ -299,10 +280,7 @@ export async function deleteUserAndData(ctx: MutationCtx, user: Doc<'users'>): P
     await ctx.db.delete(m._id);
   }
 
-  // Workspace invites this user sent (both pending and accepted). The
-  // invitedBy field is non-optional so we can't null it out — delete the
-  // rows. Accepted invites carry no operational state beyond the audit
-  // trail, so dropping them is acceptable.
+  // invitedBy is non-optional, so delete invites sent by this user.
   const sentInvites = await ctx.db
     .query('workspaceInvites')
     .withIndex('by_invited_by', (q) => q.eq('invitedBy', userId))
@@ -311,7 +289,6 @@ export async function deleteUserAndData(ctx: MutationCtx, user: Doc<'users'>): P
     await ctx.db.delete(inv._id);
   }
 
-  // Per-user tables — straightforward.
   const resetLinks = await ctx.db
     .query('passwordResetLinks')
     .withIndex('by_user', (q) => q.eq('userId', userId))
@@ -334,7 +311,6 @@ export async function deleteUserAndData(ctx: MutationCtx, user: Doc<'users'>): P
     .collect();
   for (const n of notifs) await ctx.db.delete(n._id);
 
-  // Ephemeral: attendance + presence rows the user left behind.
   const attendanceRows = await ctx.db
     .query('attendance')
     .withIndex('by_user', (q) => q.eq('userId', userId))
@@ -350,11 +326,7 @@ export async function deleteUserAndData(ctx: MutationCtx, user: Doc<'users'>): P
     await ctx.db.delete(row._id);
   }
 
-  // GitHub App installations the user owns. Drop the cached short-lived
-  // tokens for each installation alongside the install row itself — the
-  // tokens table is keyed by installationId, not userId, so we have to
-  // walk through the install rows to find the right token rows. Pending
-  // manage-repos OAuth state rows are user-scoped, drop those too.
+  // githubInstallationTokens is keyed by installationId, so delete tokens via each install row.
   const installs = await ctx.db
     .query('githubInstallations')
     .withIndex('by_user', (q) => q.eq('userId', userId))
@@ -377,7 +349,6 @@ export async function deleteUserAndData(ctx: MutationCtx, user: Doc<'users'>): P
     await ctx.db.delete(s._id);
   }
 
-  // Figma account connection + any pending Figma OAuth state rows.
   const figmaConns = await ctx.db
     .query('figmaConnections')
     .withIndex('by_user', (q) => q.eq('userId', userId))
@@ -391,10 +362,7 @@ export async function deleteUserAndData(ctx: MutationCtx, user: Doc<'users'>): P
     await ctx.db.delete(s._id);
   }
 
-  // Auth cleanup: accounts + verification codes tied to them, sessions +
-  // refresh tokens/verifiers tied to them. Leaving any behind would
-  // either orphan credentials or, worse, leave a valid session for a
-  // deleted user.
+  // Delete auth accounts, verification codes, sessions, refresh tokens, and verifiers.
   const accounts = await ctx.db
     .query('authAccounts')
     .withIndex('userIdAndProvider', (q) => q.eq('userId', userId))
@@ -428,7 +396,6 @@ export async function deleteUserAndData(ctx: MutationCtx, user: Doc<'users'>): P
     await ctx.db.delete(sess._id);
   }
 
-  // Avatar blob — only if it's a storage id, not an external URL.
   const image = user.image;
   if (image && !image.startsWith('http://') && !image.startsWith('https://')) {
     try {
@@ -449,7 +416,6 @@ export const deleteAccount = mutation({
     const user = await ctx.db.get(userId);
     if (!user) throwAppError('NOT_FOUND', { resource: 'user' });
 
-    // Typed-email confirmation — proof-of-intent, case-insensitive.
     const typed = confirmEmail.trim().toLowerCase();
     const actual = user.email?.trim().toLowerCase() ?? '';
     if (!actual || typed !== actual) {
@@ -508,28 +474,14 @@ export const updateNotificationPreferences = mutation({
   },
 });
 
-// -----------------------------------------------------------------------------
-// GitHub App — installation-based repo access.
-//
-// The editor uses `listGithubInstallations` for the Account → GitHub access
-// section and the top-of-picker chip row in import forms;
-// `listInstallationRepos` resolves the dropdown for the selected
-// installation. Sign-in OAuth is identity-only (see `backend/auth.ts`) — repo
-// access lives entirely on the App-installation side.
-//
-// `githubInstallations` row exists for the user.
-// -----------------------------------------------------------------------------
+// GitHub App installation-based repo access (sign-in OAuth in backend/auth.ts is identity-only).
 
-// Public meta about the deployed GitHub App so the frontend can build the
-// "Install GitHub App" link without hardcoding the slug. Returns the slug
-// configured for this deployment (dev vs prod each have their own app).
+// Public GitHub App metadata for building the "Install GitHub App" link.
 export const githubAppMeta = query({
   args: {},
   returns: v.object({ slug: v.union(v.string(), v.null()), webUrl: v.string() }),
   handler: async () => {
-    // Without the app ID, private key and webhook secret, an install is never
-    // recorded and no token can be minted. Offering "Install GitHub App" then
-    // sends people through GitHub for nothing, so report no app at all.
+    // Only report a slug when all required GitHub App env vars are configured.
     const slug = process.env.GITHUB_APP_SLUG?.trim();
     const complete =
       !!slug &&
@@ -552,9 +504,6 @@ export const _getInstallationForUser = internalQuery({
   },
 });
 
-// One row per (userId, installationId). The editor uses this for the Account
-// → GitHub access section and the account-chip row at the top of the import
-// pickers.
 export const listGithubInstallations = query({
   args: {},
   handler: async (ctx) => {
@@ -576,9 +525,7 @@ export const listGithubInstallations = query({
   },
 });
 
-// Stale-while-revalidate window for the per-installation repo cache. Webhooks
-// invalidate the cache (set to undefined) so a recent add/remove triggers an
-// immediate refresh; otherwise we treat cached data as good for 5 min.
+// Per-installation repo cache TTL; webhooks clear the cache immediately on changes.
 const REPO_CACHE_TTL_MS = 5 * 60 * 1000;
 
 export const listInstallationRepos = action({
@@ -607,9 +554,7 @@ export const listInstallationRepos = action({
     if (install.repositoriesCache && cacheAge < REPO_CACHE_TTL_MS) {
       return install.repositoriesCache;
     }
-    // Install-wide by necessity (the picker lists every repo), but read-only:
-    // metadata:read is the mandatory baseline and all `/installation/repositories`
-    // needs (issue #210 Finding 4).
+    // Read-only install-wide token: metadata:read is sufficient for /installation/repositories.
     const tokenRes = await ctx.runAction(internal.githubApp.getInstallationToken, {
       installationId,
       permissions: { metadata: 'read' },

@@ -38,10 +38,7 @@ const GENERATED_HEADER: &str =
 
 /// Write `content` to `path` only if it differs from the current on-disk
 /// contents. Returns `true` when a write actually happened.
-///
-/// Keeping this idempotent matters for two reasons: (1) we don't want a
-/// spurious file-changed event to bounce the watcher, and (2) hand-editing
-/// these files has no effect, which the user should discover quickly.
+/// Avoids spurious watcher events when content is unchanged.
 pub fn write_if_changed(path: &Path, content: &str) -> Result<bool> {
     let current = std::fs::read_to_string(path).ok();
     if current.as_deref() == Some(content) {
@@ -134,9 +131,7 @@ fn gate_by_version(min_required: &str, binary: &str) -> std::result::Result<(), 
     }
 }
 
-/// One-line CLAUDE.md pointer at the sync root. Claude Code reads both
-/// `AGENTS.md` and `CLAUDE.md` automatically, so rather than duplicate the
-/// body we point at the other file.
+/// One-line CLAUDE.md pointer at the sync root to avoid duplicating AGENTS.md.
 pub fn claude_md_pointer() -> String {
     "See AGENTS.md.\n".to_string()
 }
@@ -290,8 +285,7 @@ struct DsDoc {
     /// engine-aware "0 KB CSS" warning text in `_status.md`: for
     /// runtime-only engines (`emotion`, `compiled`, etc.) a 0 KB
     /// bundle is expected and reported as a neutral note instead
-    /// of a warning. Captured here rather than re-parsing the YAML
-    /// at warning-render time.
+    /// of a warning.
     css_engine: Option<String>,
     /// Top-level `unocss.build:` block (when set). Treated as "uses
     /// the UnoCSS dedicated block", carrying the same expectation as a
@@ -310,13 +304,9 @@ impl DsDoc {
     }
 }
 
-/// Whether the build reported `scope_empty` — the bundle exports components
-/// and the manifest exposes none of them, so nothing renders.
-///
-/// Read off the build's own warning rather than recomputed here, because the
-/// answer needs the bundle's export list and this renderer only has the YAML.
-/// Keying on the code keeps one definition of the condition
-/// (`bundler::scan_scope_empty`) rather than two that can disagree.
+/// True when the build emitted `scope_empty` (bundle exports components, manifest
+/// exposes none). Reuses the build warning (`bundler::scan_scope_empty`) since
+/// this renderer only has the YAML.
 fn has_scope_empty_warning(status: Option<&DesignSystemStatus>) -> bool {
     status.is_some_and(|s| s.warnings.iter().any(|w| w.code == "scope_empty"))
 }
@@ -700,9 +690,7 @@ fn sanitize_css_name(name: &str) -> String {
     s
 }
 
-/// Short "OK / FAIL / unchecked" stamp rendered inline in `_reference.md`.
-/// Deliberately a single line; the full error and hint live in
-/// `_status.md` to keep the catalog readable.
+/// Single-line "OK / FAIL / unchecked" stamp for `_reference.md` (details live in `_status.md`).
 fn short_status_stamp(status: Option<&DesignSystemStatus>) -> String {
     let Some(s) = status else {
         return "_unchecked_".to_string();
@@ -721,16 +709,13 @@ fn short_status_stamp(status: Option<&DesignSystemStatus>) -> String {
     }
 }
 
-/// Per-DS validation-status dossier, regenerated alongside `_reference.md`
-/// whenever status data changes. Intentionally a separate file so
-/// `_reference.md` can stay cheap and deterministic while `_status.md`
-/// carries the dynamic "what broke + how to fix it" content agents check
-/// after editing a YAML.
 /// Window during which a recent foreign-publish observation is surfaced
 /// in `_status.md`. After 5 minutes without a fresh observation the
-/// warning ages out, so a one-off race doesn't pollute the file forever.
+/// warning ages out.
 const FOREIGN_PUBLISH_WARNING_WINDOW_MS: f64 = 5.0 * 60.0 * 1000.0;
 
+/// Per-DS validation-status file, regenerated alongside `_reference.md`
+/// whenever status data changes.
 pub fn ds_status_md(
     items: &[(
         String,
@@ -1032,20 +1017,10 @@ canvas renders correctly without a frame wrapper.",
             }
         }
 
-        // Catalog-incomplete warning. Fires when `scope[]` is populated
-        // (the engineer hand-listed exports from `<slug>.exports.txt`,
-        // or copied them in from the schema docs) but `components[]` is
-        // empty. The bundle is published and templates work, but the
-        // editor's component palette has nothing to render, so the user
-        // cannot drag or insert anything. It warns loudly because
-        // Statecraft's core promise is "bring your components and
-        // prototype quickly", and an empty palette breaks the second
-        // half of that.
+        // Warn when `scope[]` is non-empty but `components[]` is empty
+        // (templates render, but the editor component palette is empty).
         if let Some(orphan_count) = catalog_orphan_count {
             let doc = parsed_doc.as_ref().unwrap();
-            // List the first ~10 orphaned scope entries verbatim so
-            // engineers know which components need catalog entries.
-            // Truncate beyond that to keep the file readable.
             const PREVIEW_LIMIT: usize = 10;
             let preview: Vec<String> = doc
                 .scope
@@ -1088,14 +1063,8 @@ canvas renders correctly without a frame wrapper.",
             );
         }
 
-        // Two-daemon contention warning. Surfaces when the most recent
-        // pull saw a `published_bundle.js_hash` that didn't match what
-        // we last self-published. Somebody else's daemon is rotating
-        // the bundle pointer behind our back, and any pair of saves
-        // racing across the two has a "last write wins" outcome that is
-        // hard to reason about. Ages out after
-        // FOREIGN_PUBLISH_WARNING_WINDOW_MS so a one-off blip clears
-        // on its own.
+        // Warn when another daemon/CI published a different bundle hash within
+        // `FOREIGN_PUBLISH_WARNING_WINDOW_MS`.
         if let Some(observed_at) = foreign_publish_observed_at {
             let now = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -1139,10 +1108,8 @@ save — confirm only one machine is responsible for publishing, and use \
 /// `Unchecked` is the initial state before the first validation run;
 /// `Checked` carries whatever errors the validator reported (empty = OK);
 /// `InfraError` means Node didn't run cleanly and we have no fresh result,
-/// so callers can fall back to the previous `Checked` value if they cached
-/// it. `Skipped` means the validator was deliberately not run for this
-/// state: a Vue project, say, where Layer 1 (Babel parse + scope check)
-/// doesn't apply and Layer 2 runtime errors are the authoritative signal.
+/// so callers can fall back to the previous `Checked` value if cached;
+/// `Skipped` means static validation does not apply (e.g. Vue projects).
 #[derive(Debug, Clone)]
 pub enum StaticStatus {
     Unchecked,
@@ -1182,10 +1149,9 @@ pub struct StateStatusItem {
     pub source_ext: &'static str,
 }
 
-/// Per-project state-render dossier. Regenerated by the daemon ~1s after
+/// Per-project state-render status file. Regenerated by the daemon ~1s after
 /// any state-file save and again whenever a poll of Backend's
-/// `stateRenderStatus` table returns a change. See sibling pattern
-/// `ds_status_md`.
+/// `stateRenderStatus` table returns a change.
 pub fn state_status_md(
     items: &[StateStatusItem],
     send_failures: u64,
@@ -1203,9 +1169,8 @@ moment after each save. Runtime errors are streamed from any open canvas; \
 if no client has the project open in the last ~60s, runtime checks are \
 treated as stale and omitted with a footer note per state.\n\n",
     );
-    // The extension is the project's, not this file's: an agent handed
-    // `.jsx` prose in a Vue project writes a file the daemon never adopts
-    // (`serializer::is_state_source_file`), and nothing else here says so.
+    // Use the project's state extension (`.jsx` or `.vue`) so the header
+    // matches what `serializer::is_state_source_file` accepts.
     let _ = write!(
         out,
         "When you edit a `states/<slug>.{source_ext}`, the daemon rewrites this \
@@ -1238,14 +1203,8 @@ now, run `statecraft project resync {project}`.\n",
         }
     }
 
-    // The other direction, and it has to be said out loud rather than left to
-    // look healthy. Until a pull has delivered every update Backend lists, the
-    // daemon cannot tell "this state was deleted" from "this state has not
-    // downloaded yet", so it stops reading the folder into the project — which
-    // is the only thing that prevented it re-creating everything under
-    // duplicate ids. The consequence for whoever is editing these files is
-    // that their edits are not reaching the cloud yet, and nothing else on
-    // disk would tell them.
+    // Until initial hydration finishes, local edits are not ingested (otherwise
+    // missing states look deleted and would be re-created with duplicate IDs).
     if !hydrated {
         out.push_str(
             "\n> ⚠️ **Not fully downloaded** — this machine has not yet received the \
@@ -1491,9 +1450,6 @@ mod tests {
 
     #[test]
     fn sync_root_documents_drafts_as_unwired_states() {
-        // Frame unification: the embedded `agent_docs_embedded/sync-root-agents.md`
-        // no longer has a separate `canvas/` folder. A draft is just an
-        // unwired state in `states/`.
         let md = sync_root_agents_md();
         assert!(md.contains("Sketches & drafts"));
         assert!(md.contains("unwired"));
@@ -1503,10 +1459,6 @@ mod tests {
 
     #[test]
     fn workspace_md_documents_drafts_as_states() {
-        // Frame unification: there is no separate `canvas/` folder. A draft
-        // is just a frame in `states/` left out of any transition. The recipe
-        // has to say so, or an agent dropped into a synced folder won't know
-        // where scratch frames live.
         let ws = WorkspaceSummary {
             name: "Acme",
             slug: "acme",
@@ -1517,17 +1469,12 @@ mod tests {
         assert!(md.contains("Sketch a draft / variant"));
         assert!(md.contains("states/<name>.jsx"));
         assert!(md.contains("try a few variants"));
-        // The defunct canvas-folder concept must be gone from this prose.
         assert!(!md.contains("canvas/"));
     }
 
     #[test]
     fn sync_root_documents_project_scope() {
         let md = sync_root_agents_md();
-        // Two concrete failure modes this section exists to prevent:
-        // (1) agents cramming multiple workflows into one project with
-        // slug prefixes, (2) agents mkdir'ing a new project folder
-        // expecting the daemon to pick it up.
         assert!(md.contains("one user-facing workflow"));
         assert!(md.contains("separate projects"));
         assert!(md.contains("slug prefixes"));
@@ -1538,9 +1485,6 @@ mod tests {
     #[test]
     fn sync_root_documents_ds_status_check() {
         let md = sync_root_agents_md();
-        // Agents landing in a sync folder must know `_status.md` exists and
-        // what to do with it. Otherwise they blame a random component for
-        // not rendering when the real cause is a DS-level YAML error.
         assert!(md.contains("_status.md"));
         assert!(md.contains("FAIL"));
     }
@@ -1548,18 +1492,10 @@ mod tests {
     #[test]
     fn sync_root_documents_cli() {
         let md = sync_root_agents_md();
-        // Agents in a synced folder need to know the CLI exists, especially
-        // the two ways to turn a repo into a Statecraft DS (`design-system add`
-        // when you can read the build config out of the repo yourself,
-        // `design-system import` when you can't) and the CRUD verbs
-        // (`workspace` / `project` / `design-system`) so they don't bounce out
-        // to the web editor to scaffold scratch space.
         assert!(md.contains("statecraft design-system add <folder> --manifest"));
         assert!(!md.contains("live register"), "the docs teach the new name");
         assert!(md.contains("statecraft design-system import"));
         assert!(md.contains("statecraft workspace"));
-        // The "Creating a new DS" line should point at the CLI rather than
-        // the GUI-only flow it used to claim was the only option.
         assert!(!md.contains("not supported via file"));
     }
 
@@ -1929,9 +1865,7 @@ components:
 
     #[test]
     fn a_populated_scope_with_no_scope_empty_warning_stays_ok() {
-        // The negative that keeps the arm above from being a blanket rewrite:
-        // without the build's warning, an empty `scope:` is still OK, because
-        // a CSS-only or token-only design system legitimately has one.
+        // Without `scope_empty`, an empty `scope:` stays OK (valid for CSS/token-only DSes).
         let ok = mk_status(true, "daemon-watcher", "", 1_712_000_000_000.0);
         let yaml = "name: Tokens only\nsource:\n  live: true\nscope: []\n";
         let md = ds_status_md(&[("tokens".to_string(), yaml.to_string(), Some(ok), None, None, None)]);

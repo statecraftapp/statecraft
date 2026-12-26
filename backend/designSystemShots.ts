@@ -7,24 +7,13 @@ import { requireMembership } from './workspaces';
 import { throwAppError, isAppErrorData, type AppErrorData } from './lib/appErrors';
 
 // Cached screenshots of a design system's palette components.
-//
-// The Components dock panel renders one <img> per component instead of one live
-// iframe per component. The capture itself has to happen in a browser — the
-// Rust daemon that builds bundles has none, and the worker's render harness is
-// jsdom with no layout engine — so the editor captures and this file stores.
-//
-// Mirrors the mint → POST → record flow in `backend/projectImages.ts`, including
-// its structured-result-instead-of-throw discipline on `record`: the blob
-// already exists by then, and a throw would roll back the `ctx.storage.delete`
-// that frees it.
+// Captured by the browser editor (the Rust daemon has no browser and the worker
+// uses jsdom). Mirrors the mint -> POST -> record flow in `backend/projectImages.ts`,
+// returning a structured result on `record` so storage cleanup commits on failure.
 
-/** A 256×96 tile at 2x. Real captures measure ~10-40 KB; the cap is a guard
- *  against a client posting something else entirely, not a target. */
 const SHOT_MAX_BYTES = 2 * 1024 * 1024;
 
-/** Rows deleted per sweep call. Bounded so a design system with a large catalog
- *  and several superseded generations can't blow the mutation's time budget;
- *  the client re-calls while `swept` comes back full. */
+// Bounded per call so sweeping large catalogs stays within the mutation time budget.
 const SWEEP_BATCH = 64;
 
 type RecordResult =
@@ -38,13 +27,8 @@ async function requireDesignSystem(ctx: MutationCtx, designSystemId: Id<'designS
 }
 
 /**
- * Every shot already captured for one design system in one namespace.
- *
- * The panel's only read. Returns serving URLs rather than storage ids: a
- * storage id is useless to an <img> and `ctx.storage.getUrl` is the only thing
- * that can mint one. The URLs are signed and expire, which is fine precisely
- * because this is a live query — a refreshed URL propagates to the tiles the
- * same way a new shot does.
+ * Return signed serving URLs for all captured shots in `(designSystemId, ns)`.
+ * URLs expire, so this must be consumed as a live query.
  */
 export const listForNamespace = query({
   args: { designSystemId: v.id('designSystems'), ns: v.string() },
@@ -61,8 +45,6 @@ export const listForNamespace = query({
     const out: Array<{ snippetHash: string; url: string; width: number; height: number }> = [];
     for (const r of rows) {
       const url = await ctx.storage.getUrl(r.storageId);
-      // A row whose blob has been swept out from under it is skipped rather
-      // than reported: the component simply gets captured again.
       if (url) out.push({ snippetHash: r.snippetHash, url, width: r.width, height: r.height });
     }
     return out;
@@ -76,18 +58,13 @@ export const generateUploadUrl = mutation({
     if (!userId) throwAppError('UNAUTHENTICATED', { action: 'sign-in' });
     const row = await requireDesignSystem(ctx, designSystemId);
     await requireMembership(ctx, row.workspaceId, 'editor');
-    // Up-front gate, re-checked against the real blob size in `record`.
     return ctx.storage.generateUploadUrl();
   },
 });
 
 /**
- * Store one captured screenshot.
- *
- * Idempotent by (designSystemId, ns, snippetHash): a second client capturing
- * the same component — which is normal, since two people can have the panel
- * open on a cold catalog at once — replaces the row and frees the loser's blob
- * rather than accumulating both.
+ * Store a captured screenshot, replacing any existing row for `(designSystemId, ns, snippetHash)`
+ * and deleting its old blob.
  */
 export const record = mutation({
   args: {
@@ -105,7 +82,6 @@ export const record = mutation({
       const row = await requireDesignSystem(ctx, designSystemId);
       await requireMembership(ctx, row.workspaceId, 'editor');
 
-      // Trust the stored blob over the client's claims about it.
       const meta = await ctx.storage.getMetadata(storageId);
       if (!meta) throwAppError('VALIDATION', { resource: 'shot', hint: 'missing-blob' });
       const contentType = meta!.contentType ?? '';
@@ -119,8 +95,6 @@ export const record = mutation({
       const url = await ctx.storage.getUrl(storageId);
       if (!url) throwAppError('INTERNAL', { resource: 'shot', hint: 'url-unavailable' });
 
-      // Supersede rather than duplicate. Everything fallible has already run,
-      // so from here the row write and the old-blob delete both commit.
       const existing = await ctx.db
         .query('designSystemComponentShots')
         .withIndex('by_ds_ns', (q) => q.eq('designSystemId', designSystemId).eq('ns', ns))
@@ -147,8 +121,7 @@ export const record = mutation({
 
       return { ok: true, url: url! };
     } catch (err) {
-      // Free the orphaned blob and return rather than rethrow, so the delete
-      // commits (a throw would roll it back with the transaction).
+      // Return a structured error instead of rethrowing so the storage delete commits.
       await ctx.storage.delete(storageId).catch(() => {});
       const data = (err as { data?: unknown })?.data;
       return {
@@ -160,17 +133,8 @@ export const record = mutation({
 });
 
 /**
- * Delete shots for every namespace of this design system except `keepNs`.
- *
- * A namespace is superseded the moment the bundle is republished, a token is
- * edited, or the viewer switches theme — so without this, one design system
- * accumulates a full catalog of dead PNGs per generation, all of them taking
- * up storage.
- *
- * Bounded per call and re-callable: returns how many rows it deleted, and the
- * client calls again while that comes back full. A blob has to be deleted one
- * at a time, so an unbounded sweep of a large catalog would run past the
- * mutation time budget and roll back, deleting nothing, forever.
+ * Delete up to `SWEEP_BATCH` shots whose namespace differs from `keepNs`.
+ * Callers loop while `more` is true so large catalogs stay within the mutation time budget.
  */
 export const sweepStaleNamespaces = mutation({
   args: { designSystemId: v.id('designSystems'), keepNs: v.string() },
@@ -195,14 +159,7 @@ export const sweepStaleNamespaces = mutation({
   },
 });
 
-/**
- * Drop every shot for a design system. Called from the design-system delete
- * cascade, where the row and its bundle blobs are already going.
- *
- * Not bounded, deliberately: it runs inside the cascade, which is already
- * deleting the row itself, and leaving shots behind would strand blobs no
- * query can ever reach again.
- */
+/** Unbounded delete of all shots for a design system, called from the delete cascade. */
 export async function deleteShotsFor(
   ctx: MutationCtx,
   designSystemId: Id<'designSystems'>,

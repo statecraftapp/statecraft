@@ -100,9 +100,7 @@ import {
 } from './projectSelectorStore';
 
 
-// Per-project flag (set at scratch-create, cleared on a deliberate onboarding
-// choice) so the onboarding window survives refresh / back-forward / new tab
-// rather than living only in in-memory React state.
+// Per-project localStorage flag so the onboarding window survives reloads until dismissed.
 const onboardingPendingKey = (projectId: string) =>
   `statecraft:onboarding-pending:${projectId}`;
 
@@ -130,11 +128,7 @@ function sameTrashedFrames(a: TrashedFrame[], b: TrashedFrame[]): boolean {
   return true;
 }
 
-// --- Frame unification: legacy canvas-element fold ---
-// "Canvas elements" (free-floating drafts) were unified into ordinary frames
-// (states). Projects/snapshots created before that carry a separate
-// `canvasElements` array; these helpers fold each draft into a `State`,
-// keeping its id/position/size/z-order and minting a name from its slug.
+// Fold legacy free-floating `canvasElements` drafts into ordinary `State` frames.
 type LegacyCanvasElement = {
   id: string;
   slug?: string;
@@ -179,42 +173,28 @@ export const ProjectProvider: React.FC<{ children: React.ReactNode }> = ({ child
   const activeSnapshotId = params.snapshotId ?? null;
 
   const currentUser = useQuery(api.users.me);
-  // Which design systems this workspace already has, for "New project" to bind
-  // to. The slim query (no YAML bodies) is already subscribed elsewhere in the
-  // editor, so Backend dedupes this rather than adding a round-trip.
+  // Slim query (no YAML bodies) shared with DesignSystemContext so Backend dedupes it.
   const workspaceDesignSystems = useQuery(
     api.designSystems.listSlimForWorkspace,
     activeWorkspaceId ? { workspaceId: activeWorkspaceId } : 'skip',
   );
   const workspaceRole = useWorkspaceRole(activeWorkspaceId);
   const canEdit = canEditRole(workspaceRole);
-  // Preview joins the existing read-only gates: never edit, snapshot, or hand
-  // off against a preview design-system state that isn't in the repo.
+  // Preview mode is read-only (no edits, snapshots, or handoffs).
   const { isPreviewing, previewComponentsInView } = useDesignSystem();
   const isReadOnly = !!activeSnapshotId || !canEdit || isPreviewing;
   const notifyCommentAction = useAction(api.comments.notifyComment);
-  // Find-or-create a builtin design system in the active workspace, returning
-  // its row id. Backs the frictionless onboarding flow
-  // (`createBlankScratchProject` / `selectOnboardingDesignSystem`).
+  // Find-or-create the workspace Plain HTML design system for scratch onboarding.
   const ensurePlainHtmlMutation = useMutation(api.designSystemGallery.ensurePlainHtml);
-  // One-shot: id of the just-created project whose onboarding window is pending.
   const [pendingOnboardingProjectId, setPendingOnboardingProjectId] = useState<string | null>(null);
-  // Snapshot bodies live in Backend storage rather than the synced doc; see
-  // backend/projectSnapshots.ts. The store uploads on create and fetches on
-  // restore, and `useBackend()` serves the one-shot `getData` query.
+  // Snapshot bodies are stored in Backend storage (`backend/projectSnapshots.ts`) rather than the Y.Doc.
   const backend = useBackend();
   const generateSnapshotUploadUrl = useMutation(api.projectSnapshots.generateUploadUrl);
   const recordSnapshotData = useMutation(api.projectSnapshots.record);
   const removeSnapshotData = useMutation(api.projectSnapshots.remove);
-  // In-flight snapshot-body uploads. A snapshot's metadata is written to the
-  // Y.Doc synchronously (so the version appears immediately and captures the
-  // exact pre-edit canvas), while its body uploads in the background. Restore
-  // awaits these so a just-created version is always retrievable.
+  // In-flight snapshot uploads; awaited by restore so newly created snapshots are immediately available.
   const pendingSnapshotUploadsRef = useRef<Set<Promise<unknown>>>(new Set());
-  // Body of the snapshot currently being viewed (route `/s/:snapshotId`), fetched
-  // from Backend since it no longer lives in the synced doc. Injected into the
-  // active project's snapshot for the editor's read-only view + bridged to the
-  // canvas so it can render the frozen version.
+  // Fetched body for the currently viewed snapshot (`/s/:snapshotId`).
   const [activeSnapshotBody, setActiveSnapshotBody] = useState<SnapshotViewBody | null>(null);
 
   const remoteProjects = useQuery(
@@ -222,9 +202,7 @@ export const ProjectProvider: React.FC<{ children: React.ReactNode }> = ({ child
     activeWorkspaceId ? { workspaceId: activeWorkspaceId } : 'skip',
   );
 
-  // The full project body is fetched imperatively inside useProjectYDoc on
-  // open (only when needed to seed). There is no reactive subscription here;
-  // the Y.Doc becomes the source of truth once mounted.
+  // Full project body is fetched imperatively inside useProjectYDoc when seeding; Y.Doc is authoritative once mounted.
 
   // --- Ephemeral/session state (not URL-driven) ---
   const [activeStateId, setActiveStateId] = useState<string>(
@@ -259,12 +237,8 @@ export const ProjectProvider: React.FC<{ children: React.ReactNode }> = ({ child
     setSelectedTransitionIdState(null);
     setSelectedStickyNoteIdState(null);
   }, []);
-  // Multi-frame selection for group-drag. A populated `selectedStateIds` always
-  // means a group of two or more frames, and in that mode `activeStateId` is
-  // cleared, so there is no single active frame and the properties panel is
-  // empty. A single selection is `activeStateId` alone with `selectedStateIds`
-  // empty. The effect below enforces this, so any direct `setActiveStateId` call
-  // (sidebar, add-state, bridge) drops a stale group.
+  // Multi-frame selection (>= 2 frames) clears `activeStateId`; single-frame
+  // selection uses `activeStateId` with `selectedStateIds` empty.
   const [selectedStateIds, setSelectedStateIdsState] = useState<string[]>([]);
   const setSelectedStateIds = useCallback((ids: string[]) => {
     if (ids.length >= 2) {
@@ -320,8 +294,7 @@ export const ProjectProvider: React.FC<{ children: React.ReactNode }> = ({ child
   }, []);
   const [focusedCommentTarget, setFocusedCommentTarget] = useState<{ stateId: string; targetId: string } | null>(null);
   const [enteredContainerId, setEnteredContainerId] = useState<string | null>(null);
-  // Figma-strict click model (canvas-side behavior; not synced via the bridge).
-  // The editor never sets this; it exists for ProjectContextType completeness.
+  // Canvas-side click model state; kept here for ProjectContextType completeness.
   const [enteredFrameId, setEnteredFrameId] = useState<string | null>(null);
   const [editingElementId, setEditingElementId] = useState<string | null>(null);
   const [placementSnippet, setPlacementSnippetState] = useState<string | null>(null);
@@ -360,18 +333,10 @@ export const ProjectProvider: React.FC<{ children: React.ReactNode }> = ({ child
   useEffect(() => { setEnteredFrameId(null); }, [activeProjectId]);
 
   // --- Selection port (bidirectional) ---
-  // Mirrors canvas-side selection into editor state so PropertiesPanel /
-  // LayersPanel reflect canvas clicks; conversely, editor-driven selection
-  // changes (LayersPanel click, sidebar "pick element" actions) flow out
-  // so the canvas highlights match. Echo prevention: `lastSyncedShape`
-  // ref records the most recently exchanged shape; the emit effect
-  // skips when the local shape already matches.
+  // `lastSyncedSelectionRef` records the last exchanged shape to prevent echo loops.
   const lastSyncedSelectionRef = useRef<SelectionShape>(EMPTY_SELECTION_SHAPE);
 
-  // Enforce the group invariant: a single active frame and a multi-frame
-  // group are mutually exclusive. Whenever a single frame becomes active
-  // (via any path, including direct setActiveStateId from the sidebar or the
-  // bridge), drop any stale group.
+  // Enforce mutual exclusion between single active frame and multi-frame group.
   useEffect(() => {
     if (activeStateId && selectedStateIds.length > 0) setSelectedStateIdsState([]);
   }, [activeStateId, selectedStateIds.length]);
@@ -421,9 +386,7 @@ export const ProjectProvider: React.FC<{ children: React.ReactNode }> = ({ child
         if (msg.kind !== 'selection-changed') return;
         const shape = fromSelectionMessage(msg);
         lastSyncedSelectionRef.current = shape;
-        // Apply via raw setters. The canvas has already run its
-        // interlocks (clearing transition/sticky on element select etc.)
-        // and re-running them here would clobber the canvas's intent.
+        // Use raw setters; the canvas already applied selection interlocks.
         setActiveStateId(shape.activeStateId ?? '');
         setSelectedElementIdsState(shape.selectedElementIds.slice());
         setSelectedStateIdsState(shape.selectedStateIds.slice());
@@ -452,9 +415,7 @@ export const ProjectProvider: React.FC<{ children: React.ReactNode }> = ({ child
   }, [currentSelectionShape]);
 
   useEffect(() => {
-    // Dev-only escape hatch. A global `resetApp()` is reachable by any script
-    // on the page, including, pre-isolation, the JSX evaluated by react-live,
-    // so we refuse to install it in production builds.
+    // Dev-only reset helper; omitted in production builds.
     if (!import.meta.env.DEV) return;
     (window as unknown as { resetApp: () => void }).resetApp = () => {
       sessionStorage.removeItem('activeStateId');
@@ -513,8 +474,7 @@ export const ProjectProvider: React.FC<{ children: React.ReactNode }> = ({ child
   }, [remoteProjects]);
 
   // --- Active project Y.Doc + projection ---
-  // The server closes the live document of a project in Trash. Dropping it here
-  // too means a restore opens a new one.
+  // Drop the live Y.Doc when a project is in Trash so restoring opens a fresh one.
   const inTrash = !!useQuery(
     api.trash.forProject,
     activeProjectId ? { projectId: activeProjectId } : 'skip',
@@ -560,13 +520,9 @@ export const ProjectProvider: React.FC<{ children: React.ReactNode }> = ({ child
     [ydoc, currentUser?._id],
   );
 
-  // --- One-time pid backfill: ensure every element in every state has a data-pid ---
-  // `backfillStatePids` reads the framework from the doc, so a Vue project
-  // takes the Vue path even before `activeProjection` is set. The Vue path
-  // parses with @vue/compiler-dom and splices `data-pid` in by source
-  // position, which keeps the user's formatting and never marks `<template>`.
-  // `activeProjection` stays a dependency so the effect runs again once the
-  // doc has states.
+  // --- One-time pid backfill ---
+  // `backfillStatePids` reads the framework from the Y.Doc; `activeProjection`
+  // is a dependency so this re-runs once states hydrate.
   const backfilledRef = useRef<string | null>(null);
   useEffect(() => {
     if (!ydoc || !ydocProjectId) return;
@@ -574,9 +530,7 @@ export const ProjectProvider: React.FC<{ children: React.ReactNode }> = ({ child
     if (backfillStatePids(ydoc, 'backfill-pids')) backfilledRef.current = ydocProjectId;
   }, [ydoc, ydocProjectId, activeProjection]);
 
-  // --- One-time transition-attribute migration: every transition should have
-  // its `data-transition="<id>"` attribute visible in its fromState's JSX.
-  // Defaults undefined `fromElementPid` to the outermost element.
+  // --- One-time transition-attribute migration: ensure each transition has `data-transition` in JSX ---
   const transitionMigratedRef = useRef<string | null>(null);
   useEffect(() => {
     if (!ydoc || !ydocProjectId) return;
@@ -613,11 +567,7 @@ export const ProjectProvider: React.FC<{ children: React.ReactNode }> = ({ child
           continue;
         }
 
-        // Otherwise, inject it. Default pid to the first interactive element
-        // (button / link / form control) rather than the outermost wrapper, so
-        // a transition imported without an explicit trigger lands on the
-        // control the user activates instead of the whole frame. Falls back to
-        // outermost when the state has no obvious trigger.
+        // Default to the first interactive trigger element, falling back to outermost.
         const transitionLabel = tMap.get('label') as string | undefined;
         const pid = fromElementPid ?? astGetTriggerPid(code, transitionLabel);
         if (!pid) continue;
@@ -632,25 +582,19 @@ export const ProjectProvider: React.FC<{ children: React.ReactNode }> = ({ child
     }, 'transition-migrate');
   }, [ydoc, ydocProjectId, activeProjection]);
 
-  // --- One-time canvas-element → state fold (frame unification) ---
-  // Former free-floating "canvas elements" (drafts / sketches) are now just
-  // frames. On first load of a project that still carries a legacy
-  // `canvasElements` array, move each into `states`, keeping its id (so any
-  // comments anchored to it still resolve), position, size and z-order, and
-  // minting a `name` from its slug. Then empty the legacy array. After this
-  // runs once the canvas renders them as ordinary frames. Non-tracked origin
-  // so it isn't an undo step. `getCanvasElements` reads the raw Y.Array, so
-  // this keeps working after `CanvasElement` is dropped from the projection.
+  // --- One-time legacy `canvasElements` -> `states` migration ---
+  // Moves old free-floating drafts into `states` (preserving ids for anchored
+  // comments) and clears the legacy array. Non-tracked origin so it isn't undoable.
   const canvasFoldMigratedRef = useRef<string | null>(null);
   useEffect(() => {
     if (!ydoc || !ydocProjectId) return;
     if (canvasFoldMigratedRef.current === ydocProjectId) return;
     // includes-trash: only asks whether the document has loaded, then adds to it.
     const states = getStates(ydoc);
-    if (states.length === 0) return; // doc not hydrated yet — wait
+    if (states.length === 0) return; // wait for hydration
     canvasFoldMigratedRef.current = ydocProjectId;
     const canvasEls = getCanvasElements(ydoc);
-    if (canvasEls.length === 0) return; // hydrated, no legacy drafts
+    if (canvasEls.length === 0) return; // no legacy drafts
 
     ydoc.transact(() => {
       for (const m of canvasEls.toArray()) {
@@ -670,7 +614,6 @@ export const ProjectProvider: React.FC<{ children: React.ReactNode }> = ({ child
           })),
         ]);
       }
-      // These are frames now, so drop the legacy array.
       canvasEls.delete(0, canvasEls.length);
     }, 'canvas-fold-migrate');
   }, [ydoc, ydocProjectId, activeProjection]);
@@ -688,15 +631,12 @@ export const ProjectProvider: React.FC<{ children: React.ReactNode }> = ({ child
         getComments(ydoc),
         getStickyNotes(ydoc),
       ],
-      // Single authoritative undo stack: track local editor edits and canvas
-      // edits bridged in as ORIGIN_FROM_CANVAS so Cmd+Z reverts the user's most
-      // recent edit from either surface. REMOTE/SEED stay excluded.
+      // Track both local editor edits and canvas edits bridged in as ORIGIN_FROM_CANVAS.
       { trackedOrigins: new Set([ORIGIN_LOCAL, ORIGIN_FROM_CANVAS]), captureTimeout: 500 },
     );
   }, [ydoc]);
 
-  // Refs so the bridge command handler (wired once) always sees the live
-  // UndoManager without re-subscribing on every change.
+  // Ref so the bridge command handler sees the latest UndoManager without re-subscribing.
   const undoMgrRef = useRef<Y.UndoManager | null>(null);
   useEffect(() => { undoMgrRef.current = undoMgr; }, [undoMgr]);
 
@@ -725,17 +665,14 @@ export const ProjectProvider: React.FC<{ children: React.ReactNode }> = ({ child
     };
   }, [undoMgr]);
 
-  // Inbound undo/redo from the canvas. The canvas has no undo stack of its own;
-  // its shortcuts and toolbar post commands to this authoritative stack. Gated
-  // on writability so a read-only workspace can't desync editor and canvas docs.
+  // Inbound undo/redo from the canvas (which proxies to this UndoManager).
   useEffect(() => {
     let stopInbound: (() => void) | null = null;
     const unsub = subscribeCanvasPorts((ports) => {
       stopInbound?.();
       stopInbound = null;
       if (!ports) return;
-      // Re-sync stack availability on (re)handshake, e.g. after a project
-      // switch reloads the canvas iframe with a fresh, empty toolbar state.
+      // Sync undo state on (re)handshake.
       const mgr = undoMgrRef.current;
       postOnPort<CommandPortMessage>(ports.commandPort, {
         kind: 'undo-state',
@@ -756,10 +693,7 @@ export const ProjectProvider: React.FC<{ children: React.ReactNode }> = ({ child
     };
   }, []);
 
-  // --- Checkpoint row metadata + summary counts (debounced) ---
-  // Yjs is the source of truth for content; this keeps the `projects` row's
-  // Home-list counts (statesCount/transitionsCount) and goal/description/version
-  // fresh, skipping writes when count shape hasn't changed.
+  // Debounced checkpoint of row metadata and summary counts (statesCount/transitionsCount).
   const checkpointTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const lastCheckpointShapeRef = useRef<string>('');
   useEffect(() => {
@@ -786,16 +720,10 @@ export const ProjectProvider: React.FC<{ children: React.ReactNode }> = ({ child
     };
   }, [ydoc, ydocProjectId]);
 
-  // --- Merged projects view ---
-  // `activeProjection` (`yDocToProject(ydoc)`) owns editable doc content, not
-  // row-level metadata (`id`, `slug`, `shareSlug`, `source`, `prContext`,
-  // `componentContext`). Preserve those from `localProjects` so Yjs hydration
-  // doesn't drop Play URLs, PR badges, component banners, or handoff prefill.
+  // Merge Y.Doc content with row-level metadata (`slug`, `shareSlug`, `source`, etc.) from `localProjects`.
   const projects = useMemo<Project[]>(() => {
     if (!activeProjection || !activeProjectId) return localProjects;
-    // Snapshot bodies live in Backend; when viewing one, splice the fetched body
-    // back into its snapshot so the read-only canvas + comments panel (which
-    // read `snapshot.data`) render the frozen version.
+    // Splice fetched snapshot body into `snapshots` when viewing a snapshot.
     const projection =
       activeSnapshotId && activeSnapshotBody
         ? {
@@ -821,16 +749,9 @@ export const ProjectProvider: React.FC<{ children: React.ReactNode }> = ({ child
   }, [localProjects, activeProjection, activeProjectId, activeSnapshotId, activeSnapshotBody]);
 
   const activeProject = projects.find((p) => p.id === activeProjectId);
-  // Active project's framework (fixed for its life). Exposed on the context so
-  // canvas hooks don't each re-derive it from `projects.find(...)` per render.
   const isVue = (activeProject?.framework ?? 'react') === 'vue';
 
-  // Sync activeStateId when active project changes. "Valid" now means "id
-  // matches either a state or a canvas element": floating drafts share the
-  // active-id slot with real states (see frameSource.ts / the edit-surface
-  // unification). Without this, any yjs update (e.g. repositioning a
-  // floating element) would re-derive `activeProject`, fail the "is this a
-  // state id?" check, and snap back to `states[0]`.
+  // Reset activeStateId when the active project changes or its state is removed.
   useEffect(() => {
     if (activeProject && activeProject.states.length > 0) {
       if (!activeStateId) return;
@@ -858,10 +779,7 @@ export const ProjectProvider: React.FC<{ children: React.ReactNode }> = ({ child
       return;
     }
     const initialStateId = `state-${Date.now()}`;
-    // Vue projects start with a tiny `<template>`-based starter so the new
-    // empty state still shows something in the canvas after creation
-    // (matches the React onboarding feel even though Vue has no equivalent
-    // "type any JSX expression" affordance).
+    // Vue projects need a `<template>` starter to render on creation.
     const initialCode = framework === 'vue'
       ? '<template>\n  <div>Hello, Vue!</div>\n</template>\n'
       : '';
@@ -899,11 +817,9 @@ export const ProjectProvider: React.FC<{ children: React.ReactNode }> = ({ child
       });
   };
 
-  // --- Frictionless new-project onboarding ---
+  // --- New-project onboarding ---
 
-  // Next free "Untitled project" name (suffixes 2, 3, … on collision). Derived
-  // from the in-memory `projects` list, which may lag the server by a tick.
-  // That is acceptable, since name + slug collisions are resolved server-side.
+  // Next available "Untitled project" name (server resolves any race on name/slug).
   const nextUntitledName = (): string => {
     const base = 'Untitled project';
     const taken = new Set(projects.map((p) => p.name.trim()));
@@ -914,42 +830,29 @@ export const ProjectProvider: React.FC<{ children: React.ReactNode }> = ({ child
     }
   };
 
-  // Find or create the workspace's Plain HTML design system and return its row
-  // id, the value projects store as `designSystemId`.
   const ensurePlainHtml = async (): Promise<string> => {
     if (!activeWorkspaceId) throw new Error('No active workspace');
     const { _id } = await ensurePlainHtmlMutation({ workspaceId: activeWorkspaceId });
     return _id;
   };
 
-  // "New project": create a blank React scratch project and open it.
-  //
-  // It binds to a design system the workspace already has. First use guarantees
-  // one exists before Projects is reachable, so the Plain HTML fallback below is
-  // the rare path. It is used only when the workspace has no design system a
-  // person can choose. Then the project opens with `OnboardingDesignSystemWindow`, so the person can pick
-  // or import one.
-  //
-  // Throws on failure so the caller can keep the user on the projects page.
+  // Create a blank scratch project bound to the workspace's oldest selectable
+  // design system, or Plain HTML + onboarding modal if none exists.
   const createBlankScratchProject = async (): Promise<void> => {
     if (!activeWorkspaceId) throw new Error('No active workspace');
-    // While the subscription is still loading, ask the server once. A list
-    // that has not loaded yet must not count as an empty workspace.
+    // Query once if the subscription hasn't loaded yet so we don't treat it as empty.
     const rows =
       workspaceDesignSystems ??
       (await backend.query(api.designSystems.listSlimForWorkspace, {
         workspaceId: activeWorkspaceId,
       }));
     const existing = rows.filter(isSelectableDesignSystem);
-    // Oldest first: a workspace's first design system is the one it identifies
-    // with, and it stays the default as ephemerals and previews come and go.
+    // Pick oldest selectable design system as workspace default.
     const inherited = existing
       .slice()
       .sort((a, b) => a._creationTime - b._creationTime)[0];
     const dsId = inherited ? inherited._id : await ensurePlainHtml();
-    // The canvas runtime is framework-specific, so the project has to inherit
-    // the design system's framework. Binding a React project to a Vue system
-    // produces a project that cannot render.
+    // Match the project framework to the inherited design system.
     const framework = inherited?.framework === 'vue' ? 'vue' : 'react';
     const initialStateId = `state-${Date.now()}`;
     const draft: Project = {
@@ -967,9 +870,7 @@ export const ProjectProvider: React.FC<{ children: React.ReactNode }> = ({ child
       framework,
     };
     const { id } = await createProjectFile(draft, activeWorkspaceId);
-    // Only ask when we had nothing to inherit. Persist the pending signal before
-    // navigating so the window re-appears on refresh / new tab until a
-    // deliberate choice clears it.
+    // Show onboarding only when no design system was inherited; persist across reloads.
     if (!inherited) {
       try { localStorage.setItem(onboardingPendingKey(id), '1'); } catch { /* ignore */ }
       setPendingOnboardingProjectId(id);
@@ -982,8 +883,7 @@ export const ProjectProvider: React.FC<{ children: React.ReactNode }> = ({ child
     });
   };
 
-  // A deliberate onboarding choice (pick a DS, or "Start from scratch"): clear
-  // the persisted pending flag so the window never returns for this project.
+  // Clear persisted onboarding flag once the user makes a choice.
   const dismissOnboarding = () => {
     if (activeProjectId) {
       try { localStorage.removeItem(onboardingPendingKey(activeProjectId)); } catch { /* ignore */ }
@@ -991,10 +891,7 @@ export const ProjectProvider: React.FC<{ children: React.ReactNode }> = ({ child
     setPendingOnboardingProjectId(null);
   };
 
-  // Re-hydrate the pending signal from localStorage whenever the active project
-  // changes (incl. on first load after a refresh / new tab), and drop a stale
-  // in-memory signal if this project's flag was cleared elsewhere (e.g. another
-  // tab). Keeps the onboarding window sticky until a deliberate choice.
+  // Re-hydrate onboarding pending flag from localStorage on project change.
   useEffect(() => {
     if (!activeProjectId) return;
     let pending = false;
@@ -1006,10 +903,8 @@ export const ProjectProvider: React.FC<{ children: React.ReactNode }> = ({ child
     );
   }, [activeProjectId]);
 
-  // Apply an onboarding design-system pick to the active project. Same-framework
-  // picks swap live (Y.Doc meta + row column); a different-framework pick
-  // (an existing Vue design system) re-bases the
-  // brand-new empty project and reloads so the framework is re-read.
+  // Apply an onboarding DS choice. Same-framework swaps live; cross-framework
+  // rebases the empty project server-side and reloads.
   const selectOnboardingDesignSystem = async (choice: OnboardingDsChoice): Promise<void> => {
     if (!activeProjectId || !activeWorkspaceId) return;
     const project = localProjects.find((p) => p.id === activeProjectId);
@@ -1024,9 +919,7 @@ export const ProjectProvider: React.FC<{ children: React.ReactNode }> = ({ child
       return;
     }
 
-    // Cross-framework re-base: patch row framework/DS + reseed the doc log
-    // server-side from the new starter, then full-reload so `useProjectYDoc`
-    // rebuilds from the reseeded log and the framework is re-read from the row.
+    // Cross-framework rebase: update row + reseed doc log, then reload.
     await rebaseProjectFramework(activeProjectId, designSystemId, targetFramework);
     dismissOnboarding();
     window.location.reload();
@@ -1044,10 +937,8 @@ export const ProjectProvider: React.FC<{ children: React.ReactNode }> = ({ child
     await duplicateProjectFile(id, activeWorkspaceId, name, goal);
   };
 
-  // --- Y.Doc-backed mutations for the active project ---
-  // Every yjs write goes through here. It does not gate on `isReadOnly`,
-  // because that also covers snapshot view mode, and actions like
-  // `restoreSnapshot` intentionally write from snapshot view.
+  // --- Y.Doc-backed mutations ---
+  // Does not gate on `isReadOnly` because `restoreSnapshot` writes from snapshot view.
   const withYDoc = useCallback(
     (fn: (ydoc: Y.Doc) => void) => {
       if (!ydoc) return;
@@ -1113,9 +1004,7 @@ export const ProjectProvider: React.FC<{ children: React.ReactNode }> = ({ child
     });
   };
 
-  // Commit a multi-frame move in a single y.js transaction so the whole
-  // group lands as one undo step and one network update. Single-frame moves
-  // delegate here.
+  // Commit multi-frame moves in a single Y.Doc transaction (one undo step, one update).
   const updateStatePositions = (moves: Array<{ id: string; x: number; y: number }>) => {
     withYDoc((doc) => {
       for (const { id, x, y } of moves) {
@@ -1130,8 +1019,6 @@ export const ProjectProvider: React.FC<{ children: React.ReactNode }> = ({ child
     updateStatePositions([{ id: stateId, x: pos.x, y: pos.y }]);
   };
 
-  // Frame code writer. Every frame is a state now (canvas drafts were unified
-  // into states), so this resolves `id` in `states`. No-op on a stale id.
   const updateStateCode = (stateId: string, code: string) => {
     withYDoc((doc) => {
       const stateMap = findStateMap(doc, stateId);
@@ -1141,16 +1028,8 @@ export const ProjectProvider: React.FC<{ children: React.ReactNode }> = ({ child
     });
   };
 
-  // Atomic two-frame code write. Used by cross-frame element drag so the
-  // source removal and the target insert land as a single yjs transaction.
-  // Collaborators see one combined update, undo treats it as one step, and
-  // there's no intermediate state where the element exists nowhere or
-  // appears in both frames.
-  //
-  // Empty frames are allowed (they render the "No UI defined" placeholder), so
-  // dragging the last element out of a frame just leaves it empty. There is no
-  // auto-delete (the old "canvas elements can't be empty" invariant is gone now
-  // that drafts are ordinary frames).
+  // Atomic two-frame code write for cross-frame element drag (one Y.Doc
+  // transaction and one undo step). Empty source frames are allowed.
   const resolveCodeText = (doc: Y.Doc, frameId: string): Y.Text | null => {
     const stateMap = findStateMap(doc, frameId);
     if (!stateMap) return null;
@@ -1171,8 +1050,7 @@ export const ProjectProvider: React.FC<{ children: React.ReactNode }> = ({ child
     bCode: string,
   ) => {
     withYDoc((doc) => {
-      // Order matters for undo stack clarity: write target first (user sees
-      // the element land in its new home), then write the source.
+      // Write target before source for undo clarity.
       writeFrameCode(doc, bStateId, bCode);
       writeFrameCode(doc, aStateId, aCode);
     });
@@ -1203,10 +1081,7 @@ export const ProjectProvider: React.FC<{ children: React.ReactNode }> = ({ child
       const isVue = (activeProjection?.framework ?? 'react') === 'vue';
       const astGetTriggerPid = isVue ? vueGetTriggerPid : getTriggerPid;
       const astUpdateElementPropByPid = isVue ? vueUpdateElementPropByPid : updateElementPropByPid;
-      // Default fromElementPid to the first interactive element (button / link /
-      // form control) of the fromState rather than the outermost wrapper, and
-      // inject the data-transition prop onto it for code visibility. Falls back to
-      // outermost when the state has no obvious trigger.
+      // Default trigger to first interactive element (or outermost) and write `data-transition`.
       let finalPid = transition.fromElementPid;
       const stateMap = findStateMap(doc, transition.fromStateId);
       if (stateMap) {
@@ -1268,10 +1143,7 @@ export const ProjectProvider: React.FC<{ children: React.ReactNode }> = ({ child
     });
   };
 
-  // Move a transition's click ownership to `pid` (or, when pid === null,
-  // back to the fromState's outermost element). Keeps the Y.Map's
-  // fromElementPid, strips data-transition from all prior carriers, and
-  // writes it onto the new carrier.
+  // Move a transition's `data-transition` carrier to `pid` (or outermost when null).
   const attachTransitionToElement = (transitionId: string, pid: string | null) => {
     withYDoc((doc) => {
       const idx = findTransitionIndex(doc, transitionId);
@@ -1291,7 +1163,6 @@ export const ProjectProvider: React.FC<{ children: React.ReactNode }> = ({ child
       const code = text.toString();
       let next = code;
 
-      // Strip the attribute from every element that currently carries this id.
       for (const p of astParseTransitionProps(next)) {
         if (p.transitionId === transitionId) {
           const stripped = astUpdateElementPropByPid(next, p.pid, 'data-transition', null);
@@ -1312,8 +1183,7 @@ export const ProjectProvider: React.FC<{ children: React.ReactNode }> = ({ child
     });
   };
 
-  // The nodes[] field on State is currently unused in the codebase; keep these
-  // as no-ops for API compatibility.
+  // No-op stubs kept for API compatibility (`State.nodes` is unused).
   const addNodeToState = (_stateId: string, _node: UINode) => {};
   const updateNodeInState = (_stateId: string, _nodeId: string, _updates: Partial<UINode>) => {};
   const removeNodeFromState = (_stateId: string, _nodeId: string) => {};
@@ -1330,8 +1200,7 @@ export const ProjectProvider: React.FC<{ children: React.ReactNode }> = ({ child
     });
   };
 
-  // Project copy captured for one version. Lives in Backend (`projectSnapshots`
-  // + `_storage`) rather than the synced doc. See backend/projectSnapshots.ts.
+  // Snapshot body stored in Backend (`backend/projectSnapshots.ts`).
   type SnapshotBody = {
     states: State[];
     transitions: Transition[];
@@ -1339,10 +1208,7 @@ export const ProjectProvider: React.FC<{ children: React.ReactNode }> = ({ child
     description: string;
   };
 
-  // Upload a snapshot body to Backend storage in the background, tracked so
-  // `restore` can await it. The caller has already serialized + hashed the body
-  // synchronously (capturing the exact canvas at call time), so a later edit
-  // can't corrupt what gets uploaded.
+  // Background upload tracked in `pendingSnapshotUploadsRef` so restore can await it.
   const uploadSnapshotBody = (
     projectId: Id<'projects'>,
     snapshotId: string,
@@ -1391,7 +1257,6 @@ export const ProjectProvider: React.FC<{ children: React.ReactNode }> = ({ child
     const projectId = ydocProjectId;
     if (!projectId) return undefined;
     const snapshotId = `snap-${Date.now()}`;
-    // Read + hash the body synchronously, then externalize it in the background.
     const json = JSON.stringify(snapshotBodyFromDoc(ydoc));
     const dataHash = hashSnapshotData(json);
     uploadSnapshotBody(projectId, snapshotId, json, dataHash);
@@ -1413,12 +1278,8 @@ export const ProjectProvider: React.FC<{ children: React.ReactNode }> = ({ child
     return snapshotId;
   };
 
-  // Version created by an in-editor chat turn. Same storage as a manual
-  // snapshot, tagged `source: 'agent'` + a phase so the Versions menu can mark
-  // it. `dedupe` (used for the pre-turn "before" point) reuses the most recent
-  // existing version when the canvas is byte-identical to it, so back-to-back
-  // agent turns with no manual edits between don't mint duplicate versions.
-  // The turn still gets a valid restore point, just an existing one.
+  // Snapshot created by an in-editor agent turn (`source: 'agent'`).
+  // When `dedupe` is true, reuses the latest snapshot if its content hash matches.
   const createAgentSnapshot = (opts: {
     name?: string;
     phase: 'before' | 'after';
@@ -1427,7 +1288,6 @@ export const ProjectProvider: React.FC<{ children: React.ReactNode }> = ({ child
     if (!ydoc) return undefined;
     const projectId = ydocProjectId;
     if (!projectId) return undefined;
-    // Capture + hash the pre-edit canvas synchronously (see uploadSnapshotBody).
     const json = JSON.stringify(snapshotBodyFromDoc(ydoc));
     const dataHash = hashSnapshotData(json);
     if (opts.dedupe) {
@@ -1435,12 +1295,11 @@ export const ProjectProvider: React.FC<{ children: React.ReactNode }> = ({ child
       for (const s of yDocToProject(ydoc).snapshots ?? []) {
         if (!latest || s.timestamp > latest.timestamp) latest = s;
       }
-      // Compare by content hash, with no body fetch needed. Legacy snapshots that
-      // predate hashing still carry inline `data`, so derive their hash.
+      // Compare by content hash (deriving one for legacy snapshots with inline `data`).
       const latestHash =
         latest?.dataHash ?? (latest?.data ? hashSnapshotData(JSON.stringify(latest.data)) : undefined);
       if (latest && latestHash !== undefined && latestHash === dataHash) {
-        return latest.id; // reuse — no new version, no upload
+        return latest.id; // reuse: no new version or upload
       }
     }
     const snapshotId = `snap-${Date.now()}`;
@@ -1464,8 +1323,7 @@ export const ProjectProvider: React.FC<{ children: React.ReactNode }> = ({ child
     return snapshotId;
   };
 
-  // `constraints` is the legacy key for `description`. Older snapshots taken
-  // before the rename still have it, so read with fallback.
+  // `constraints` is the legacy key for `description` in older snapshots.
   type RestoreBody = Omit<SnapshotBody, 'description'> & {
     description?: string;
     constraints?: string;
@@ -1477,8 +1335,7 @@ export const ProjectProvider: React.FC<{ children: React.ReactNode }> = ({ child
     if (idx < 0) throw new Error('This restore point is no longer available.');
     let data = getSnapshots(ydoc).get(idx).get('data') as RestoreBody | undefined;
     if (data === undefined) {
-      // Externalized body. Make sure any in-flight upload for this id has
-      // landed, then fetch it from Backend.
+      // Await in-flight uploads, then fetch externalized body from Backend.
       await flushSnapshotUploads();
       const projectId = ydocProjectId;
       if (!projectId) throw new Error('No active project to restore into.');
@@ -1496,8 +1353,7 @@ export const ProjectProvider: React.FC<{ children: React.ReactNode }> = ({ child
       meta.set('description', body.description ?? body.constraints ?? '');
       meta.set('version', ((meta.get('version') as number) ?? 1) + 1);
 
-      // Legacy snapshots stored canvas drafts in a separate array. They are
-      // ordinary frames now.
+      // Fold legacy `canvasElements` from older snapshots into frames.
       const drafts = (body as { canvasElements?: LegacyCanvasElement[] }).canvasElements ?? [];
       replaceFrames(doc, [...body.states, ...drafts.map(legacyDraftToState)], body.transitions);
     });
@@ -1524,8 +1380,7 @@ export const ProjectProvider: React.FC<{ children: React.ReactNode }> = ({ child
         }
       }
     });
-    // Drop the externalized body + storage blob. No-op for legacy snapshots
-    // that still carry inline `data` (no Backend row exists for them).
+    // Remove externalized storage blob (no-op for legacy inline snapshots).
     if (projectId) {
       removeSnapshotData({ projectId, snapshotId }).catch((err) =>
         console.warn('removeSnapshotData failed', snapshotId, err),
@@ -1533,9 +1388,7 @@ export const ProjectProvider: React.FC<{ children: React.ReactNode }> = ({ child
     }
   };
 
-  // One-time idempotent migration for legacy snapshots that embedded full
-  // project copies inline in the Y.Doc: upload each body to `_storage` before
-  // stripping `data` so nothing is lost.
+  // One-time migration: upload legacy inline snapshot `data` to `_storage`, then strip it.
   useEffect(() => {
     if (!ydoc) return;
     const projectId = ydocProjectId;
@@ -1578,7 +1431,6 @@ export const ProjectProvider: React.FC<{ children: React.ReactNode }> = ({ child
           continue;
         }
         if (cancelled) return;
-        // Body is now in Backend, so strip the inline copy from the synced doc.
         withYDoc((doc) => {
           const idx = findSnapshotIndex(doc, item.id);
           if (idx < 0) return;
@@ -1595,9 +1447,7 @@ export const ProjectProvider: React.FC<{ children: React.ReactNode }> = ({ child
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [ydoc, ydocProjectId]);
 
-  // Resolve the body for the snapshot being viewed (route `/s/:snapshotId`).
-  // Inline for legacy snapshots; otherwise fetched from Backend. Cleared when
-  // not viewing a snapshot.
+  // Load body for the viewed snapshot (`/s/:snapshotId`) from inline data or Backend storage.
   useEffect(() => {
     if (!activeSnapshotId || !ydoc) {
       setActiveSnapshotBody(null);
@@ -1656,9 +1506,7 @@ export const ProjectProvider: React.FC<{ children: React.ReactNode }> = ({ child
         author: authorName,
         createdBy,
         snapshotId: activeSnapshotId,
-        // Preview is session-scoped and ephemeral, so stamp `previewComponents`
-        // so the comment retains context later. Never back-fill on replies made
-        // on Live — those are about Live.
+        // Stamp `previewComponents` while previewing (never on Live replies).
         previewComponents:
           isPreviewing && previewComponentsInView?.length
             ? previewComponentsInView
@@ -1735,10 +1583,6 @@ export const ProjectProvider: React.FC<{ children: React.ReactNode }> = ({ child
     });
   };
 
-  // Frame creation. Every canvas object is a frame (a state) now, so the
-  // unified create path (palette-drop on empty canvas, paste-to-canvas, and
-  // the AI agent) pushes a state at an explicit position. Position/size are
-  // pinned by the caller; `name` defaults when not supplied.
   type NewFrame = {
     id?: string;
     name?: string;
@@ -1775,8 +1619,7 @@ export const ProjectProvider: React.FC<{ children: React.ReactNode }> = ({ child
     addFramesTo(ydoc, frames.map((f, i) => newFrameToState(ydoc, { order: first + i, ...f })));
   };
 
-  // Drag an element out onto empty canvas → spawn a new frame holding that
-  // element's source (the canvas object is a frame now, not an off-graph draft).
+  // Create a new frame from an element dragged onto empty canvas.
   const createFrameFromElement = (
     sourceStateId: string,
     sourceElementId: string,
@@ -1790,8 +1633,7 @@ export const ProjectProvider: React.FC<{ children: React.ReactNode }> = ({ child
     if (!sourceText) return null;
     const sourceCode = sourceText.toString();
 
-    // Statecraft is per-project single-framework, so dispatch all AST utils on
-    // the project framework (Vue source must not run through Babel).
+    // Dispatch AST helpers by project framework (Vue must not run through Babel).
     const isVue = (activeProjection?.framework ?? 'react') === 'vue';
     const astGetElementSource = isVue ? vueGetElementSource : getElementSource;
     const astRemoveElement = isVue ? vueRemoveElement : removeElement;
@@ -1801,18 +1643,14 @@ export const ProjectProvider: React.FC<{ children: React.ReactNode }> = ({ child
     const snippet = astGetElementSource(sourceCode, sourceElementId, sourceStateId);
     if (!snippet) return null;
 
-    // Compute everything before opening the transaction so a parse failure
-    // doesn't leave a half-applied yjs update.
+    // Compute code transforms before opening the Y.Doc transaction.
     const newSourceCode = mode === 'move'
       ? astRemoveElement(sourceCode, sourceElementId, sourceStateId)
       : null;
     if (mode === 'move' && newSourceCode == null) return null;
 
-    // Copy regenerates pids (the new frame gets its own identity); move
-    // preserves them (anything anchored to the element follows it). A frame
-    // dragged out starts off any flow, so strip data-transition. The original
-    // transition row keeps its fromStateId (orphaned, visible in the list)
-    // rather than silently re-targeting the new frame.
+    // Regenerate pids on copy; preserve on move. Strip `data-transition` since
+    // the new frame is detached from the source state's flow.
     const pidsHandled = mode === 'copy' ? astRegeneratePidsInCode(snippet) : snippet;
     const codeForFrame = astRemoveMarker(pidsHandled, 'data-transition');
 
@@ -1820,7 +1658,6 @@ export const ProjectProvider: React.FC<{ children: React.ReactNode }> = ({ child
 
     addFramesTo(
       ydoc,
-      // The same size as the element, so the new frame matches the drop preview.
       [
         newFrameToState(ydoc, {
           id: newId,
@@ -1831,7 +1668,6 @@ export const ProjectProvider: React.FC<{ children: React.ReactNode }> = ({ child
           code: codeForFrame,
         }),
       ],
-      // The source frame may end up empty. It then shows a placeholder.
       () => {
         if (mode === 'move' && newSourceCode != null) {
           writeFrameCode(ydoc, sourceStateId, newSourceCode);
@@ -1923,9 +1759,7 @@ export const ProjectProvider: React.FC<{ children: React.ReactNode }> = ({ child
     const handler = (e: KeyboardEvent) => {
       const isMeta = e.metaKey || e.ctrlKey;
       if (!isMeta) return;
-      // Stand down while the user is typing so Cmd+Z does native field undo
-      // (and the code editor's own undo stack), not a project-level undo that
-      // would silently revert a different, earlier edit.
+      // Yield to native/code-editor undo while focused in an editable target.
       if (isEditableTarget(e.target)) return;
       if (e.key === 'z' && !e.shiftKey) {
         e.preventDefault();
