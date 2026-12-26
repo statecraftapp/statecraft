@@ -55,7 +55,7 @@ plain files on disk — run locally or self-hosted. The editor, built-in peers,
 fonts, and repo-backed design systems run completely offline with zero public
 CDN requests (`npm run check-no-cdn`); `esm.sh` is only used if you explicitly
 opt into an npm-only design system (`source.npm` / `peers:` /
-`additionalModules:`). Everything works without AI — or connect your local
+`additionalModules:` / custom `vueVersion:`). Everything works without AI — or connect your local
 coding agent over MCP, or point a team server at Anthropic, OpenAI, OpenRouter,
 or local Ollama.
 
@@ -167,6 +167,7 @@ branches. `data-transition` names the element that triggers a link:
 ```json
 [
   { "id": "t-send", "fromStateId": "s-confirm", "toStateId": "s-sent", "label": "send" },
+  { "id": "t-edit", "fromStateId": "s-confirm", "toStateId": "s-amount", "label": "edit amount" },
   { "id": "t-low-balance", "fromStateId": "s-confirm", "toStateId": "s-insufficient", "label": "insufficient funds" }
 ]
 ```
@@ -264,8 +265,8 @@ Statecraft uses its own built-in bundler.
 
 To keep builds repeatable across local machines, CI, and team servers,
 Statecraft reads these settings explicitly rather than guessing from lockfiles
-or `.nvmrc` (your coding agent or `statecraft design-system import` can generate
-`statecraft.yaml` for you):
+or `.nvmrc` (your coding agent or `statecraft design-system import start` can
+generate `statecraft.yaml` for you):
 
 - **Package manager:** `install.packageManager` (`npm`, `pnpm`, `yarn`, or
   `bun`, with optional `@version`), `install.installCommand`, or `packageManager`
@@ -278,8 +279,9 @@ or `.nvmrc` (your coding agent or `statecraft design-system import` can generate
 
 On a machine with the repository, Statecraft keeps your bundler's dev server
 running: typing a utility class styles immediately without a rebuild, and
-component edits update in place without a page reload (except Next.js frames,
-which reload).
+component edits update in place without a page reload (falling back to a frame
+reload for Next.js, webpack setups that cannot emit ESM hot updates, or peer
+changes).
 
 Run `statecraft mcp install`, then ask your coding agent to call
 `design_system_guide` for the complete `statecraft.yaml` schema.

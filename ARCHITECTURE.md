@@ -89,9 +89,9 @@ distinct origins:
   production): holds the session token and talks to the backend API.
 - **Canvas origin** (`canvas.localhost:6311` locally, `canvas.<domain>` in
   production): renders the infinite canvas, component palette tiles, and
-  single-frame previews with no auth session (Play mode and public `/p/...`
-  links also run on `canvas.<domain>` in production, and on
-  `play.localhost:6310` in local mode).
+  single-frame previews with no auth session. In-app Play mode runs on the
+  editor origin with a canvas iframe; public `/p/...` share links run on
+  `canvas.<domain>` in production and `play.localhost:6310` in local mode.
 
 In Docker team-server deployments, repository installs and bundler processes run
 as per-workspace unprivileged Linux users (`build-20000`–`build-21999`), separate
@@ -106,10 +106,12 @@ from `statecraft-worker` (`1500`) and `statecraft-relay` (`1501`). See
 2. **Real-time edits** stream over `/api/yjs/:projectId` to `YDocRoomManager`,
    which broadcasts deltas to connected browser tabs and sync daemons and
    flushes compacted updates to SQLite.
-3. **Plain-file sync** (`daemon/core/src/sync_engine.rs` and
-   `daemon/core/src/serializer.rs`) projects each project's `Y.Doc` to
-   `~/Statecraft/<workspace>/<project>/` (`project.json`, `transitions.json`,
-   `states/*.jsx|*.vue`) and watches disk edits via `notify`.
+3. **Plain-file sync** (`daemon/core/src/project_files.rs`,
+   `daemon/core/src/sync_engine.rs`, and `daemon/core/src/watcher.rs`) projects
+   each project's `Y.Doc` to `~/Statecraft/<workspace>/<project>/`
+   (`project.json`, `transitions.json`, `states/_order.json`,
+   `states/*.jsx|*.vue`, `stickyNotes.json`, `comments.json`, `snapshots.json`,
+   and `_status.md`) and watches disk edits via `notify`.
 
 ## Where to look for common changes
 

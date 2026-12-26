@@ -30,6 +30,7 @@ services:
       - "443:443/udp"
     environment:
       STATECRAFT_DOMAIN: ${STATECRAFT_DOMAIN:?Set STATECRAFT_DOMAIN in .env}
+      STATECRAFT_MAX_BODY_SIZE: ${STATECRAFT_MAX_BODY_SIZE:-40MB}
     volumes:
       - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
       - caddy-data:/data

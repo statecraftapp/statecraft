@@ -417,8 +417,9 @@ const BuildZ = z
     entry: z
       .string()
       .min(1)
+      .optional()
       .describe(
-        'Bundle entry path, relative to the manifest file. The CI publisher resolves this against the directory containing statecraft.yaml.',
+        'Bundle entry path, relative to the manifest file. The CI publisher resolves this against the directory containing statecraft.yaml. Mutually exclusive with `entrySource`.',
       ),
     entrySource: z
       .string()
@@ -548,12 +549,37 @@ const BuildZ = z
         "With `vite`, `webpack`, `rspack`, `rsbuild`, `nextjs`, `rollup`, `tsup`, `tsdown`, `nuxt` or `astro`, the most memory in megabytes the dev server's Node process may use for JavaScript, for example 4096. Leave it out to use Node's default, which depends on the computer's memory.",
       ),
   })
+  .superRefine((build, ctx) => {
+    const hasEntry = Boolean(build.entry);
+    const hasEntrySource = Boolean(build.entrySource);
+    if (!hasEntry && !hasEntrySource) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['entry'],
+        message: 'Set either `build.entry` or `build.entrySource`.',
+      });
+    } else if (hasEntry && hasEntrySource) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['entrySource'],
+        message: '`build.entry` and `build.entrySource` are mutually exclusive.',
+      });
+    }
+  })
   .describe(
     'CI-publish build configuration. Only consulted by `statecraft design-system publish`; the runtime resolver ignores it.',
   );
 
 export const DesignSystemYamlZ = z.object({
+  slug: z.string().min(1).optional(),
   name: z.string().min(1).optional(),
+  repo: z
+    .object({
+      url: z.string().min(1).optional(),
+      branch: z.string().min(1).optional(),
+      path: z.string().min(1).optional(),
+    })
+    .optional(),
   // System-level Markdown design guidelines injected into design agent prompts.
   // Survives `strip_ci_only_blocks`; keep bounded.
   docs: z.string().optional(),

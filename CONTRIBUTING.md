@@ -104,7 +104,9 @@ npm run check
 ```
 
 `npm run check` runs ESLint, every TypeScript check, the TypeScript test
-suite, the repository guard scripts, and the Rust tests together.
+suite, the repository guard scripts, and the Rust tests together. (If you used
+the no-Rust setup above without installing every subpackage, run the relevant
+individual checks below instead.)
 
 To run individual checks while working:
 

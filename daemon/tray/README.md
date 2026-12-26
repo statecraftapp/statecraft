@@ -5,9 +5,11 @@ a menu-bar menu. The main window shows a small local page first
 (`src/App.tsx`, `src/SplashOffline.tsx`), then loads the editor from the local
 stack or from a team server.
 
-The app does not run folder sync itself. In Local mode, sync runs in the local
-stack's `statecraft sync --local` process. The app reads that process's
-status files and signals it (`src-tauri/src/sync_process.rs`).
+The app does not run folder sync in-process. In Local mode, sync runs in the
+local stack's `statecraft sync --local` process; in team-server mode, the app
+spawns and manages a `statecraft sync` child process (`TeamSync` in
+`src-tauri/src/state.rs`). In both modes, `src-tauri/src/sync_process.rs` reads
+that process's status files and signals it.
 
 ## Layout
 
@@ -29,19 +31,26 @@ daemon/tray/
 
 ## Dev workflow
 
-```
+`tauri.conf.json` bundles `daemon/target/release/statecraft`, `dist-local/`, and
+`daemon/tray/node-runtime/` as `bundle.resources`. On a clean checkout, either
+build those once (`npm run build:local && node scripts/local/fetch-node.mjs`
+from the repo root, plus `npm run build:cli:prod` in `daemon/tray`) or skip
+bundled resources during UI iteration with `TAURI_CONFIG`:
+
+```sh
 cd daemon/tray
 npm install
 
-# from daemon/tray, runs Vite + tauri dev concurrently
-cargo tauri dev
+# Run Vite + Tauri dev concurrently (uses @tauri-apps/cli from node_modules;
+# `cargo tauri` also works if you have `cargo install tauri-cli`).
+TAURI_CONFIG='{"bundle":{"resources":[]}}' npx tauri dev
 ```
 
 On first launch the app opens its main window and adds a menu-bar icon.
 Closing the window hides it. Sync keeps running until you quit.
 
-`cargo tauri dev` hot-reloads both the Rust backend (restart on file save)
-and the React frontend (HMR via Vite).
+`npx tauri dev` (or `cargo tauri dev`) hot-reloads both the Rust backend
+(restart on file save) and the React frontend (HMR via Vite).
 
 ## Release build
 

@@ -2209,6 +2209,18 @@ build:
   styles:
     - ./src/styles.css
 ```
+
+## Additional Schema Reference
+
+Beyond the common repo-backed fields above, `statecraft.yaml` also supports:
+
+- **Top-level metadata & docs:** `slug`, `name`, `repo: { url, branch, path }`, `docs` (Markdown guidelines injected into design agent prompts), `vueVersion` (exact Vue compiler/runtime version; non-default values load from `esm.sh`), `scopeNamespace` (whole-module namespace binding).
+- **CSS engines & preprocessors (built-in bundler):** `cssEngine` (`vanilla-extract`, `panda`, `linaria`, `stylex`, `compiled`, `pigment-css`, `macaron`, `unocss`), `pandaConfig`, `unocss.build` (`config`, `globalsCss`, `presets`, `safelist`), `cssEngineImports` / `cssEngineImportsReplaceDefaults`, `scssShared` (string or list), `scssLoadPaths`, `resolveConditions`, `defines: [{ key, value }]`.
+- **Runtime styling, theming & assets:** `styleCache: { kind: none | emotion | antd-cssinjs | griffel | styled-components | styletron }`, `providers: [{ import, props, siblings }]`, `themeModes: [light, dark]`, `stylesheets`, `fonts`, `assets`, `globalCss`, `shadcnTheme`, `typography: [{ label, snippet, description }]`.
+- **Additional npm modules & importmap peers:** `additionalModules: [{ npm, version, scope, scopeNamespace }]` (exact semver `version`), `peers: [{ specifier, url }]` (locked host peers like React/Vue/routers cannot be overridden).
+- **Additional `build:` / `install:` / `aliases:` / `tailwind:` options:** `build.bundler` also accepts `builtin` / `legacy`; `build.frameLanguage`, `build.frameInstall`, `build.plugins`, `build.pluginsSource`, `build.extraPackages`; `install.installCommand`, `install.skipInstall`, `install.runInstallScripts`, `install.registry`; `aliases[].source` (inline virtual module); `tailwind.build.content` and `tailwind.render: { enabled, config, customCss }`.
+- **Full `tokens:` maps:** `colors`, `colorsDark`, `radii`, `spacing`, `fontFamilies`, `fontSizes`, `fontWeights`, `lineHeights`, `letterSpacing`, `shadows`, `borderWidths`, `breakpoints`, `zIndex`, `opacity`, `durations`, `easings`.
+- **Additional `components[]` & `props[]` fields:** `components[].usage`, `components[].docsUrl`, `components[].requires`, `components[].cssMapping`, top-level `fallbackProps`, and `props[].{tokenKind, iconSource, iconNames, iconOptions, responsive}` (required/paired when `type` is `token` or `icon`).
 "##;
 
 /// The summary line when clearing pending edits failed. They are all still

@@ -48,6 +48,8 @@ the same Railway project from `statecraftapp/statecraft`:
      ```env
      PORT=8080
      STATECRAFT_UPSTREAM=http://${{statecraft.RAILWAY_PRIVATE_DOMAIN}}:${{statecraft.PORT}}
+     # Optional: match STATECRAFT_BUNDLE_*_MAX_MB if raised above 40
+     # STATECRAFT_MAX_BODY_SIZE=40MB
      ```
 
 Open `https://<statecraft-domain>.up.railway.app` once both services report

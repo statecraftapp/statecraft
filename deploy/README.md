@@ -62,9 +62,14 @@ fly secrets set SIGN_UP_EMAILS=@yourcompany.com
    is the server admin.
 
 If something else already handles HTTPS on your server, remove the `caddy`
-service from `docker-compose.yml` (`Caddyfile` is in this folder). Then send
-both names to port `8080` of the `statecraft` container. The container must be
-able to open its own editor address, because sign-in depends on it.
+service from `docker-compose.yml` (`Caddyfile` is in this folder). Publish port
+`8080` on the `statecraft` service (for example `ports: ["127.0.0.1:8080:8080"]`,
+since the default Compose file only uses `expose:`), or attach your proxy to the
+same Docker network, and send both host names to port `8080`. Your reverse proxy
+must **preserve the `Host` header** (otherwise the router answers `421
+Misdirected Request`) and **forward WebSocket upgrades** (`Upgrade` /
+`Connection`, needed for `/relay`, Yjs sync, and `/dev/` HMR). The container
+must also be able to open its own editor address, because sign-in depends on it.
 
 ### Decoupled build-runner container (optional hardening)
 
@@ -89,8 +94,10 @@ http and on any port. Settings for your own git servers:
 
 - `GITLAB_URL`: the GitLab server used for GitLab OAuth repository access, if it is not `gitlab.com`.
 - `GITHUB_URL` and `GITHUB_API_URL`: your GitHub Enterprise Server.
-- `STATECRAFT_BLOCK_PRIVATE_HOSTS=true`: stop imports from reaching private
-  addresses.
+- `STATECRAFT_BLOCK_PRIVATE_HOSTS=true`: stop imports and Traces from reaching
+  private addresses.
+- `STATECRAFT_ALLOW_PRIVATE_HOSTS=true`: allow Trace to capture pages on private
+  addresses too (off by default).
 
 On a team server, a GitHub App installation serves everyone on the server, not
 only the person who installed it. Each token it gives is limited to one
@@ -107,7 +114,9 @@ A team server limits what each person can use. Settings for the limits:
   The defaults are `60` and `300`.
 - `STATECRAFT_BUNDLE_JS_MAX_MB`, `STATECRAFT_BUNDLE_CSS_MAX_MB` and
   `STATECRAFT_BUNDLE_TOTAL_MAX_MB`: the largest design system bundle. The
-  defaults are `30`, `16` and `40`.
+  defaults are `30`, `16` and `40`. If you raise any of these above `40`, also
+  raise `STATECRAFT_MAX_BODY_SIZE` (default `40MB` in `deploy/Caddyfile`) or
+  your reverse proxy's request body limit to match.
 
 The desktop app on its own has none of these limits.
 

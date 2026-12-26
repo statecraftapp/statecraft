@@ -405,8 +405,10 @@ registration succeeds, well before the first build finishes.
 ## CLI — \`statecraft\`
 
 This folder is managed by the \`statecraft\` CLI; the Statecraft desktop
-app and \`statecraft local start\` run the same binary in the background. Subcommands worth knowing when working
-as an agent:
+app and \`statecraft local start\` run the same binary in the background. Pass
+\`--non-interactive\` (or set \`STATECRAFT_NON_INTERACTIVE=1\`) to prevent
+prompts in scripts/agents, and \`--verbose\` for extra diagnostics. Subcommands
+worth knowing when working as an agent:
 
 **Resource CRUD** — anything you'd otherwise have to ask the user to do
 in the browser:
@@ -426,9 +428,10 @@ in the browser:
   \`--description\` / \`--design-system\` without touching the body.
   To rename a project, use \`update --name\`. There is no \`rename\`.
   \`rm\` moves the project to Trash for everyone in the workspace. It
-  prompts unless \`--yes\`. \`trash\` lists the projects in Trash with
-  their IDs. \`restore <id>\` brings one back with the same files. It
-  takes the ID from \`trash\`, not \`<ws-slug>/<project-slug>\`.
+  prompts unless \`--yes\`. \`trash\` lists projects and component edits
+  in Trash with their IDs. \`restore <target>\` brings one back with the
+  same files (accepts an ID, \`<ws-slug>/<project-slug>\`, or a project
+  name).
   \`import <folder> --workspace <ws-slug> --design-system <ds-slug>\`
   makes a new project from a project folder, such as one left behind
   after a project was deleted for good. The folder does not change.
@@ -538,9 +541,9 @@ Restoring it brings them back. Other files in the folder stay.
   work the config out yourself — that needs no API key and is instant.
   \`--folder\` serves a local checkout from this machine, so the command
   must keep running for the whole import (no git host needed). The run
-  parks for review: \`import status <run>\`, then \`import accept <run>\`
-  or \`import refine <run> "<what to change>"\`. It ends by producing a
-  \`statecraft.yaml\`. Save it with
+  parks for review: \`import status <run>\`, then \`import accept <run>\`,
+  \`import refine <run> "<what to change>"\`, or \`import cancel <run>\`. It
+  ends by producing a \`statecraft.yaml\`. Save it with
   \`import accept <run> --wait --write-manifest statecraft.yaml\`. It
   does not replace an existing file unless you add \`--force\`. Commit
   it, and pass it to \`design-system add . --manifest statecraft.yaml\`
@@ -563,21 +566,24 @@ Restoring it brings them back. Other files in the folder stay.
   \`--pick all\` to build those journeys when the list is ready, or run
   \`journey pick <run-id> <id>...\` later. Each picked journey builds as a
   separate run. Survey takes \`--folder\` only in Local mode.
+  \`journey status <run-id> [--wait]\` checks a run's status.
   \`journey pick\` and \`journey refine <run-id> "<change>"\` start your
   coding agent again when the run used it, and wait until it finishes.
 
-- \`statecraft design-system list --this-computer | rebuild | status | stop-building\`
-  — inspect and manage the \`source.live: true\` design systems this computer
-  rebuilds.
+- \`statecraft design-system list --this-computer | rebuild | status | stop-building | publish | update\`
+  — inspect and manage design systems.
   - \`list --this-computer\` — table (workspace, slug, framework, manifest
     path, folder) of each design system this computer rebuilds, with
     missing folders flagged. \`--json\` prints an array.
-  - **To change build settings there is no update command:**
-    \`statecraft.yaml\` holds every build setting. Edit it (the \`install:\` /
-    \`build:\` / \`tailwind.build:\` / \`cssEngine:\` / \`aliases:\` / etc. blocks)
-    and save; the daemon rebuilds. \`design-system publish\` reads the same
-    file in CI.
-  - \`rebuild <ws>/<slug>\` — **force a rebuild without changing code.**
+  - **To change local build settings, edit \`statecraft.yaml\`** (the
+    \`install:\` / \`build:\` / \`tailwind.build:\` / \`cssEngine:\` / \`aliases:\`
+    blocks) and save; the daemon rebuilds automatically.
+  - \`publish [--manifest <path>] [--slug <slug>] [--dry-run] [--build-only] [--clear-pending-edits]\`
+    — one-shot build and upload (also used in CI with \`--token\` /
+    \`STATECRAFT_TOKEN\`).
+  - \`update <ws>/<slug> [--no-wait]\` — trigger a server-side update from
+    the design system's connected GitHub or GitLab repository.
+  - \`rebuild <ws>/<slug>\` — **force a local rebuild without changing code.**
     Updates the date on the manifest file so the running daemon rebuilds
     within about 150 ms. Use it after editing the YAML's \`scope:\` /
     \`components:\` / \`additionalModules:\` without touching component code,
@@ -590,18 +596,36 @@ Restoring it brings them back. Other files in the folder stay.
   - \`stop-building <ws>/<slug>\` — stop rebuilding on this computer. The
     design system stays on the server, so others keep the last published
     build.
-  - In \`rebuild\`, \`status\` and \`stop-building\`, the bare \`<slug>\` works
-    only when the user belongs to 1 workspace.
+  - In \`rebuild\`, \`status\`, \`update\` and \`stop-building\`, the bare
+    \`<slug>\` works only when the user belongs to 1 workspace.
 
-**Sync + auth:**
+**Handoff, specs & PR review:**
 
-- \`statecraft sync <folder>\` — materialise every accessible project
-  into \`<folder>\` and watch for edits. The Statecraft desktop app
-  and \`statecraft local start\` run this in the background; run it
-  yourself on machines that use neither.
-  Also persists \`<folder>\` as the default for subsequent verbs so
-  \`design-system add\` / \`project create\` print resolved paths instead of
-  \`<sync-folder>\` placeholders.
+- \`statecraft export <ws>/<project> --repo <owner/name> [--as route|file] [--state <name>] [--wait]\`
+  — hand off a project (or component edit) to a pull request in a repo
+  (or into the local working tree for a folder-imported design system).
+- \`statecraft propose <ws>/<project> --destination github-issue|markdown|linear|notion [--out <path>] [--wait]\`
+  — generate a structured specification from a project and publish or
+  write it out.
+- \`statecraft pr-review <pr-url-or-number>\` — generate visual flow
+  previews for a pull request from this machine.
+
+**Sync, local server, MCP & auth:**
+
+- \`statecraft sync <folder>\` / \`sync status [--json]\` / \`sync now\` —
+  materialise every accessible project into \`<folder>\` and watch for
+  edits. The Statecraft desktop app and \`statecraft local start\` run
+  this in the background; run it yourself on machines that use neither.
+  \`sync status\` shows whether the daemon and file watcher are healthy;
+  \`sync now\` triggers an immediate push/pull cycle.
+  \`sync <folder>\` also persists \`<folder>\` as the default for
+  subsequent verbs so \`design-system add\` / \`project create\` print
+  resolved paths instead of \`<sync-folder>\` placeholders.
+- \`statecraft local start [--no-open] [--port <port>]\` / \`local stop\` / \`local status [--json]\`
+  — start, stop, or inspect the local single-user stack.
+- \`statecraft mcp\` / \`mcp install [--client <name>]\` / \`mcp status [--json]\`
+  — run the stdio MCP server or register/check it with local coding
+  agents (Claude Code, Cursor, Codex, Claude Desktop).
 - \`statecraft config get | set | unset | list\` — per-machine settings.
   There are 2 keys. \`sync-folder\` is the same value the desktop app's
   sync folder setting writes, and what \`sync\` persists above, so
@@ -610,15 +634,17 @@ Restoring it brings them back. Other files in the folder stay.
   is the server this machine uses; \`statecraft local start\` and
   \`statecraft login <server>\` set it. \`get\` exits 1 if the key is
   unset, 2 if the key is unknown.
-- \`statecraft login [<server>]\` / \`logout\` — manage stored auth.
-  \`login https://editor.example.com\` signs in to that team server and
-  saves it; with no address, \`login\` signs in to the saved server.
-  \`login\` opens a browser to sign in (the only path that works for
-  Google / GitHub accounts). With no TTY it falls back to email +
-  password, which needs \`--email <addr>\` and the password in
-  \`STATECRAFT_PASSWORD\`; that's the form to use when driving the CLI
+- \`statecraft login [<server>] [--no-browser]\` / \`logout\` / \`auth status [--json]\`
+  — manage and inspect stored auth. \`login https://editor.example.com\`
+  signs in to that team server and saves it; with no address, \`login\`
+  signs in to the saved server. \`login\` opens a browser to sign in (the
+  only path that works for Google / GitHub accounts). With \`--no-browser\`
+  or no TTY it falls back to email + password (\`--email <addr>\` and
+  \`STATECRAFT_PASSWORD\`); that's the form to use when driving the CLI
   from a script or an agent. Accounts are created in the browser, not
   from the CLI.
+- \`statecraft tokens create | list | revoke\` — manage workspace API
+  tokens (for CI publish and PR review workflows).
 
 When the user asks to "turn this repo into a Statecraft design system",
 "import our Tailwind tokens", or "pull our component library into
@@ -626,7 +652,7 @@ Statecraft", call \`start_design_system_import\` if you have Statecraft's
 tools, so the user can review the import and press Publish. Without the
 tools, write \`statecraft.yaml\` and run
 \`statecraft design-system add . --manifest statecraft.yaml\` from inside
-the repo if you can work out the build config, or \`statecraft design-system import\`
+the repo if you can work out the build config, or \`statecraft design-system import start\`
 to have the import agent work it out — don't route them through the web UI. When they want a quick scratch
 workspace, throw-away project, or stub design system pointing at
 \`@mui/material\`, the CRUD verbs above are faster than the GUI — and
