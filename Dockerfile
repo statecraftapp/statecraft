@@ -8,7 +8,7 @@
 # header. See docker-compose.yml and .env.example.
 
 # --- The bundle: embedded JS bundles, editor, canvas, bundled MIT backend, worker, relay.
-FROM node:24-bookworm AS bundle
+FROM node:26-bookworm AS bundle
 WORKDIR /src
 COPY package.json package-lock.json ./
 COPY services/journey-worker/package.json services/journey-worker/package-lock.json ./services/journey-worker/
@@ -41,7 +41,7 @@ RUN cd daemon \
  && cargo clean
 
 # --- Runtime.
-FROM node:24-bookworm-slim
+FROM node:26-bookworm-slim
 LABEL org.opencontainers.image.source="https://github.com/statecraftapp/statecraft" \
       org.opencontainers.image.description="Statecraft team server" \
       org.opencontainers.image.licenses="MIT"
