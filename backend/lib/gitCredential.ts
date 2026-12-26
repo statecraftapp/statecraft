@@ -1,30 +1,10 @@
-// The one place that turns a stored `repoSource` into a usable credential
-// (issue #207). Every run family's `getRepoCredentialForRun` action is a thin
-// shell over this.
+// Resolves a stored `repoSource` into a run credential.
 //
-// Before this module there were seven near-identical `getGithubTokenForRun`
-// actions; five already delegated their GitHub half to
-// `outboundRun.resolveOutboundGithubToken`, three still rolled their own. This
-// keeps that consolidation and adds the second arm.
-//
-// The dispatch is not symmetric. The two arms are different security models and
-// the code keeps them apart rather than papering over the difference:
-//
-//   kind 'github' → mint a short-lived (~1h) App installation token from a
-//     private key that never leaves Backend, optionally scoped to one repo and
-//     one permission set. Nothing is stored.
-//     If no installation covers the repo, fall back to the user's GitHub
-//     personal access token (a `gitConnections` row with provider 'github'),
-//     for servers with no GitHub App. The App always goes first.
-//   kind 'git'    → decrypt a credential the user gave us and handed us
-//     responsibility for. Long-lived, and how narrow depends on which kind:
-//     a GitLab OAuth grant is as broad as `api`, because GitLab shipped no
-//     fine-grained OAuth scopes and nothing narrower can open a merge request;
-//     a fine-grained personal access token (GA 19.2) carries exactly the named
-//     permissions the run will use, on one project. The gate below reads at
-//     whichever resolution the connection can support: specific permissions when
-//     we could introspect them, the coarse `grantedScope` otherwise. A
-//     read-only consent is never spent on a write.
+//   kind 'github' -> short-lived App installation token (scoped to repo + permissions),
+//     falling back to the user's GitHub PAT (`gitConnections`), then a server-wide
+//     App installation for the owner (always single-repo scoped).
+//   kind 'git'    -> decrypted `gitConnections` credential, checked against fine-grained
+//     permissions when known or coarse `grantedScope` otherwise (read-only never writes).
 
 import { internal } from '../_generated/api';
 import type { ActionCtx, QueryCtx } from '../_generated/server';
@@ -48,30 +28,21 @@ import { throwAppError } from './appErrors';
 
 export interface ResolveOptions {
   /**
-   * The GitHub App permission map — `{ contents: 'read' }`,
-   * `{ issues: 'write', contents: 'read' }`, … Also drives the `git` arm's
-   * read-vs-write decision via `permissionsNeedWrite`, so there is one input
-   * rather than two that could disagree.
+   * GitHub App permission map (e.g. `{ contents: 'read' }`); also drives the
+   * `git` arm's read-vs-write check via `permissionsNeedWrite`.
    */
   permissions: Record<string, string>;
   /**
-   * GitHub only: mint a token scoped to just this repo (issue #210 Finding 4).
-   *
-   * The outbound and component families do. The import family deliberately does
-   * not: an install-wide read token preserves the existing
-   * "repo-not-in-install → clone 404 → install-the-App message" path, whereas
-   * failing earlier here would replace an actionable error with a vaguer one.
+   * GitHub only: scope the minted token to just this repo. Outbound/component runs
+   * set true; imports set false so repo-not-in-install surfaces as a clone 404
+   * with an actionable install-App prompt.
    */
   scopeToRepo: boolean;
 }
 
 /**
- * Resolve a credential for a run.
- *
- * Returns `null` for "no credential is available for this source", which is not
- * an error. Public repos clone anonymously on every host, so the import
- * families treat null as "clone without auth" and only the outbound families
- * treat it as fatal. That asymmetry predates #207 and is preserved exactly.
+ * Resolve a credential for a run. Returns `null` when unavailable; public repos
+ * clone anonymously on import paths, while outbound paths treat null as fatal.
  */
 export async function resolveRepoCredential(
   ctx: ActionCtx,
@@ -85,19 +56,10 @@ export async function resolveRepoCredential(
   return resolveGithubCredential(ctx, userId, ref, opts);
 }
 
-// -- GitHub: App first, then a personal access token ---------------------------
-//
-// The App is preferred whenever it can serve the repo: its tokens are
-// short-lived and scoped to one repo and one permission set, a PAT is neither.
-// A PAT is used when the App has no installation on the owner, or its
-// installation cannot serve this request (suspended, repo not selected,
-// permission not granted). When both fail, the App's reason wins, since that
-// is the path the user set up on purpose.
-//
-// When the person has no working credential of their own, an installation that
-// someone else on the server made for the repo's owner serves them. On a team
-// server the installer is often one admin, and everyone else signs in with a
-// password. That token is always scoped to the one repository.
+// -- GitHub: own App -> own PAT -> server-shared App --------------------------
+// Prefer the App (short-lived, repo/permission-scoped) over a PAT; fall back to
+// another server user's installation for the same owner (always single-repo scoped).
+// If all fail, return the App's error first since that is the primary configured path.
 
 async function resolveGithubCredential(
   ctx: ActionCtx,
@@ -231,7 +193,7 @@ async function resolveGithubAppCredential(
       fullName: `${parsed.owner}/${parsed.repo}`,
     });
     if (repoId == null) {
-      // Fail closed. Never fall back to an install-wide token (issue #210).
+      // Fail closed; never fall back to an install-wide token.
       return {
         accessToken: null,
         host,
@@ -272,11 +234,8 @@ async function resolveStoredCredential(
   const repoPath = pathOfRepoRef(ref);
   if (!host || !repoPath) return null;
 
-  // Use-time re-guard. The save-time check in `gitConnections.addPatConnection`
-  // is not sufficient on its own: DNS for a host that was public when it was
-  // saved can be repointed at 10.x or the metadata IP afterwards. This catches
-  // the literal and known-name cases; the worker catches the resolved-address
-  // case immediately before it spawns `git`.
+  // Use-time SSRF re-check (literal/known-name); the worker also checks the
+  // resolved IP right before spawning `git` to defend against DNS rebinding.
   const guard = checkGitHostForSsrf(host, gitHostOptions(process.env));
   if (!guard.ok) {
     return { accessToken: null, host, scope: 'connection', requiresReconnect: true, reason: 'reconnect' };
@@ -302,19 +261,10 @@ async function resolveStoredCredential(
     return { accessToken: null, host, scope: 'connection', requiresReconnect: true, reason: 'reconnect' };
   }
 
-  // The scope gate, in two resolutions.
-  //
-  // Precise: a fine-grained GitLab token whose permissions we could read. We
-  // check the exact names this operation will use, so the refusal can say which
-  // permission is missing rather than "reconnect for write access". This catches
-  // read operations too: a token with `create_merge_request` but no
-  // `download_code` cannot be cloned with, and run start is a better place to
-  // find that out than inside a `git` subprocess.
-  //
-  // Coarse: everything else. OAuth (GitLab never shipped fine-grained OAuth
-  // scopes, so `api`-vs-`read_api` is all there is), a legacy PAT, a pre-19.2
-  // instance, a non-GitLab host. An absent permission list means "unknown"
-  // rather than "empty", so it must fall through here rather than refuse.
+  // Scope gate: check fine-grained GitLab permissions when introspected (catches
+  // missing read perms like `download_code` before spawning git); otherwise fall
+  // back to coarse `grantedScope` (OAuth, legacy PAT, non-GitLab). An absent
+  // permission list means unknown, not empty.
   const granted = connection.grantedPermissions;
   if (granted && granted.length > 0) {
     const missing = missingGitlabPermissions(granted, gitlabPermissionsFor(opts.permissions));
@@ -332,11 +282,7 @@ async function resolveStoredCredential(
     return { accessToken: null, host, scope: 'connection', requiresReconnect: true, reason: 'needs_write' };
   }
 
-  // Renew eagerly, once, here at the start of the run, rather than lazily
-  // mid-clone. A GitLab access token lives ~2h; an export that clones, reads,
-  // generates and verifies can outlive one. Refreshing up front means a run
-  // holds a single token for its whole life instead of racing an expiry
-  // halfway through.
+  // Refresh eagerly at run start so long runs don't race a ~2h GitLab token expiry mid-clone.
   const accessToken = await resolveConnectionAccessToken(ctx, connection);
   if (!accessToken) {
     return { accessToken: null, host, scope: 'connection', requiresReconnect: true, reason: 'reconnect' };
@@ -352,12 +298,9 @@ async function resolveStoredCredential(
 }
 
 /**
- * A live plaintext access token for a connection, refreshing first if needed.
- * Null means the connection cannot be used and needs reconnecting.
- *
- * Exported because the session-authed pickers (`listGitlabProjects`) need the
- * same renew-then-decrypt path a run does. A picker that skipped the refresh
- * would 401 on a two-hour-old tab.
+ * Return a live plaintext access token for a connection, refreshing first if
+ * needed (shared with session-authed pickers like `listGitlabProjects`).
+ * Returns null if the connection needs reconnecting.
  */
 export async function resolveConnectionAccessToken(
   ctx: ActionCtx,
@@ -376,18 +319,10 @@ export async function resolveConnectionAccessToken(
 }
 
 /**
- * Make sure the connection's stored access token is live, refreshing it if not.
- *
- * Concurrency is why this is not three lines. GitLab refresh tokens rotate on
- * use: spending one invalidates it. Two runs starting together against the same
- * connection would each spend the same token, GitLab would honour one and reject
- * the other, and the connection would be left dead with nothing pointing at why.
- *
- * The refresh is therefore claimed first (`_claimRefresh` takes a short lease
- * inside a mutation, which is serializable) and only the claimant talks to
- * GitLab. Everyone else waits for the claimant to land and re-reads. A worker
- * that dies mid-refresh unblocks the next caller when its lease expires rather
- * than wedging the connection forever.
+ * Ensure the connection's access token is live, refreshing if needed.
+ * GitLab refresh tokens rotate on use, so concurrent runs must not spend the
+ * same token: `_claimRefresh` acquires a short serializable lease so only the
+ * claimant talks to GitLab while others wait and re-read.
  */
 async function ensureLiveAccessToken(
   ctx: ActionCtx,
@@ -435,20 +370,8 @@ function sleep(ms: number): Promise<void> {
 }
 
 /**
- * Create-time validation for the `git` arm, the counterpart to
- * `outboundRun.assertGithubInstall`.
- *
- * Checks the three things that must be true before a run is worth queueing:
- * the host is safe to reach, the path parses (allowing nested groups), and the
- * user actually holds a credential for it. The last one is a real precondition.
- * On GitHub a public repo clones anonymously and a missing install only matters
- * for private repos, but a non-GitHub host is here because the user connected
- * it, so having no connection at all almost always means they picked the wrong
- * source.
- *
- * Returns the normalized `{ host, repoPath, connectionId, gitProvider }` to
- * store, so the caller cannot persist a differently-normalized copy of what was
- * just validated.
+ * Create-time validation for the `git` arm (SSRF host check, repo path parse,
+ * and an active user connection). Returns the normalized source fields to persist.
  */
 export async function assertGitRepoSource(
   ctx: QueryCtx,

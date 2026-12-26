@@ -1,23 +1,10 @@
-// Trace capture → digest (issue #225).
+// Trace capture → digest:
+// - URL: headless Playwright/Chromium renders the page, serializes a computed-DOM
+//   digest in-page, and takes a viewport screenshot for multimodal grounding.
+// - HTML: jsdom parses pasted markup into a static digest (private-page / no-Chromium fallback).
 //
-// Two intake paths, one output shape:
-//   - URL  → a real headless browser (Playwright/Chromium) renders the page
-//            (running its JS so SPAs resolve), then we serialize a compact
-//            computed-DOM digest in-page (structure + text + resolved
-//            colors/typography/layout) and take a viewport screenshot for
-//            multimodal grounding.
-//   - HTML → jsdom parses pasted markup (no layout engine, no screenshot) and
-//            we serialize a digest from the static tree + inline styles /
-//            classNames. This is the private-page / no-Chromium fallback.
-//
-// The digest is the input to the extract agent, which re-expresses the page in
-// the workspace's design system. It is untrusted (page-authored) content, and
-// the caller wraps it with `wrapUntrusted` before it reaches the model.
-//
-// SSRF: the URL is validated at create time (backend/traceRuns.ts) and again at
-// fetch time, when we re-check the final resolved URL's host after navigation,
-// so a redirect into a private/metadata address (or DNS rebinding to one) is
-// caught where the resolved target is actually known.
+// Digests are untrusted page content and must be wrapped with `wrapUntrusted` by callers.
+// SSRF is checked at create time and again at fetch time on every request and final redirect target.
 
 import { lookup } from "node:dns/promises";
 import { JSDOM } from "jsdom";
@@ -129,15 +116,10 @@ export async function capturePage(
   return capturePastedHtml(intent.html);
 }
 
-// -- Client capture (browser extension, Phase 2) ------------------------------
-//
-// The extension already did the hard part in the user's real browser: it walked
-// the selected subtree resolving `getComputedStyle` per node and serialized a
-// digest with the same shape as the headless path, and it screenshotted the
-// element. There's nothing to render here, so we take the digest as-is and
-// fetch the pre-uploaded screenshot for multimodal grounding. No layout engine,
-// no network fetch of the page, no SSRF surface. This is the path that natively
-// handles logged-in / private pages without a server-side browser.
+// -- Client capture (browser extension) ---------------------------------------
+// The extension computes styles and screenshots in the user's browser (handling
+// logged-in/private pages with no server-side render or SSRF surface). Use the
+// digest as-is and best-effort fetch the uploaded screenshot for grounding.
 export async function captureClient(
   intent: CaptureIntent,
 ): Promise<CaptureResult> {
@@ -592,17 +574,10 @@ async function captureUrl(rawUrl: string): Promise<CaptureResult> {
 
     const page = await context.newPage();
 
-    // Validate every request the browser makes (the top-level document, each
-    // redirect hop, and all subresources such as img/script/fetch/XHR) against
-    // the resolved peer address, aborting anything private/internal or
-    // non-http(s) before the socket is used. This is what actually contains
-    // SSRF: the page is attacker-controlled once it loads, so its own
-    // `fetch('http://169.254…')` must be blocked here, not just the URL we
-    // were handed.
-    // (Residual: Node resolves DNS here while Chromium resolves again on
-    // continue, leaving a sub-millisecond rebinding window. Network-level
-    // egress restriction on the worker is the backstop for prod; see
-    // trace.md.)
+    // Block non-http(s) and private/internal destinations on every request
+    // (top-level, redirects, and page-initiated subresources like fetch/XHR/img).
+    // Residual: Node and Chromium resolve DNS separately, leaving a narrow
+    // rebinding window; production relies on worker egress restrictions (trace.md).
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     await page.route("**/*", async (route: any) => {
       try {
@@ -730,22 +705,9 @@ function inPageDigest(opts: { maxNodes: number; maxChars: number }): {
     const r = (el as HTMLElement).getBoundingClientRect();
     return r.width > 0 && r.height > 0;
   };
-  // Per-node styling is deliberately not emitted as literals.
-  //
-  // Stamping `bg:rgb(255,102,0)` onto all ~1400 nodes turns the digest into a
-  // paint-by-numbers sheet: the model is handed the source's exact appearance
-  // for every box, so reproducing it becomes the path of least resistance and
-  // the output comes back a clone of the source instead of a translation into
-  // the user's design system. Prompt wording does not reliably fix this: 1400
-  // literal colors sitting in the context outweigh instructions (measured:
-  // telling the model "never copy a source color literal" while still feeding
-  // the literals made hex usage increase, not decrease).
-  //
-  // So per node we emit only relative signals: is this a flex/grid container,
-  // is this text emphasized, is it a heading tier. The source's actual
-  // palette is summarized once at the top of the digest, labelled as the
-  // source brand's, to be mapped onto tokens. Structure and intent survive;
-  // the ability to trace pixel values does not.
+  // Omit per-node color literals so the model translates into the target design
+  // system's tokens instead of cloning source colors. Emit only relative layout
+  // and hierarchy signals per node, and summarize the palette qualitatively.
   const palette = {
     bg: new Map<string, number>(),
     fg: new Map<string, number>(),
@@ -777,18 +739,9 @@ function inPageDigest(opts: { maxNodes: number; maxChars: number }): {
     return bits.join(" ");
   };
 
-  // The palette is described qualitatively, never as values.
-  //
-  // An earlier version listed the source's top colors here, labelled "do not
-  // reproduce these values". That backfired measurably: handed a tidy list of
-  // 9 colors, the model used 6 of them (hex literals in the output increased
-  // instead of decreasing). A curated palette reads as a palette to apply,
-  // whatever the label says. The only reliable fix is to not put the values
-  // in the context at all, so the design system's tokens are the only
-  // palette available.
-  //
-  // What survives is the one thing the agent legitimately needs: whether this
-  // is a light or dark screen, and whether it leans on a saturated accent.
+  // Describe the palette qualitatively (light/dark surface and saturated accent
+  // presence) rather than listing color values, so the model maps onto the
+  // target design system's tokens instead of copying source hex codes.
   const renderPalette = (): string => {
     const parse = (c: string) =>
       (c.match(/\d+/g) ?? []).slice(0, 3).map(Number);

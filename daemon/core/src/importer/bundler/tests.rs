@@ -6,9 +6,8 @@ mod external_default_import_tests {
 
     #[test]
     fn the_shape_we_actually_emit_fires() {
-        // Vite lib mode mangles identifiers but not whitespace, so this is
-        // what a real bundle's header looks like. The naive-ui-admin bundle
-        // opened exactly this way before #262 was fixed.
+        // Vite lib mode mangles identifiers but not whitespace, matching a real
+        // bundle header.
         let js = br#"import { jsxs as f } from "react/jsx-runtime";
 import require$$0, { ref as r } from "vue";
 const x = 1;"#;
@@ -46,8 +45,7 @@ const x = 1;"#;
 
     #[test]
     fn the_shim_and_the_react_peers_fire() {
-        // #262 is not a Vue bug, only a Vue sighting: eleven React peers and
-        // our own next/navigation shim have named exports only too.
+        // React peers and our `next/navigation` shim also have named exports only.
         let js = br#"import n from "next/navigation";
 import cva from "class-variance-authority";
 import { Link } from "react-router-dom";"#;
@@ -68,9 +66,7 @@ import R from "@vue/runtime-core";"#;
 
     #[test]
     fn a_namespace_import_is_silent() {
-        // This is what the fix emits, so a hit here would mean the warning
-        // fires identically before and after, the exact failure #256 warns
-        // about.
+        // Must not warn on fixed output.
         let js = br#"import * as vue from "vue";
 import { ref } from "vue";"#;
         assert!(external_default_imports(js).is_empty());
@@ -496,7 +492,7 @@ mod tests {
 
     #[test]
     fn parse_yarn_major_reads_the_binary_version() {
-        // #179 A2: ask the binary rather than the lockfile. Classic vs Berry.
+        // Query the binary rather than the lockfile (Classic vs Berry).
         assert_eq!(parse_yarn_major("1.22.19\n"), Some(1));
         assert_eq!(parse_yarn_major("3.6.4"), Some(3));
         assert_eq!(parse_yarn_major("4.12.0\n"), Some(4));
@@ -509,15 +505,9 @@ mod tests {
 
     #[tokio::test]
     async fn a_pinned_yarn_version_answers_the_probe_without_asking_corepack() {
-        // Issue #294's second half. The install runs `corepack yarn@1.22.22`,
-        // but the probe used to run a bare `corepack yarn`, which resolves
-        // through the Last Known Good file — Berry on the machine that found
-        // this. Reporting 3 for an install about to run 1 drops
-        // `--ignore-optional` and `--pure-lockfile` and hands
-        // `--mode=skip-build` to a binary that rejects it.
-        //
-        // A directory with no yarn in it: if this ever spawned anything, the
-        // answer would be `None`, not `Some(1)`.
+        // When `pinned` is set, parse it directly instead of spawning bare
+        // `corepack yarn` (which reads `lastKnownGood.json` and can report Berry
+        // for a Yarn 1 install). Uses an empty dir so any spawn would return `None`.
         let tmp = tempfile::tempdir().unwrap();
         assert_eq!(
             yarn_major_version(tmp.path(), true, Some("1.22.22")).await,
@@ -529,8 +519,7 @@ mod tests {
         );
     }
 
-    /// Issue #249. Real stderr from the Twenty CRM folder import: the repo pins
-    /// Yarn Berry via `yarnPath`, and the release binary wasn't in the tree.
+    /// Repo pins Yarn Berry via `yarnPath`, and the release binary is missing.
     #[test]
     fn classify_install_error_recognises_a_failed_native_build() {
         // Real `@vueform/multiselect` output. npm reports a numeric code for a
@@ -743,7 +732,7 @@ mod tests {
 
     #[test]
     fn classify_install_error_recognises_pnpm_strict_check() {
-        // pnpm ≥9.3's packageManager strict-check bail (issue #170).
+        // pnpm ≥9.3's packageManager strict-check bail.
         let err = classify_install_error(
             "pnpm",
             Some(1),
@@ -768,7 +757,7 @@ mod tests {
 
     #[test]
     fn classify_install_error_recognises_unpublished_workspace_dep_404() {
-        // Unpublished internal monorepo dep installed standalone (issue #171).
+        // Unpublished internal monorepo dep installed standalone.
         let err = classify_install_error(
             "pnpm",
             Some(1),
@@ -1098,9 +1087,8 @@ mod tests {
 
     #[test]
     fn react_externals_are_identity_only() {
-        // Issue #280. Identity is what a second copy would break: the frame's
-        // own React root, react-live's eval, and the router provider the
-        // canvas mounts above the JSX.
+        // Identity peers that a second copy would break: the frame's React
+        // root, react-live's eval, and the canvas router provider.
         let externals = default_externals(Framework::React, &[]);
         for spec in [
             "react",
@@ -1160,10 +1148,8 @@ mod tests {
 
     #[test]
     fn vue_externals_include_vue_and_exclude_react() {
-        // All four Vue pins are identity, so issue #280 dropped nothing here.
-        // `@vue/shared` included: it moves in lockstep with `vueVersion`, and
-        // inlining it at the repo's version beside a `vue` pinned at ours is a
-        // mismatch nothing would report.
+        // All four Vue pins are identity, including `@vue/shared` (which moves
+        // in lockstep with `vueVersion`).
         let externals = default_externals(Framework::Vue, &[]);
         assert!(externals.iter().any(|e| e == "vue"));
         assert!(externals.iter().any(|e| e == "@vue/shared"));
@@ -1200,7 +1186,7 @@ mod tests {
         assert!(matches!(Framework::from_str_or_default(Some("svelte")), Framework::React));
     }
 
-    // ---- #267: fonts and icons do not travel with a bundle ----
+    // ---- fonts and icons do not travel with a bundle ----
 
 
     #[test]
@@ -1329,7 +1315,7 @@ mod tests {
         assert!(!w.message.contains("--theme"), "{}", w.message);
     }
 
-    // ---- issue #303: the repo has no webfont to be missing -----------------
+    // ---- repo has no webfont to be missing ---------------------------------
 
     #[test]
     fn a_repo_with_no_webfont_anywhere_is_not_short_of_one() {
@@ -1367,16 +1353,15 @@ mod tests {
 
     #[test]
     fn the_webfont_probe_does_not_walk_node_modules() {
-        // Nearly every repo has a `.woff2` somewhere under `node_modules`, so
-        // counting it would make the probe answer "yes" for everything and
-        // quietly restore the pre-#303 behaviour.
+        // Ignore `.woff2` under `node_modules` so the probe doesn't falsely
+        // report every repo as shipping a webfont.
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(dir.path().join("node_modules/pkg")).unwrap();
         std::fs::write(dir.path().join("node_modules/pkg/x.woff2"), b"\0").unwrap();
         assert!(!repo_ships_a_webfont(dir.path()));
     }
 
-    // ---- issue #295: a data-URI mask is a glyph source ---------------------
+    // ---- data-URI mask is a glyph source -----------------------------------
 
     #[test]
     fn a_data_uri_mask_icon_is_a_glyph_source() {
@@ -1412,11 +1397,8 @@ mod tests {
 
     #[test]
     fn an_unrelated_data_uri_does_not_suppress_the_icon_check() {
-        // The negative control for #295. A `data:image/svg+xml` in a `border-image`
-        // or inside a font `src:` is not an icon set, and a blanket whole-file
-        // `contains` would take the check off for the whole design system on the
-        // strength of one decorative rule. So the scan is anchored to the three
-        // properties that can actually draw a glyph.
+        // Negative control: `data:image/svg+xml` in `border-image` or a font
+        // `src:` is not an icon set; only glyph-drawing properties count.
         let js = b"export{F as Icon};";
         let css = br#".card{border-image:url("data:image/svg+xml,%3Csvg%3E%3C/svg%3E")}"#;
         let w = scan_missing_icon_source(js, Some(css), &["Icon".to_string()], false);
@@ -1572,9 +1554,8 @@ mod tests {
         assert!(scan_missing_icon_source(js.as_bytes(), Some(b".x{}"), &scope, false).is_none());
     }
 
-    /// The vue3-carousel shape from issue #271: an `icons` map of four
-    /// Material-style chevrons, the component that reads it, and the export map
-    /// that names it `Icon`.
+    /// vue3-carousel shape: an `icons` map of chevrons, the component that
+    /// reads it, and the export map naming it `Icon`.
     fn carousel_shaped_bundle(gap: usize) -> String {
         let mut js = String::from(
             "const icons = {\n  arrowDown: \"M7.41 8.59L12 13.17l4.59-4.58L18 10l-6 6-6-6 1.41-1.41z\",\n  \
@@ -1797,10 +1778,8 @@ mod tests {
 
     #[test]
     fn local_entry_vue_frame_export_carries_vue_extension() {
-        // Regression for #179 A1: a Vue frame is written as `import-frame.vue`,
-        // but the bundle-entry used to export it extensionless (`./import-frame`),
-        // which Vite couldn't resolve (`.vue` isn't a resolve-extension fallback),
-        // so every Vue import with a frameSource failed to build.
+        // Vue frame is written as `import-frame.vue`; bundle-entry must include
+        // the `.vue` extension since Vite does not resolve `.vue` extensionless.
         let tmp = tempfile::tempdir().unwrap();
         let repo = tmp.path().to_path_buf();
         let scratch = repo.join(".statecraft-ci-build");
@@ -1891,13 +1870,9 @@ mod tests {
 
     #[test]
     fn local_entry_evaluates_install_frame_before_the_design_system() {
-        // Issue #257. ESM evaluates a module's dependencies in the source order
-        // of its import/export-from declarations, so the order of these lines is
-        // part of the frame contract: the install module's body has to run
-        // before any component module, or an ambient plugin install
-        // (`setActivePinia(createPinia())`) can never be in place for a component
-        // that calls a store at its own module scope. The scratch CSS still leads, so
-        // the reset/globals layer keeps its place at the bottom of the cascade.
+        // ESM evaluates dependencies in source order, so the install module must
+        // precede any component module (e.g. `setActivePinia` before module-scope
+        // store calls), while scratch CSS stays first for cascade order.
         let tmp = tempfile::tempdir().unwrap();
         let repo = tmp.path().to_path_buf();
         let scratch = repo.join(".statecraft-ci-build");
@@ -1931,7 +1906,7 @@ mod tests {
 
     #[test]
     fn scan_unprocessed_tailwind_directives_flags_input_at_rules() {
-        // #179 C1: input-only at-rules that never survive a real Tailwind run.
+        // Input-only at-rules that never survive a real Tailwind run.
         assert!(scan_unprocessed_tailwind_directives(b".x{display:flex}").is_empty());
         assert_eq!(
             scan_unprocessed_tailwind_directives(b"@tailwind base;\n.x{}"),
@@ -1984,11 +1959,8 @@ mod tests {
 
 
 
-    // ---- issue #293: the specifier scanner mis-paired quotes ----------------
-    //
-    // The load-bearing test in this group is the last one. A tokeniser that
-    // fixes the apostrophe case but changes the output for an ordinary module
-    // is a regression wearing a fix's clothes.
+    // ---- specifier scanner quote-pairing -----------------------------------
+    // Guard against regressions on ordinary modules while fixing comments.
 
     fn rewrite(source: &str) -> String {
         let scratch = std::path::PathBuf::from("/tmp/repo/.statecraft-ci-build");
@@ -1998,10 +1970,7 @@ mod tests {
 
     #[test]
     fn an_apostrophe_in_a_line_comment_no_longer_eats_the_next_specifier() {
-        // Issue #293's reproduction. Before the shared lexer, the comment's
-        // apostrophe opened a literal that ran to the opening quote of the
-        // import below, so the specifier was never seen and landed in the
-        // scratch unrewritten.
+        // An apostrophe in a comment must not pair with the import's opening quote.
         let out = rewrite(
             "// Vite's resolver needs this\nimport { a } from './src/components/Alert/index.ts';",
         );
@@ -2079,25 +2048,10 @@ mod tests {
         assert_eq!(out.matches('\n').count(), src.matches('\n').count());
     }
 
-    /// Every inline source block in every real manifest on disk, rewritten.
-    ///
-    /// The invariant is decisive and needs no threshold: the scratch is a
-    /// subdirectory of the repo, so a repo-relative `./a` becomes `../a` and a
-    /// `../a` becomes `../../a`. After a correct pass, **no string literal
-    /// begins with `./`**. An interpolated template literal is exempt: its path
-    /// is computed at runtime and is deliberately not rewritten.
-    ///
-    /// **This is a regression guard, not a positive control, and it was checked
-    /// rather than assumed.** Run against the pre-#293 character scanner it
-    /// still passes, because every corpus manifest is a manifest that *builds*
-    /// — their authors had already moved the offending comments out of the
-    /// source blocks and into the surrounding YAML, which is where frappe-ui's
-    /// apostrophes sit today. The positive control is the four unit tests above
-    /// (`an_apostrophe_in_a_line_comment_…` and its siblings), which fail on the
-    /// old scanner and pass on this one; `an_ordinary_module_rewrites_exactly_
-    /// as_it_did_before` passes on both, which is its job. What this test adds
-    /// is scale: 40-odd blocks and 100-odd specifiers that must keep rewriting
-    /// after any future change to the walk.
+    /// Rewrite every inline source block in the on-disk manifest corpus.
+    /// Because scratch is a repo subdirectory (`./a` → `../a`, `../a` → `../../a`),
+    /// no non-interpolated string literal may still start with `./` after rewriting.
+    /// Acts as a scale regression guard alongside the apostrophe unit tests above.
     #[test]
     fn every_inline_source_block_in_the_corpus_is_fully_rewritten() {
         let corpus = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -2162,7 +2116,7 @@ mod tests {
         assert!(specifiers >= 30, "expected relative specifiers, got {specifiers}");
     }
 
-    // ---- issue #296: the v3 globals inliner pasted verbatim ----------------
+    // ---- v3 globals inliner path rebasing ----------------------------------
 
     fn rebase(css: &str) -> String {
         // A real shape: the globals file sits two levels into the repo, the
@@ -2174,9 +2128,7 @@ mod tests {
 
     #[test]
     fn a_relative_import_is_rerooted_at_the_scratch() {
-        // Issue #296's flagship: frappe-ui's `src/style.css` opens with this
-        // line, and unrebased it resolved to nothing while the build stayed
-        // green. The only signal was `font_family_not_bundled` afterwards.
+        // Relative `@import` in a globals CSS file must be rebased so it resolves.
         assert_eq!(
             rebase("@import './fonts/Inter/inter.css';"),
             "@import '../packages/shared/src/fonts/Inter/inter.css';"
@@ -2464,7 +2416,7 @@ mod tests {
         assert!(probe.newly_dirty().is_empty(), "blamed the author's own edit");
     }
 
-    // ---- issue #302: a CSS-only import dropped by `sideEffects` ------------
+    // ---- CSS-only import dropped by `sideEffects` --------------------------
 
     #[test]
     fn a_binding_import_is_not_a_side_effect_import() {
@@ -2629,11 +2581,8 @@ mod tests {
 
     #[test]
     fn scratch_falls_back_to_repo_root_when_install_cwd_escapes() {
-        // `installCwd: ..` is a legitimate monorepo shape (a subpackage
-        // manifest reaching the workspace root) and works today. Vite's `root`
-        // is the repo root, which @vanilla-extract depends on (issue #43), so a
-        // scratch outside it would reintroduce the `/@fs/` bug. Degrade rather
-        // than error.
+        // `installCwd: ..` is a valid monorepo shape, but Vite's `root` must
+        // stay at repo root for `@vanilla-extract`, so degrade rather than error.
         let repo = Path::new("/repo/packages/ui");
         assert_eq!(
             scratch_dir_for(repo, Some(".."), "acme", LIVE_SCRATCH_DIR),
@@ -2836,12 +2785,8 @@ mod tests {
 
     #[test]
     fn vite_config_never_hardcodes_sourcemaps() {
-        // Source maps exist for one caller, the DS-import render harness,
-        // which needs them to name the module that threw (#257), and
-        // `--emit-bundle` is the only thing that turns them on. If the config
-        // ever asserted `sourcemap: true` outright, every published bundle
-        // would start carrying `.map` files: `collect_bundle_assets` walks the
-        // whole `dist/` tree, so each one uploads as a `bundleAsset`.
+        // Source maps are enabled only for `--emit-bundle` (the render harness);
+        // enabling unconditionally would upload `.map` files via `collect_bundle_assets`.
         let config = synthesise_vite_config_with_peers(
             Path::new("/tmp/repo"), TailwindMode::None, &[], Framework::Vue,
             "bundle-entry.ts", Path::new("/tmp/repo/src/entry.ts"),
@@ -2874,9 +2819,8 @@ mod tests {
         assert!(plugins_at < guard_at, "{config}");
     }
 
-    /// Issue #261: an ambiguous star re-export is a rollup warning, and the
-    /// name is gone from the bundle either way. Collected through the same
-    /// `onLog` hook, with two differences that both matter.
+    /// Ambiguous star re-exports emit a Rollup warning and drop the name;
+    /// collected through `onLog`.
     #[test]
     fn vite_config_collects_ambiguous_star_reexports() {
         let config = synthesise_vite_config_with_peers(
@@ -2902,14 +2846,9 @@ mod tests {
 
     #[test]
     fn vite_config_declares_externals_as_esm() {
-        // Issue #262. @rollup/plugin-commonjs defaults `esmExternals` to false,
-        // i.e. "every external is CommonJS", so a CJS dependency's
-        // `require('vue')` is rendered `import require$$0 from "vue"`. Our vue
-        // pin is a browser ESM build with no default export, so that bundle
-        // cannot load at all. Asserted for both frameworks: the claim is about
-        // our render environment (externals resolve through the importmap to
-        // esm.sh ES modules), which does not branch on framework, and
-        // `next/navigation` is the same shape on the React side.
+        // `@rollup/plugin-commonjs` defaults `esmExternals` to false, turning
+        // `require('vue')` into a default import that fails against browser ESM
+        // pins. Asserted for both frameworks (applies to `next/navigation` too).
         for framework in [Framework::Vue, Framework::React] {
             let config = synthesise_vite_config_with_peers(
                 Path::new("/tmp/repo"), TailwindMode::None, &[], framework,
@@ -2927,21 +2866,15 @@ mod tests {
             let rollup_at = config[build_at..].find("rollupOptions: {").expect("rollupOptions");
             assert!(cjs_at < rollup_at, "commonjsOptions must sit in build:\n{config}");
 
-            // Issue #286. `include` defaults to `[/node_modules/]`, and a
-            // workspace symlink resolves to a real path under the repo, so a
-            // mis-declared CJS sibling was parsed as ESM and produced zero
-            // exports with no error anywhere. The repo root has to be in the
-            // net, and `node_modules` has to stay in it.
+            // `include` defaults to `[/node_modules/]`, missing workspace
+            // symlinks resolved under the repo; include both repo root and `node_modules`.
             assert!(config.contains("include: [/node_modules/, new RegExp("), "{config}");
             assert!(config.contains(r#"new RegExp("^/tmp/repo/")"#), "{config}");
         }
     }
 
-    /// The include regex is built from a literal path, so a checkout whose
-    /// path carries regex or glob metacharacters must still match itself.
-    /// A path like `/Users/x/Library/Application Support/(work)/repo` is
-    /// ordinary, and an unescaped `(` there matches nothing — which is
-    /// exactly the silent no-op #286 was about, reintroduced one level down.
+    /// The include regex is built from a literal path, so regex metacharacters
+    /// in checkout paths (e.g. parentheses) must be escaped to still match.
     #[test]
     fn the_commonjs_include_escapes_a_metacharacter_path() {
         let config = synthesise_vite_config_with_peers(
@@ -2957,11 +2890,8 @@ mod tests {
 
     #[test]
     fn vite_config_does_not_set_rollup_interop() {
-        // `output.interop` has been tried twice as a fix for #262 and is a
-        // no-op both times: rollup applies it only to cjs/amd/umd output, and
-        // `build.lib.formats` is ['es']. Kept as a named negative test rather
-        // than a silent deletion, so a third attempt fails here instead of
-        // costing another build.
+        // `output.interop` is a no-op for `build.lib.formats: ['es']` (Rollup
+        // applies it only to cjs/amd/umd); keep this negative test so it isn't re-added.
         let config = synthesise_vite_config_with_peers(
             Path::new("/tmp/repo"), TailwindMode::None, &[], Framework::Vue,
             "bundle-entry.ts", Path::new("/tmp/repo/src/entry.ts"),
@@ -3199,10 +3129,7 @@ mod tests {
 
     #[test]
     fn a_skipped_public_dir_is_named_and_an_absent_one_is_silent() {
-        // #259. The warning reports what the build left out, so it must fire
-        // on a repo that has files there and stay quiet on one that doesn't,
-        // including the empty-directory case, where there is nothing to tell
-        // anyone about.
+        // Warn only when `public/` has files; stay quiet when absent or empty.
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         assert!(
@@ -3225,12 +3152,8 @@ mod tests {
 
     #[test]
     fn vite_config_does_not_copy_the_public_dir() {
-        // #259. `root` is the user's repo, so the default `publicDir` is
-        // `<repo>/public` and vite copies all of it into our dist/. That is
-        // dead weight in every direction: `collect_bundle_assets` uploads it,
-        // it counts against the size and asset caps, and it makes a
-        // single-file design system look multi-asset. TeyvatGuide failed the
-        // 40 MB cap at 106.4 MB with 646 kB of code.
+        // `root` is the user's repo, so `copyPublicDir` must be disabled to avoid
+        // copying `<repo>/public` into `dist/` and uploading it as bundle assets.
         let config = synthesise_vite_config_with_peers(
             Path::new("/tmp/repo"),
             TailwindMode::None,
@@ -3302,13 +3225,9 @@ mod tests {
 
     #[test]
     fn vite_config_root_points_at_repo_root_not_scratch() {
-        // Post-issue-#43: vite root must be the user's repo, not the
-        // scratch dir. `.css.ts` files have to sit under viteRoot or
-        // `@vanilla-extract/compiler` mishandles their outside-root
-        // `/@fs/<abs>` URLs by re-joining them with viteRoot. The
-        // scratch's own files (bundle-entry, dist) live inside the
-        // repo at `.statecraft-{ci,live}-build/<slug>/` so they're
-        // also under root by construction.
+        // Vite root must be the user's repo (not scratch) so `.css.ts` files sit
+        // under `viteRoot` for `@vanilla-extract/compiler`; the scratch dir lives
+        // inside the repo so its files are under root too.
         let config = synthesise_vite_config_with_peers(
             Path::new("/home/runner/work/demo/demo"),
             TailwindMode::None,
@@ -3393,17 +3312,14 @@ mod tests {
             config.contains("/tmp/repo/src/styles/common-imports.scss"),
             "got {config}"
         );
-        // A `@use … as *` directive is emitted rather than a raw
-        // concatenation, so the file's own relative imports work and (issue
-        // #249) consuming files can still write their own `@use` lines.
+        // Emit `@use … as *` rather than raw concatenation so relative imports
+        // work and consuming files can still write their own `@use` lines.
         assert!(config.contains("@use"), "got {config}");
         assert!(!config.contains("@import"), "got {config}");
     }
 
-    /// Issue #249: `scssShared` is a list because one directive can only
-    /// satisfy one module. twenty-ui's vite config injects three (functions,
-    /// mixins, breakpoints) and adds a load path so their own bare `@use`s
-    /// resolve.
+    /// `scssShared` accepts a list of modules plus load paths so their own
+    /// bare `@use` directives resolve.
     #[test]
     fn vite_config_emits_every_scss_shared_in_order_plus_load_paths() {
         let config = synthesise_vite_config_with_peers(
@@ -3440,12 +3356,9 @@ mod tests {
         assert!(config.contains("includePaths: [\"/tmp/repo/src/styles\"]"), "got {config}");
     }
 
-    /// The regression that made `scssShared` unusable on any modern-Sass repo
-    /// (issue #249, second failure mode). Vite prepends `additionalData` as
-    /// line 1 of every SCSS file; Sass requires `@use` to precede all other
-    /// rules, so injecting an `@import` made every consuming file that had its
-    /// own `@use` fail with "@use rules must be written before any other
-    /// rules". Two such files out of 129 killed the whole twenty-ui bundle.
+    /// Vite prepends `additionalData` as line 1 of every SCSS file; Sass
+    /// requires `@use` before all other rules, so emitting `@import` breaks
+    /// consuming files that have their own `@use`.
     #[test]
     fn scss_shared_injects_use_not_import() {
         let config = synthesise_vite_config_with_peers(
@@ -3697,11 +3610,9 @@ mod tests {
             config.contains("tsconfig.json"),
             "expected a tsconfig.json reference, got: {config}",
         );
-        // The whole-repo `tsconfigPaths({ root: ... })` fallback shouldn't
-        // appear when `projects: [...]` kicks in. Match the plugin-arg
-        // pattern specifically: the vite config now has a separate
-        // top-level `root: <repo>` (post-issue-#43 fix) that uses the
-        // same `root:` token but isn't related.
+        // Whole-repo `tsconfigPaths({ root: ... })` fallback shouldn't appear
+        // when `projects: [...]` is set; match the plugin-arg pattern since
+        // top-level `root: <repo>` uses the same token.
         assert!(
             !config.contains("tsconfigPaths({ root:"),
             "shouldn't have whole-repo `tsconfigPaths({{ root: ... }})` fallback when projects: is in play, got: {config}",
@@ -4143,8 +4054,7 @@ TypeError: Cannot read properties of undefined (reading 'name')
 
     #[test]
     fn npm11_ruleset_bug_matches_real_stderr() {
-        // The exact signature from issue #169 (primer/react, npm@11,
-        // lockfile-less). npm crashes resolving the tree before installing.
+        // npm@11 lockfile-less arborist crash signature.
         let stderr = "\
 npm error Cannot read properties of undefined (reading 'ruleset')
 npm error A complete log of this run can be found in: /Users/x/.npm/_logs/...-debug-0.log
@@ -4219,7 +4129,7 @@ npm error A complete log of this run can be found in: /Users/x/.npm/_logs/...-de
 
     #[test]
     fn is_etarget_matches_npm_etarget_signatures() {
-        // The exact shape from issue #177 (fresh `vue` patch publish).
+        // Fresh `vue` patch publish ETARGET shape.
         let stderr = "\
 npm error code ETARGET
 npm error notarget No matching version found for @vue/compiler-core@3.5.38.
@@ -4244,9 +4154,8 @@ npm error notarget No matching version found for @vue/compiler-core@3.5.38.
 
     #[test]
     fn toolchain_install_error_flags_transient_etarget() {
-        // An ETARGET must get the distinct transient title + a suggestion that
-        // says the same config can succeed once the registry settles, not the
-        // generic "retrying just burns attempts" wording (the #177 fix).
+        // An ETARGET must get the transient title + retry-after-propagation
+        // suggestion rather than the generic "retrying just burns attempts" wording.
         let stderr = "\
 npm error code ETARGET
 npm error notarget No matching version found for @vue/compiler-core@3.5.38.
@@ -4325,11 +4234,9 @@ npm error notarget No matching version found for @vue/compiler-core@3.5.38.
         assert!(out.contains(r#""__ROOT__": "globalThis.foo","#), "got:\n{out}");
     }
 
-    /// Issue #263. `extraPackages` installs into the scratch, and node
-    /// resolves a bare import by walking up from the importing file, so the
-    /// key reached modules we write into the scratch and nothing else. A
-    /// repo-owned importer (Nuxt's generated `.nuxt/app.config.mjs` reaching
-    /// for `defu`) never looks there, because the scratch is its sibling.
+    /// `extraPackages` installs into scratch; Node resolves upward from the
+    /// importer, so repo-owned importers (e.g. `.nuxt/app.config.mjs`) cannot
+    /// resolve packages installed only in the sibling scratch dir.
     #[test]
     fn vite_config_emits_an_extra_package_fallback_resolver() {
         let extra: std::collections::BTreeMap<String, String> = [
@@ -4413,7 +4320,7 @@ npm error notarget No matching version found for @vue/compiler-core@3.5.38.
         assert!(!config.contains("extra-package-fallback"), "{config}");
     }
 
-    // --- issue #263: the scratch package.json is not always all ours -----
+    // --- scratch package.json with extraPackages -------------------------
 
     fn extra_pkgs(pairs: &[(&str, &str)]) -> std::collections::BTreeMap<String, String> {
         pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
@@ -4427,11 +4334,8 @@ npm error notarget No matching version found for @vue/compiler-core@3.5.38.
         assert!(!is_eresolve("npm error network request to https://registry.npmjs.org failed\n"));
     }
 
-    /// The generic arm's "no `statecraft.yaml` change can fix it" is true
-    /// only when the scratch package.json is entirely ours. With
-    /// `extraPackages` declared it is the author's file too, and the claim
-    /// sent the reporter of #263 (and the DS-import agent) away from the one
-    /// edit that worked.
+    /// The generic "no `statecraft.yaml` change can fix it" claim holds only
+    /// when `extraPackages` is empty; when declared, conflicts are manifest-fixable.
     #[test]
     fn an_eresolve_with_extra_packages_names_them_and_says_the_manifest_can_fix_it() {
         let stderr = "npm error code ERESOLVE\nnpm error While resolving: unocss@0.61.5\nnpm error Found: vite@7.3.6\n";

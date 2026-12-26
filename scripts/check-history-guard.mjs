@@ -1,33 +1,11 @@
-// Assert the frame's History guard does exactly what it claims, in a REAL
-// browser, in a REAL `about:srcdoc` document.
-//
-// Why this exists: `src/components/frameHost/historyGuard.ts` exists because
-// `about:srcdoc` rejects `history.pushState` / `replaceState` with a
-// `SecurityError` for any page at all, and a brownfield app routinely builds
-// its router in a module body — so the throw lands at bundle load and takes
-// the whole design system down (issue #257, `youlaitech/vue3-element-admin`).
-//
-// Every part of that is browser behaviour. jsdom's `history` does not throw,
-// so the render harness cannot see this failure or its fix; a unit test would
-// only be testing a mock. So this loads the REAL guard source into a REAL
-// srcdoc frame and checks both directions:
-//
-//   1. The premise still holds — WITHOUT the guard, `replaceState` throws
-//      `SecurityError` in srcdoc. If a browser ever stops throwing, the guard
-//      is dead weight and this is how we find out.
-//   2. WITH the guard, it doesn't throw.
-//   3. The guard swallows ONLY `SecurityError` — a `TypeError` from a bad
-//      call still propagates. A guard that eats everything hides real bugs.
-//   4. Where the History API works, the guard is inert: over http, a guarded
-//      `replaceState` still changes the URL. Swallowing is not the same as
-//      not calling through.
-//
-// Run in Chromium and WebKit. WebKit because that is the browser this project
-// is actually used in.
-//
-// NOT in `npm run check`: it needs Playwright via the worker
-// (`npm --prefix services/journey-worker install`). Run it when touching the
-// guard. Mirrors the `check-external-link-guard` arrangement.
+// Verifies `src/components/frameHost/historyGuard.ts` in real Chromium and
+// WebKit `about:srcdoc` frames (jsdom's `history` does not throw
+// `SecurityError`). Checks:
+//   1. Unguarded `replaceState` in srcdoc throws `SecurityError`.
+//   2. Guarded `replaceState`/`pushState` do not throw.
+//   3. Non-`SecurityError` exceptions (e.g. `TypeError`) still propagate.
+//   4. Over http, guarded `replaceState` calls through and updates the URL.
+// Not in `npm run check` (requires Playwright from `services/journey-worker`).
 
 import { createRequire } from 'node:module'
 import { createServer } from 'node:http'

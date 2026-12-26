@@ -12,10 +12,10 @@
 //! setter, but the plugin hook runs for config windows too, so we don't have
 //! to rebuild the window programmatically.) The handler fires for top-level
 //! and iframe document navigations (wry's macOS policy has no main-frame
-//! filter) but not for subresource loads, so the esm.sh importmap, the
-//! same-origin `/api/ds-assets` proxy, Backend WSS, and fonts/CSS are
-//! unaffected. The cross-origin canvas iframe does hit this and must be
-//! allow-listed, or it would be kicked out to a browser tab.
+//! filter) but not for subresource loads, so bundled `/vendor/` importmap
+//! entries, the same-origin `/api/ds-assets` proxy, Backend WSS, and
+//! fonts/CSS are unaffected. The cross-origin canvas iframe does hit this and
+//! must be allow-listed, or it would be kicked out to a browser tab.
 
 use statecraft_sync_core::build_info;
 use statecraft_sync_core::deployment;

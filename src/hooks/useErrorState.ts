@@ -13,8 +13,6 @@ export function useErrorState(): UseErrorStateReturn {
   const handleError = useCallback((err: unknown, fallback?: string) => {
     const translated = translateError(err, fallback);
     console.error('[app error]', translated.code, err);
-    // Caught in a try/catch, so Sentry's global handlers never see it. Report
-    // explicitly. beforeSend drops expected codes, keeping only real bugs.
     setError(translated);
   }, []);
   const clearError = useCallback(() => setError(null), []);

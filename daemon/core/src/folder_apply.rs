@@ -1,49 +1,27 @@
-//! Writing an agent's verified changes into the user's real working tree
-//! (issue #244 — the local handoff).
+//! Writes verified agent changes into the user's local working tree.
 //!
-//! This is the first time anything Statecraft's agents produce reaches a user's
-//! own machine. Everything else the daemon does over the #223 relay is
-//! read-only, so this module carries the new trust surface. It is kept
-//! separate from [`crate::folder_serve`] so it can be read end to end without
-//! reading the serve loop.
+//! Kept separate from [`crate::folder_serve`] so the write trust surface can be
+//! audited independently. Because the worker runs a prompt-injectable LLM
+//! (`SECURITY.md`), malicious writes can execute code (`.git/hooks/*`,
+//! `vite.config.ts`, `.husky/*`), so [`is_execution_capable_rel`] is enforced
+//! separately from the read-path secret deny-list.
 //!
-//! # The threat model
-//!
-//! The worker runs a prompt-injectable LLM (see `SECURITY.md`).
-//! Its requests are untrusted. On the read path a bad request leaks a file. On
-//! the write path a bad request executes code on the engineer's laptop:
-//! `.git/hooks/post-commit` at their next commit, `vite.config.ts` at their
-//! next dev server, `.husky/pre-commit` at their next commit. That is a
-//! different consequence class, so [`is_execution_capable_rel`] is its own
-//! named, separately-tested function rather than another arm of the secret
-//! deny-list.
-//!
-//! # Enforcement, in order
-//!
-//! 1. The socket must be in [`ServeMode::Apply`], a Rust enum the import path
-//!    cannot construct. It is not a flag and not a string from the server.
-//! 2. The path must already be in the serve allow-set. That gives
-//!    "no file creation" for free: the agent may only overwrite files the
-//!    daemon already agreed to expose. The one exception is a new image the
-//!    worker copied from the design ([`PlannedFile::create`]): it must be an
-//!    image type, must not exist yet, and all of them must sit in one folder.
-//!    The user sees each one in the confirmation. A coding-agent handoff
-//!    ([`crate::handoff_copy`]) may also add new code files; see
-//!    [`vet_handoff_plan`] and [`new_handoff_file_reject_reason`].
-//! 3. No deletes, ever.
+//! Enforcement, in order:
+//! 1. Socket must be in [`ServeMode::Apply`] (not constructible by import paths).
+//! 2. Path must be in the serve allow-set, except new design images
+//!    ([`PlannedFile::create`], single folder, image types only) or coding-agent
+//!    handoff files ([`vet_handoff_plan`] / [`new_handoff_file_reject_reason`]).
+//! 3. No deletes.
 //! 4. Not execution-capable (`.git/**`, `.github/**`, `*.config.ts`, …).
-//! 5. Extension on the writable allow-list.
-//! 6. Not a symlink, and its realpath parent stays inside the root.
-//! 7. Inside the design system's own source tree, derived from the local
-//!    manifest and never from a prefix the worker sends.
+//! 5. Writable extension allow-list.
+//! 6. Not a symlink; realpath parent inside root.
+//! 7. Inside the design system's source tree, derived from the local manifest
+//!    (never from worker input).
 //! 8. Size and count caps.
 //!
-//! # What is deliberately not guaranteed
-//!
-//! Whole-plan atomicity. Files are written one at a time, each to a temporary
-//! file beside its target that is then renamed over it, so each file is atomic and a crash leaves a bounded, journaled,
-//! reversible partial state, visible immediately in `git diff`. The target is
-//! an uncommitted working tree the engineer is about to review anyway.
+//! Whole-plan atomicity is intentionally not guaranteed: each file is written
+//! atomically (tmp + rename) one at a time, leaving a reversible partial state
+//! in `git diff`.
 
 use std::collections::HashSet;
 use std::fs;
@@ -397,26 +375,13 @@ impl ApplyLimits {
     };
 }
 
-/// Vet a whole plan. Returns the rejections; an empty vec means every path
-/// passed the static rules.
-/// Derive the design system's source tree from the manifest in `root`, the
-/// only authority for what a component apply may write.
+/// Derive the design system's source tree from the local manifest in `root`
+/// (never from worker-supplied prefixes).
 ///
-/// This is the re-derivation both sides' comments promised and neither did. The
-/// tray command took an `allowed_prefixes` argument documented as "advisory,
-/// the daemon re-derives it" and passed it straight through, while the editor
-/// documented the mirror image and passed nothing. The scope was therefore
-/// always `None`, and `reject_reason` denies every path on an unresolved scope,
-/// so a folder apply could never write anything. It failed closed, but the
-/// guarantee was unimplemented.
-///
-/// Derived on the user's machine, from repo content, because a scope handed in
-/// by the agent's side would be self-authorising.
-///
-/// Mirrors `dsSourceTreeFromEntry` in the worker's `writeGuard.ts`: take the
-/// manifest's build entry, drop the filename, and keep its directory as the one
-/// allowed prefix. Returns `None` when the manifest is missing or unparseable,
-/// which denies the apply rather than widening it.
+/// Mirrors `dsSourceTreeFromEntry` in the worker's `writeGuard.ts`: drops the
+/// filename from `build.entry` and keeps its directory as the allowed prefix.
+/// Returns `None` if missing or unparseable, failing closed so `reject_reason`
+/// denies all paths.
 pub fn derive_ds_source_tree(root: &Path) -> Option<Vec<String>> {
     for candidate in ["statecraft.yaml", "statecraft.yml"] {
         let manifest_path = root.join(candidate);

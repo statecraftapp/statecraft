@@ -1,14 +1,7 @@
-// Typed editor-side bridge to the native daemon commands (issue #221).
-//
-// This is the mirror of the tray app's `daemon/tray/src/api.ts`, moved into
-// the editor now that the editor itself runs inside the desktop shell. Every
-// call goes through `@tauri-apps/api`, dynamically imported so the web bundle
-// tree-shakes it out. Callers must still gate on `isDesktop()` (see
-// `desktop.ts`) since these reject/throw in a browser.
-//
-// Surface: the OAuth-relay + daemon-provisioning auth glue, `get_status`, and
-// (Phase 2, issue #221) the sync-folder / CLI / local-design-system commands
-// that fold the native management panels into the editor.
+// Typed editor-side bridge to native daemon commands in the desktop shell.
+// Every call dynamically imports `@tauri-apps/api` so the web bundle
+// tree-shakes it out. Callers must gate on `isDesktop()` (see `desktop.ts`)
+// since these reject/throw in a browser.
 
 import type { UnlistenFn } from '@tauri-apps/api/event'
 import type {
@@ -226,16 +219,10 @@ export function pickSyncFolder(): Promise<string | null> {
   })
 }
 
-/** Pick a local folder (a checked-out repo) to import a journey from without a
- * GitHub grant (issue #223). Desktop-only, since the web editor can't reach
- * disk.
- *
- * Unlike the other pickers this goes through a daemon command rather than the
- * dialog plugin: the daemon opens the native picker itself and records the
- * choice as the only root it will serve for a folder import. That keeps the
- * decision about which folder is served to the worker inside the daemon, so a
- * compromised editor origin cannot pass `start_folder_import_serve` an arbitrary
- * path such as `/` or `$HOME`. Returns the canonical path, or null on cancel. */
+/** Pick a local folder (desktop-only) to import from without a GitHub grant.
+ * Routed through the daemon rather than the dialog plugin so the daemon records
+ * the chosen root itself and a compromised editor cannot pass arbitrary paths
+ * like `/` or `$HOME` to `start_folder_import_serve`. Returns canonical path or null. */
 export function pickImportFolder(): Promise<string | null> {
   return tauriInvoke<string | null>('pick_import_folder')
 }
@@ -275,15 +262,10 @@ export function openFolder(path: string): Promise<void> {
   return tauriInvoke<void>('open_folder', { path })
 }
 
-// --- Folder import (issue #223) -----------------------------------------
+// --- Folder import ------------------------------------------------------
 
-/** Start serving a locally-picked folder's files to the import worker for
- * `runId`. The editor creates the `kind:'folder'` run via Backend first, then
- * hands the run id + the local path here, so the path never leaves the machine.
- * The daemon authorizes a rendezvous secret, dials the relay, and answers the
- * worker's reads under its deny-list/confinement guard. Resolves as soon as the
- * serve loop is spawned; the run route shows live progress.
- *
+/** Serve a locally-picked folder to the import worker for `runId` via the relay
+ * (keeping the local path on this machine, under the daemon's confinement guard).
  * `runKind` selects the run table: `'journey'` (default) or `'designSystem'`. */
 export function startFolderImportServe(args: {
   runId: string
@@ -297,11 +279,9 @@ export function startFolderImportServe(args: {
   })
 }
 
-/** Re-serve a folder for a run we already served this session, without a
- * re-pick (DS-import publish step, issue #223: the real publish runs in a
- * separate later worker that needs the tree again). Returns `'served'` on
- * success, or `'needs-repick'` when this session has no remembered path (e.g.
- * the app was restarted) so the caller can fall back to pick + start. */
+/** Re-serve a folder already served this session without a re-pick (e.g. for
+ * the DS-import publish worker). Returns `'needs-repick'` when this session has
+ * no remembered path (such as after a restart). */
 export async function resumeFolderImportServe(
   runId: string,
   runKind: 'journey' | 'designSystem' = 'designSystem',
@@ -315,7 +295,7 @@ export async function resumeFolderImportServe(
   }
 }
 
-// --- Folder-bound design systems (issue #244) ---------------------------
+// --- Folder-bound design systems ----------------------------------------
 
 /** The local checkout bound to a folder-imported design system on this machine. */
 export interface FolderBinding {
@@ -333,18 +313,11 @@ export type FolderRunKind =
   | 'componentImport'
   | 'designSystemPreview'
 
-/** Durably record which local folder a folder-imported design system came from,
- * so a component-edit or preview run created days later can serve it without a
- * re-pick (issue #244).
- *
- * Pass `runId` and the daemon resolves the folder from its own session map, so
- * the editor never holds or passes a filesystem path, as #223 requires. Pass
- * `path` (from `pickImportFolder`) for the explicit "Locate folder…" fallback,
- * when the system was imported on another machine or before this existed.
- *
- * Call the `runId` form right after a folder DS-import publish succeeds. That is
- * the only moment when both the local path and the resulting `designSystemId`
- * are known on this machine. Returns 'needs-repick' when neither resolves. */
+/** Durably bind a folder-imported design system to its local folder so later
+ * runs can serve it without a re-pick. Pass `runId` right after DS-import
+ * publish so the daemon resolves the path from its session map (editor never
+ * holds a filesystem path), or `path` from `pickImportFolder` for the explicit
+ * "Locate folder…" fallback. Returns `'needs-repick'` if neither resolves. */
 export async function bindDesignSystemFolder(args: {
   workspaceId: string
   designSystemId: string
@@ -406,22 +379,17 @@ export async function serveFolderForDesignSystem(args: {
 }
 
 /** Serve a bound folder in apply mode so a handoff run can write its verified
- * change back into the user's working tree (issue #244).
- *
- * The daemon shows a native, non-suppressible confirmation listing the files
- * before anything is written. This call only puts the folder at the relay. One
- * apply-mode session serves the whole run: the worker connects once to
- * materialize the tree and again, later, to apply. */
+ * change back into the user's working tree. The daemon shows a native,
+ * non-suppressible confirmation listing files before writing; one apply-mode
+ * session serves both tree materialization and the later apply. */
 export async function startComponentApply(args: {
   designSystemId: string
   runId: string
 }): Promise<'serving' | 'needs-repick'> {
   try {
-    // No write scope is sent. The daemon derives it from the repo's own
-    // manifest, on the user's machine; a scope passed from here would be the
-    // agent's side authorising itself. Do not reinstate the old `allowedPrefixes`
-    // argument: it was documented as advisory but was the real scope, and
-    // nobody set it, so every apply was denied.
+    // No write scope is sent: the daemon derives it from the repo's own
+    // manifest on the user's machine so the editor/agent side cannot authorize
+    // itself. Do not re-add an `allowedPrefixes` argument.
     await tauriInvoke<void>('start_component_apply', {
       designSystemId: args.designSystemId,
       runId: args.runId,
@@ -457,8 +425,8 @@ export function listLiveDesignSystems(): Promise<LiveDsRow[]> {
 }
 
 /** Register an existing `statecraft.yaml` as a live design system. Collects
- * no build config, because the manifest is the source of truth (#49) and the
- * daemon reads entry/framework/tailwind from it. `repoRoot` is the manifest's
+ * no build config because the manifest is the source of truth and the daemon
+ * reads entry/framework/tailwind from it. `repoRoot` is the manifest's
  * directory (the core validates the manifest resolves inside it). */
 /** The `slug:` the statecraft.yaml at `manifestPath` declares, or null. */
 export function readManifestSlug(manifestPath: string): Promise<string | null> {

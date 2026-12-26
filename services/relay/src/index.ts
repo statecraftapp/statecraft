@@ -1,31 +1,13 @@
-// Statecraft folder-import relay.
+// Statecraft folder-import relay: bridges an outbound daemon (`serve`) socket
+// and a `worker` socket by `runId`, forwarding frames verbatim without storing
+// file bytes or routing them through Backend.
 //
-// The daemon on the user's machine dials OUT and the worker may run somewhere
-// else, so neither can connect to the other directly. This tiny
-// always-on service is the meeting point: both sides dial it, name the same
-// `runId` in a `hello` frame, and — once each authenticates — it bridges their
-// two sockets and forwards frames verbatim. File bytes flow worker⇄daemon
-// through here but are NEVER stored (this process keeps nothing on disk) and
-// NEVER touch Backend (only the one-time per-connection auth check does).
+// Auth is asymmetric and verified against Backend: `serve` presents the
+// `authorizeFolderServe` rendezvous secret; `worker` presents its `journey:run`
+// service token + `attemptId`. One socket per role per `runId`.
 //
-// Auth is asymmetric and verified against Backend, so the relay itself holds no
-// secrets and trusts neither side blindly:
-//   - the SERVE side (daemon) proves it owns the run's serve grant with a
-//     short-lived rendezvous secret minted by `authorizeFolderServe`;
-//   - the WORKER side proves it with its `journey:run` service token +
-//     the run's current `attemptId` (fencing a stale worker out).
-// Both must name the SAME runId and each verify, so one user's worker can
-// never be paired to another user's daemon socket.
-//
-// Deliberately minimal: no framework, no persistence, no fan-out. One run =
-// one serve socket + one worker socket. A second connection for a role that's
-// already occupied is rejected.
-//
-// ⚠️ MUST run as a SINGLE instance. Pairing state lives in this process's
-// memory (the `waiting` map below), so a run's serve + worker sockets have to
-// reach the SAME machine. Across 2+ Fly machines the proxy can split them and
-// neither ever pairs (`fly scale count 1` — see fly.toml). HA would need
-// runId-sticky routing or a shared backplane; not worth it for a tiny relay.
+// MUST run as a single instance (`fly scale count 1` — see fly.toml): pairing
+// state (`waiting`) lives in process memory, so both sides must hit the same host.
 
 import http from 'node:http';
 import { WebSocketServer, WebSocket, type RawData } from 'ws';
@@ -34,8 +16,7 @@ const PORT = Number(process.env.PORT ?? 8787);
 // Unset on a team server (all interfaces). A local install sets 127.0.0.1 so the relay
 // is not reachable from the network the laptop is on.
 const HOST = process.env.HOST || undefined;
-// Backend HTTP Actions origin (the `.site` domain), e.g.
-// https://<deployment>.backend.site — where /api/folder-relay/verify lives.
+// Backend HTTP origin where `/api/folder-relay/verify` is served.
 const BACKEND_SITE_URL = (process.env.BACKEND_SITE_URL ?? '').replace(/\/+$/, '');
 // How long a first-arriving side waits for its peer before giving up and
 // close it. The daemon usually connects a beat before the worker (it kicks the
@@ -43,23 +24,14 @@ const BACKEND_SITE_URL = (process.env.BACKEND_SITE_URL ?? '').replace(/\/+$/, ''
 // while to claim the run.
 const PAIR_TIMEOUT_MS = Number(process.env.PAIR_TIMEOUT_MS ?? 120_000);
 
-// Shared secret proving a `verify` request came from THIS relay, not an
-// arbitrary internet caller. Sent as a bearer to Backend's public
-// `/api/folder-relay/verify` route; Backend enforces it when its own
-// FOLDER_RELAY_VERIFY_SECRET is set. Without this the route is an anonymous
-// run-state enumeration oracle + cost amplifier. Set the SAME value on both
-// this relay and the Backend deployment.
+// Bearer secret sent to Backend's `/api/folder-relay/verify` so it can reject
+// anonymous callers (preventing run-state enumeration and cost amplification).
+// Must match `FOLDER_RELAY_VERIFY_SECRET` on the Backend deployment.
 const VERIFY_SECRET = process.env.FOLDER_RELAY_VERIFY_SECRET ?? '';
 
-// Control-frame ceiling. `hello` frames are tiny; file bytes flow only AFTER a
-// pair is authenticated, and the only paired peer is the user's own daemon,
-// which self-caps reads at 2 MB — so a 100 MB (ws default) pre-auth frame has
-// no legitimate use and would let an anonymous socket run the relay out of
-// memory.
+// Pre-auth frame ceiling (ws defaults to 100 MB; daemon self-caps reads at 2 MB).
 const MAX_FRAME_BYTES = Number(process.env.RELAY_MAX_FRAME_BYTES ?? 8 * 1024 * 1024);
-// DoS bounds: every accepted socket triggers one Backend verify, so cap the
-// blast radius. These are generous vs. real usage (one daemon + one worker per
-// run) but stop an anonymous flood from amplifying into Backend.
+// Admission limits to prevent unauthenticated floods from amplifying into Backend.
 const MAX_TOTAL_SOCKETS = Number(process.env.RELAY_MAX_SOCKETS ?? 500);
 const MAX_CONN_PER_IP_PER_MIN = Number(process.env.RELAY_MAX_CONN_PER_IP ?? 60);
 

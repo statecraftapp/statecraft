@@ -1,28 +1,10 @@
-//! A heartbeat file the sync process writes and everything else reads.
+//! Heartbeat file (`daemon-status.json`) written by `sync_daemon::SyncDaemon` on
+//! every discovery tick and read by the CLI and desktop app.
 //!
-//! The writer is whichever process hosts `sync_daemon::SyncDaemon`: the
-//! `statecraft sync` child of the local stack, or the desktop app when it is
-//! pointed at a team server.
-//!
-//! The tray owns the sync engines and the file watcher; the CLI is a separate
-//! process with no way to ask it anything. Because of that gap, "is sync
-//! working?" had no answer short of reading `daemon.log` and `stat`-ing an
-//! internal canary dotfile, and a watcher pointed at a stale sync root went
-//! unnoticed for 94 minutes.
-//!
-//! So the tray writes [`DaemonStatus`] every discovery tick and the CLI reads it.
-//! Deliberately a file rather than a socket: no port, no handshake, no lifecycle,
-//! and anything can read it, so a support request can just `cat` it.
-//!
-//! Two details matter:
-//!
-//! * The `pid`. Staleness alone cannot tell a wedged tray from an absent one,
-//!   and those need opposite advice ("quit and relaunch" versus "launch it").
-//!   Recording the pid separates them, and "pid alive, heartbeat stale" is the
-//!   reported symptom.
-//! * It is written before the ready-gate. The writer runs even when signed out
-//!   or with no folder configured, so those states are reported as themselves
-//!   rather than decaying into a stale file that looks like a dead tray.
+//! Using a plain file avoids socket/port lifecycle overhead. Two invariants matter:
+//! - Records `pid` so readers distinguish a wedged process from an absent one.
+//! - Written before the ready-gate so signed-out or unconfigured states report
+//!   accurately instead of decaying into a stale heartbeat.
 
 use std::path::{Path, PathBuf};
 
@@ -69,18 +51,12 @@ pub struct DaemonStatus {
     pub workspaces: usize,
     pub last_sync_at_ms: Option<f64>,
     pub updated_at_ms: u64,
-    /// How far through startup we are.
-    ///
-    /// A daemon that is still materialising projects looks, from outside,
-    /// exactly like one that is ignoring you; issue #265 was read three times
-    /// as a build failure for that reason. `Option` so a heartbeat written by
-    /// an older binary still parses: absent means this build does not report
-    /// it, and readers should treat that the same as "not started".
+    /// Startup reconcile progress. `Option` for backward compatibility with
+    /// heartbeats written by older binaries (absent is treated as not started).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub startup: Option<StartupPhase>,
-    /// The supervisor's full status, as the desktop app shows it. Sync runs
-    /// in another process, so this is how the app sees the project list,
-    /// loading state and errors. Absent from an older heartbeat.
+    /// Full supervisor status snapshot for the desktop app (sync runs in another
+    /// process). Absent in heartbeats from older binaries.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status: Option<crate::sync_daemon::StatusSnapshot>,
 }
@@ -89,16 +65,12 @@ pub struct DaemonStatus {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", tag = "phase")]
 pub enum StartupPhase {
-    /// Before the design-system watchers exist. Nothing is watching a repo, so
-    /// nothing would hear a build request. The default, and therefore what a
-    /// daemon reports before its first reconcile has got anywhere.
+    /// Before design-system watchers exist; build requests cannot be serviced yet.
     Starting,
-    /// Design-system watchers are up, so build requests are being serviced,
-    /// while project engines are still materialising. This is most of a long
-    /// startup, and calling it "not listening" would be the same wrong answer
-    /// in the other direction.
+    /// Design-system watchers are up and servicing builds while project engines
+    /// are still materialising.
     Watching { done: usize, total: usize },
-    /// The reconcile finished.
+    /// Initial reconcile finished.
     Ready,
 }
 
@@ -109,23 +81,16 @@ impl Default for StartupPhase {
 }
 
 impl StartupPhase {
-    /// Whether a build request would be heard right now.
-    ///
-    /// Splitting `Watching` out of `Starting` distinguishes a daemon that is
-    /// busy but listening, which is most of a long startup, from one that
-    /// truly isn't. Reporting the busy-but-listening window as deaf would
-    /// repeat issue #265's mistake with the sign flipped.
+    /// Whether build requests are currently being serviced (`Watching` or `Ready`).
     pub fn services_builds(self) -> bool {
         !matches!(self, StartupPhase::Starting)
     }
 
-    /// One phrase for a status line, deliberately not a sentence, since
-    /// callers place it differently.
+    /// Short status-line phrase (not a full sentence).
     pub fn describe(self) -> String {
         match self {
             StartupPhase::Starting => "starting up".to_string(),
-            // No denominator yet: a reconcile with nothing to add still passes
-            // through here, and "0 of 0 projects" reads as a finished job.
+            // Avoid "0 of 0 projects" before the denominator is known.
             StartupPhase::Watching { total: 0, .. } => {
                 "design systems ready, projects loading".to_string()
             }
@@ -143,15 +108,11 @@ impl StartupPhase {
 pub enum DaemonState {
     /// No heartbeat file, or its pid is gone.
     NotRunning,
-    /// The process is alive but its heartbeat has stopped advancing: the loop
-    /// that writes it is wedged or dead. Only a relaunch fixes this.
+    /// Process is alive but heartbeat is stale; requires relaunch.
     Wedged,
-    /// Alive and ticking, but file watching has stopped or the sync folder is
-    /// missing. Recoverable in-app.
+    /// Alive and ticking, but file watching stopped or sync folder is missing.
     Degraded,
-    /// Alive and ticking, but its last attempt to update projects failed, so
-    /// nothing is sent or received. For example, the sync folder's marker
-    /// file is missing. [`DaemonStatus::paused_reason`] says why.
+    /// Alive and ticking, but last reconcile failed; see [`DaemonStatus::paused_reason`].
     Paused,
     Running,
 }
@@ -182,11 +143,8 @@ impl DaemonState {
 }
 
 impl DaemonStatus {
-    /// Classify this heartbeat, given the current time and whether its process
-    /// still exists.
-    ///
-    /// Pure so the four-way decision is unit-testable without a live daemon;
-    /// the caller supplies `pid_alive` because probing it is a syscall.
+    /// Classify this heartbeat given the current time and whether its pid is alive.
+    /// Pure for unit testing; caller supplies `pid_alive`.
     pub fn classify(&self, now_ms: u64, pid_alive: bool) -> DaemonState {
         if !pid_alive {
             return DaemonState::NotRunning;
@@ -203,15 +161,12 @@ impl DaemonStatus {
         DaemonState::Running
     }
 
-    /// Why sync is not sending or receiving changes: the error from its last
-    /// attempt to update projects. `None` when that attempt worked.
+    /// Error from the last reconcile attempt, or `None` when healthy.
     pub fn paused_reason(&self) -> Option<&str> {
         self.status.as_ref()?.projects_error.as_deref()
     }
 
-    /// The sync root the daemon is watching differs from the one it was told to
-    /// watch. Its own copy of `settings.json` was read at a different moment
-    /// than the caller's, so the caller passes theirs in.
+    /// Whether the daemon's active watcher root differs from the configured sync folder.
     pub fn root_mismatch(&self, configured: Option<&Path>) -> bool {
         let (Some(configured), Some(watching)) = (configured, self.watcher_root.as_deref()) else {
             return false;
@@ -221,11 +176,8 @@ impl DaemonStatus {
     }
 }
 
-/// Write the heartbeat atomically.
-///
-/// Temp file in the same directory, then rename, so a reader never catches a
-/// half-written file. A cross-filesystem rename would not be atomic, which is
-/// why the temp file cannot go in `/tmp`.
+/// Write the heartbeat atomically via a same-directory temp file and rename
+/// (cannot use `/tmp` because cross-filesystem renames are not atomic).
 pub fn write(status: &DaemonStatus) -> Result<()> {
     let path = status_path().context("no state dir for daemon status")?;
     if let Some(parent) = path.parent() {
@@ -238,23 +190,10 @@ pub fn write(status: &DaemonStatus) -> Result<()> {
     Ok(())
 }
 
-/// Claim the heartbeat file for this process before start-up has anything to
-/// report.
+/// Claim the heartbeat file early during startup with `StartupPhase::Starting`.
 ///
-/// Without this, every surface reads the previous instance's heartbeat for
-/// the whole of a start-up: its pid is gone, so `classify` reports
-/// `NotRunning`, and `sync status` prints "not running (stale heartbeat,
-/// process gone)". That is accurate about the pid it checked and the wrong
-/// answer to the question being asked. `StartupPhase::Starting` already means
-/// "alive, not yet listening for builds"; claiming the file early makes that
-/// state visible from the first moments of the process rather than only
-/// from its first reconcile.
-///
-/// Everything else is reported at its honest value for that instant: nothing
-/// is watching, nothing is synced. The first real heartbeat overwrites it
-/// seconds later. This is best-effort: a failure here must never hold up
-/// start-up, since it exists to make that startup window visible, not to
-/// gate it.
+/// Prevents readers from seeing the previous instance's dead pid (`NotRunning`)
+/// while this process is initializing. Best-effort; errors are logged and ignored.
 pub fn write_starting(sync_root: Option<String>) {
     let status = DaemonStatus {
         pid: std::process::id(),
@@ -297,11 +236,7 @@ pub fn clear() {
     }
 }
 
-/// Whether a process with this pid exists. Signal 0 performs the permission
-/// and existence checks without delivering anything: the standard liveness
-/// probe.
-/// Ask the sync process with this pid to sync now (SIGUSR1). It also
-/// re-reads the sync folder from `settings.json`.
+/// Ask the sync process with this pid to sync now (SIGUSR1) and re-read `settings.json`.
 #[cfg(unix)]
 pub fn signal_sync_now(pid: u32) -> Result<()> {
     let pid = i32::try_from(pid).context("pid out of range")?;
@@ -309,6 +244,7 @@ pub fn signal_sync_now(pid: u32) -> Result<()> {
         .with_context(|| format!("signalling sync process {pid}"))
 }
 
+/// Whether a process with this pid exists (signal 0 liveness probe).
 pub fn pid_alive(pid: u32) -> bool {
     nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid as i32), None).is_ok()
 }
@@ -494,8 +430,6 @@ mod tests {
         );
     }
 
-    /// Today's incident, as an assertion: the daemon looks perfectly healthy,
-    /// but it is watching a folder nobody is editing.
     #[test]
     fn root_mismatch_is_detected_against_the_configured_folder() {
         let mut s = healthy();

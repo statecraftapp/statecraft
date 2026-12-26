@@ -159,16 +159,9 @@ pub struct ProjectDocSummary {
     pub folder: String,
     pub slug: String,
     pub name: String,
-    /// `"react"` or `"vue"`. Drives the state-file extension the recipes
-    /// name, because a coding agent that authors `.jsx` into a Vue project
-    /// gets a file the daemon never adopts. Read off the fetched project
-    /// row, not from a workspace-level field (a workspace holds both) and
-    /// not from the folder's own `project.json`: the doc is regenerated in
-    /// the same reconcile pass that starts the project's `SyncEngine`, which
-    /// only creates the directory — `project.json` lands later, on the disk
-    /// loop — so reading the file there answers with its `"react"` default
-    /// for every newly-created project, and `ws_needing_regen` is keyed on
-    /// project-set membership, so no later pass ever corrects it.
+    /// `"react"` or `"vue"`. Read from the fetched project row (not
+    /// `project.json`, which hasn't landed on disk yet during the reconcile pass
+    /// that creates the directory).
     pub framework: String,
 }
 
@@ -792,12 +785,8 @@ error.\n",
         // skipped, since the FAIL branch already covers schema problems.
         let parsed_doc: Option<DsDoc> = serde_yaml::from_str(yaml).ok();
         let catalog_orphan_count = parsed_doc.as_ref().and_then(detect_catalog_incomplete);
-        // If the build loop is mid-flight on this slug, surface the
-        // phase + elapsed time instead of (or alongside) the static
-        // status. Distinguishes "hung" from "currently doing a slow
-        // pnpm install": round-2 bluesky and round-3 supabase took 5+
-        // minutes during install with `_status.md` reading
-        // "_unchecked_" the whole time.
+        // Surface in-flight build phase + elapsed time so slow installs don't
+        // look hung.
         if let Some(phase) = build_phase {
             let now_ms = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -814,22 +803,12 @@ error.\n",
                 "Status: **building** — phase `{}` ({} elapsed). Statecraft is mid-rebuild; this section will update on completion.",
                 friendly_phase_label(&phase.phase), elapsed_str,
             );
-            // Continue rendering published-bundle / catalog-incomplete
-            // info below so the status block stays informative even
-            // during a long build.
             out.push('\n');
         }
         match status {
             None if build_phase.is_some() => {
-                // Already rendered the building line above. Rendering the
-                // "_unchecked_" message here as well would double up.
             }
             None => {
-                // kind:local DSes go through the daemon's build loop, so
-                // "no status yet" usually means the daemon hasn't fired
-                // an initial bundle build for this slug. Different
-                // remediation than kind:npm/url (which goes through the
-                // resolver's static check on save).
                 let is_local = parsed_doc
                     .as_ref()
                     .map(|d| d.is_live_source())
@@ -851,12 +830,6 @@ This usually clears on the next save or when someone opens the DS in the editor.
             }
             Some(s) if s.ok => {
                 if has_scope_empty_warning(status.as_ref()) {
-                    // The opposite half-step to "palette empty", and the more
-                    // severe one: with `scope:` empty NOTHING renders, because
-                    // a bare `<Button>` is an undefined variable. `live
-                    // register` scaffolds `scope: []`, so this is the state a
-                    // freshly-registered design system is in until someone
-                    // fills it, and it used to report a flat OK.
                     let _ = writeln!(
                         out,
                         "Status: **WARNING — no components declared** — checked by {} at {}.",
@@ -864,15 +837,6 @@ This usually clears on the next save or when someone opens the DS in the editor.
                         format_iso8601_utc(s.checked_at)
                     );
                 } else if catalog_orphan_count.is_some() {
-                    // Not a FAIL: the bundle is published and state JSX
-                    // referencing `scope` entries renders fine. It is not
-                    // OK either, because the editor's palette is empty so
-                    // the user cannot drag or insert any of the components
-                    // they exposed. CSS-only and Tailwind-only design
-                    // systems could legitimately ship with an empty
-                    // palette, but pairing a populated `scope:` with an
-                    // empty `components:` is almost always an authoring
-                    // half-step the engineer means to finish.
                     let _ = writeln!(
                         out,
                         "Status: **WARNING — palette empty (components still render)** — checked by {} at {}.",
@@ -929,18 +893,8 @@ This usually clears on the next save or when someone opens the DS in the editor.
             }
         }
 
-        // Non-fatal findings, rendered under whatever status line was just
-        // written and independent of it (issue #256). They ride an OK status
-        // as readily as a FAIL, because the class they describe is "the build
-        // did exactly what the file said and the file was wrong": five of the
-        // six repos in the Vue batch that shipped no usable styling were a
-        // manifest error rather than a broken build, and every one reported
-        // OK.
-        //
-        // Placed here rather than beside the 0-KB-CSS heads-up below because
-        // that one is derived from the published row (`publishedBundle`), so
-        // it can only speak after a successful publish and only about byte
-        // counts. These come from the build itself and survive a failure.
+        // Non-fatal build warnings are rendered regardless of OK/FAIL status
+        // (independent of `publishedBundle`, so they survive failed publishes).
         if let Some(s) = status {
             if !s.warnings.is_empty() {
                 let _ = writeln!(
@@ -995,14 +949,6 @@ noticed that nothing else will tell you.\n",
             }
         }
 
-        // live rows additionally carry a `publishedBundle`
-        // metadata blob updated by the daemon on every successful build.
-        // Surface it as a "last published" line so the engineer can see at
-        // a glance whether their save actually reached Backend or whether
-        // they are staring at a stale bundle. When a build
-        // failure is the most recent status, this line also reassures
-        // them that collaborators are still rendering the prior good
-        // bundle (it stays live until the next successful publish).
         if let Some(pb) = published_bundle {
             let short_hash = if pb.js_hash.len() >= 8 {
                 &pb.js_hash[..8]
@@ -1021,38 +967,10 @@ noticed that nothing else will tell you.\n",
 the build error above is unresolved.\n",
                 );
             }
-            // Tailwind / global-CSS heads-up. The bundle has no CSS chunk
-            // (either Vite emitted zero bytes, or no CSS file was uploaded
-            // at all), so components built around Tailwind className strings
-            // or `@import` of a global stylesheet will render unstyled on
-            // the canvas. Fires only when we can affirmatively say "no
-            // CSS"; old rows that predate `cssBytes` but do carry a
-            // `cssHash` skip the hint, because we can't tell their size.
-            // `css_bytes` is `Option<f64>` because Backend `v.number()`
-            // round-trips JS numbers as floats. Exact equality with 0.0
-            // is safe: integer byte counts cast cleanly, and a partial
-            // float (e.g. 0.5) is impossible for a length-derived value.
-            //
-            // Engine-aware text routing (three branches):
-            //
-            //   1. Runtime CSS-in-JS (`emotion`, `styled-components`,
-            //      `compiled`, `stitches`, `goober`, `jss`, `theme-ui`,
-            //      `fela`, `aphrodite`, anything with `runtime: true` in
-            //      the registry): a 0 KB CSS bundle is expected, because the
-            //      engine injects `<style>` tags at render time. Report
-            //      as a neutral confirmatory note.
-            //
-            //   2. Engine with non-empty `entry_imports` (`stylex`,
-            //      `windi-css`, `panda`, anything that promises CSS in
-            //      the bundle), or a declared `unocss.build:` block: 0 KB
-            //      CSS is a hard failure. The plugin should have emitted
-            //      CSS; if the bundle has none, something is wrong
-            //      (config error, missing import, plugin not firing).
-            //
-            //   3. Everything else (no engine, self-discovery
-            //      engines like vanilla-extract/linaria/pigment, or
-            //      legacy rows): keep the existing "Heads up" hint
-            //      pointing at `--frame`.
+            // 0 KB CSS hint (skipped for legacy rows that have `css_hash` without
+            // `css_bytes`). Engine-aware: runtime CSS-in-JS gets a neutral note,
+            // engines with `entry_imports` or `unocss.build` warn that CSS should
+            // have been emitted, and others get the generic frame/Tailwind hint.
             let no_css = matches!(pb.css_bytes, Some(b) if b == 0.0)
                 || (pb.css_bytes.is_none() && pb.css_hash.is_none());
             if no_css {
@@ -1708,9 +1626,7 @@ mod tests {
         assert!(md.contains("built-in"));
         assert!(md.contains("Custom"));
         assert!(md.contains("Onboarding flow"));
-        // A Vue project is marked, and the add-a-state recipe names both
-        // extensions — an agent handed `.jsx` prose writes a file the daemon
-        // never adopts (issue: 4 July import feedback).
+        // A Vue project is marked, and the add-a-state recipe names both extensions.
         assert!(md.contains("`checkout-2/` — Checkout *(Vue)* (in commands: `acme/checkout`)"), "got {md}");
         assert!(md.contains("`onboarding/` — Onboarding flow\n"), "got {md}");
         assert!(md.contains("<slug>.vue"), "got {md}");
@@ -1806,9 +1722,6 @@ mod tests {
 
     #[test]
     fn ds_status_md_warns_when_scope_populated_but_components_empty() {
-        // The Vikunja-class case: daemon's auto-scope filled in 25
-        // exports, but the engineer hasn't populated `components[]`.
-        // Bundle works, palette is empty. Loud warning required.
         let ok_status = Some(mk_status(true, "daemon-watcher", "", 1_712_000_000_000.0));
         let yaml = r#"name: Vikunja UI
 source:
@@ -1828,26 +1741,17 @@ scope:
             None,
             None,
         )]);
-        // Status line carries the WARNING marker rather than OK or FAIL.
         assert!(md.contains("Status: **WARNING — palette empty (components still render)**"), "got {md}");
-        // The status line must not claim the bundle is OK. The headline is
-        // WARNING; the OK is implicit in "the bundle works".
         assert!(!md.contains("Status: **OK**"), "got {md}");
-        // The detail block names the count and lists scope entries.
         assert!(md.contains("5 name"), "got {md}");
         assert!(md.contains("`BaseButton`"), "got {md}");
         assert!(md.contains("`FormInput`"), "got {md}");
-        // The fix instruction names the YAML file by slug.
         assert!(md.contains("_design-systems/vikunja-ui.yaml"), "got {md}");
-        // Mentions the field that needs populating.
         assert!(md.contains("`components:`"), "got {md}");
     }
 
     #[test]
     fn ds_status_md_omits_catalog_warning_when_components_present() {
-        // Once the engineer populates components[], the warning must
-        // disappear. This is the regression check for a loud warning
-        // lingering past its fix.
         let ok_status = Some(mk_status(true, "daemon-watcher", "", 1_712_000_000_000.0));
         let yaml = r#"name: A
 source:
@@ -1870,9 +1774,6 @@ components:
 
     #[test]
     fn ds_status_md_omits_catalog_warning_when_scope_also_empty() {
-        // A freshly-init'd kind:local DS where the daemon hasn't done
-        // its first-build scope-detect yet. Both scope[] and
-        // components[] are empty, so there is no warning and no orphans.
         let ok_status = Some(mk_status(true, "daemon-watcher", "", 1_712_000_000_000.0));
         let yaml = "name: Fresh\nsource:\n  live: true\nscope: []\n";
         let md = ds_status_md(&[
@@ -1911,7 +1812,6 @@ components:
             None,
         )]);
         assert!(md.contains("Heads up: bundle has 0 KB CSS"), "got {md}");
-        // Post-#49: the fix is to edit the manifest, not re-run import --frame.
         assert!(md.contains("statecraft.yaml"), "got {md}");
         assert!(md.contains("build.frame"), "got {md}");
         assert!(md.contains("tailwind.build"), "got {md}");
@@ -1919,9 +1819,6 @@ components:
 
     #[test]
     fn ds_status_md_no_css_hint_fires_when_no_css_chunk_at_all() {
-        // live row where Vite never emitted a CSS file (no css_hash
-        // present, no css_bytes set). Covers the legacy daemon path that
-        // didn't upload an empty CSS blob.
         let ok_status = Some(mk_status(true, "daemon-watcher", "", 1_712_000_000_000.0));
         let yaml = "name: P\nsource:\n  live: true\n";
         let pb = mk_published_bundle("abc123def456", None, None);
@@ -1954,9 +1851,6 @@ components:
 
     #[test]
     fn ds_status_md_no_css_hint_skipped_for_legacy_row_without_css_bytes() {
-        // Pre-cssBytes row: it has a css_hash, so we know the bundle did
-        // include CSS, but not the size. Don't fire; being confident would
-        // need a fresh build.
         let ok_status = Some(mk_status(true, "daemon-watcher", "", 1_712_000_000_000.0));
         let yaml = "name: P\nsource:\n  live: true\n";
         let pb = mk_published_bundle("abc123def456", Some("cssh"), None);
@@ -1973,9 +1867,6 @@ components:
 
     #[test]
     fn ds_status_md_no_css_hint_skipped_when_no_published_bundle() {
-        // A non-`live` row (e.g. `kind: npm`) never gets a publishedBundle
-        // blob, so the no-CSS hint must not fire: it is daemon-build
-        // guidance specific to the live source kind.
         let ok_status = Some(mk_status(true, "frontend-resolver", "", 1_712_000_000_000.0));
         let yaml = "name: P\nsource:\n  npm: foo\n  version: 1.2.3\n";
         let md = ds_status_md(&[(
@@ -1991,8 +1882,6 @@ components:
 
     #[test]
     fn ds_status_md_truncates_long_orphan_list() {
-        // Vikunja has 25 exports; the inline preview should cap at 10
-        // and surface a "and N more" suffix so the file stays readable.
         let scope_yaml: String = (1..=25)
             .map(|i| format!("  - Component{i}\n"))
             .collect::<String>();
@@ -2002,17 +1891,12 @@ components:
         assert!(md.contains("25 name"), "got {md}");
         assert!(md.contains("`Component1`"), "got {md}");
         assert!(md.contains("`Component10`"), "got {md}");
-        // 11+ should be truncated.
         assert!(!md.contains("`Component11`"), "got {md}");
         assert!(md.contains("15 more"), "got {md}");
     }
 
     #[test]
     fn an_empty_scope_is_not_reported_as_ok() {
-        // 4 July import feedback: `live register` scaffolds `scope: []`, the
-        // build succeeds, and the design system declares no components — so
-        // nothing renders on the canvas. `_status.md` used to say `OK`,
-        // because `detect_catalog_incomplete` classifies empty+empty as fine.
         let mut status = mk_status(true, "daemon-watcher", "", 1_712_000_000_000.0);
         status.warnings.push(crate::importer::BuildWarning::new(
             "scope_empty",
@@ -2030,8 +1914,6 @@ components:
         )]);
         assert!(md.contains("WARNING — no components declared"), "got {md}");
         assert!(!md.contains("Status: **OK**"), "got {md}");
-        // The warning's own text still rides the Warnings block; the status
-        // line does not restate it.
         assert!(md.contains("`scope_empty`"), "got {md}");
 
         let reference = ds_reference_md(&[(

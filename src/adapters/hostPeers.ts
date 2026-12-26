@@ -1,95 +1,22 @@
 /**
- * Single source of truth for the host's peer set.
- *
- * Seven consumers across the editor + daemon + worker need to agree on which
- * React/Vue ecosystem packages the host pins, how they're externalised by the
- * bundler, which are locked from per-DS overrides, and how the server-side
- * render harness should resolve them. Historically each consumer carried its
- * own hand-authored list, and the lists drifted (see issue #74). The last case
- * left the worker's `requireShim` unable to resolve `clsx` and friends, which
- * halted the DS-import render check.
- *
- * Each `PeerEntry` answers all four questions in one row. Consumers derive
- * what they need by filtering on the field that matters to them:
- *
- *   - host page importmap (`index.html`)     → entries where `importmapUrl !== null`
- *     (`pageImportmapEntries` in vite.vendor-modules.ts)
- *   - iframe srcdoc importmaps (React/Vue)   → entries where `importmapUrl !== null`
- *   - `/vendor/` files                       → every `importmapUrl` made by `vendorUrl`
- *     (`vendorFiles` in vite.vendor-modules.ts)
- *
- * Every peer loads from the page's own origin. Statecraft runs on the user's
- * machine or on a team server that may have no internet access, so a frame
- * must never depend on a public CDN. `vite.vendor-modules.ts` builds each
- * `/vendor/` file from `node_modules` at the version in its address, and
- * `scripts/check-no-cdn.mjs` fails if a CDN address appears in this file.
- *   - Vite externals (`computeBaseExternals`)→ entries where `externalSpec !== null`
- *   - daemon externals (`bundler.rs`)        → `liveBaselineExternals(framework)`
- *   - locked-peer guard (`yamlSchema.ts`)    → entries where `locked === true`
- *   - worker render harness                  → dispatch on `workerResolver`
- *
- * Mechanism 2 (per-DS peer pins) consumes the importmap entries as the base
- * layer: a design system's declared `peers:` are merged on top, with locked
- * specifiers refusing to be overridden (see `buildFrameImportmapEntries`).
- *
- * `importmapUrl` and `externalSpec` are independently nullable to model
- * pre-existing drifts honestly:
- *   - `scheduler`: locked (React internal), but absent from both importmaps and
- *     not externalised, because the browser hoists it via react's resolved URL.
- *   - `react-dom/client`: locked, with its URL carried by `react-dom`'s
- *     `subpathEntries` so flattening produces a single entry.
- *   - `next/*`: importmap entries point at hand-authored shims under
- *     `public/canvas-shims/`; the worker has a parallel shim set in
- *     `services/journey-worker/src/peerShims.ts` (`workerResolver: 'shim'`).
- *
- * The two externals consumers stopped taking the same answer in issue #280.
- * `externalSpec` was doing two jobs — keeping a module a singleton with the
- * frame (identity), and naming a default version for packages that merely
- * benefit from being shared. A `kind: live` design system is a real repo that
- * has already resolved a version, so it takes only the identity subset
- * (`liveBaselineExternals`); `kind: npm` has no repo to read from and keeps
- * the full set. See `liveBaselineExternals` below for the whole argument.
- *
- * The peer table lives in `src/adapters/host-peers.json` and is shared directly
- * by both TypeScript (via static JSON import here) and the Rust daemon
- * (`include_str!("../../../../src/adapters/host-peers.json")` in
- * `daemon/core/src/importer/bundler.rs`), so neither side can drift from the
- * other. `scripts/check-peer-parity.ts` validates the JSON contract and its
- * downstream consumers (`peerExports.json`, importmap resolution, worker
- * `package.json`).
+ * Single source of truth for host peer dependencies (`src/adapters/host-peers.json`).
+ * Shared by TypeScript and the Rust daemon (`daemon/core/src/importer/bundler.rs`),
+ * validated by `scripts/check-peer-parity.ts`. All host peers load from same-origin
+ * `/vendor/` (built by `vite.vendor-modules.ts`, enforced by `scripts/check-no-cdn.mjs`).
+ * Consumers filter `PeerEntry` by `importmapUrl`, `externalSpec`, or `workerResolver`.
  */
 
 import hostPeersManifest from './host-peers.json';
 
 /**
- * How the journey-worker's headless render harness obtains a module when a
- * bundle emits a bare import for this specifier. The harness wraps Node's
- * `require()` to dispatch on this field.
- *
- *   - `pinned-react`  Return the worker's passed-in React instance. Used only
- *                     for `react` itself; every other React-family module
- *                     (`react-dom`, `react-dom/client`, jsx-runtime) is
- *                     `worker-node`. The worker's `package.json` pins
- *                     matching versions so they share state.
- *   - `pinned-vue`    Return the worker's single Vue instance. Unlike the React
- *                     case this covers `vue`, `@vue/runtime-dom` and
- *                     `@vue/runtime-core` together, because `vue`'s dist build
- *                     inlines the other two, so resolving them separately out
- *                     of node_modules would hand the bundle a second runtime.
- *                     The consequence is worse than for React: Vue's vnode
- *                     markers (`Fragment`, `Text`, …) are plain `Symbol()`
- *                     rather than `Symbol.for()`, so vnodes made by one copy
- *                     are silently refused by the other. `@vue/shared` stays
- *                     `worker-node`; it is stateless utilities, safe to
- *                     duplicate.
- *   - `shim`          Load from `services/journey-worker/src/peerShims.ts`.
- *                     The real package can't run server-side (next/* needs
- *                     the `next dev`/`next build` runtime); the shim mirrors
- *                     the browser shims under `public/canvas-shims/`.
- *   - `worker-node`   Resolve via the worker's own `node_modules` (the
- *                     `require()` fallback). The parity script asserts every
- *                     such specifier appears as a runtime dependency in
- *                     `services/journey-worker/package.json`.
+ * How the worker render harness resolves a bare import inside a design-system bundle:
+ * - `pinned-react`: return the harness's React instance (only `react` itself;
+ *   other React packages resolve via `worker-node` at matching pinned versions).
+ * - `pinned-vue`: return the harness's single Vue instance for `vue`,
+ *   `@vue/runtime-dom`, and `@vue/runtime-core` together (Vue's vnode symbols
+ *   use `Symbol()`, so duplicate copies break rendering; `@vue/shared` stays `worker-node`).
+ * - `shim`: load from `services/journey-worker/src/peerShims.ts` (e.g. `next/*`).
+ * - `worker-node`: resolve from `services/journey-worker/node_modules`.
  */
 export type WorkerResolver = 'pinned-react' | 'pinned-vue' | 'shim' | 'worker-node';
 
@@ -132,28 +59,18 @@ export type PeerEntry = {
 };
 
 /**
- * Address of a file Statecraft serves from the page's own origin.
- * `vite.vendor-modules.ts` builds it from `node_modules/<name>`, and fails
- * the build if the installed version is not `version`.
- *
- * Origin-relative. A frame builder makes it absolute, because a srcdoc frame
- * resolves importmap URLs against `about:srcdoc` in WebKit (issue #221).
+ * Origin-relative URL for a vendor module served from this origin (built by
+ * `vite.vendor-modules.ts`, which verifies `version`). Frame builders make it
+ * absolute because WebKit srcdoc frames resolve importmaps against `about:srcdoc`.
  */
 export function vendorUrl(name: string, version: string, file = 'index'): string {
   return `/vendor/${name}@${version}/${file}.js`;
 }
 
 /**
- * Default in-iframe Vue 3 runtime version. The scratch SFC compiler
- * (`@vue/compiler-sfc`) must match this exact version, because Vue's compiler
- * and runtime are version-locked by design. Pinning the compiler to the runtime
- * version (rather than floating `^3.5.0` to the newest patch) stops the scratch
- * toolchain install ETARGETing on a freshly-published `vue` patch whose
- * lockstep `@vue/compiler-*` siblings have not propagated yet (#177).
- *
- * Loaded from `src/adapters/host-peers.json`, which the Rust daemon reads too.
- * A per-design-system `vueVersion` (manifest `--vue-version`) overrides this
- * runtime URL and the scratch compiler pin together.
+ * Default in-iframe Vue 3 runtime version, loaded from `host-peers.json` (shared with
+ * the Rust daemon). `@vue/compiler-sfc` is pinned to this exact version because Vue's
+ * compiler and runtime are version-locked; a DS's `vueVersion` overrides both together.
  */
 export const DEFAULT_VUE_VERSION: string = hostPeersManifest.defaultVueVersion;
 
@@ -172,9 +89,8 @@ export function vueSharedUrl(version: string): string | null {
 }
 
 /**
- * Externalised specifiers whose importmap pin exports no `default` (issue #262).
- * Loaded from `src/adapters/host-peers.json`, shared with the Rust daemon's
- * `scan_external_default_imports` warning check.
+ * Externalised specifiers whose importmap pin exports no `default`.
+ * Shared with the Rust daemon's `scan_external_default_imports` check.
  */
 export const EXTERNALS_WITHOUT_DEFAULT_EXPORT: readonly string[] =
   hostPeersManifest.externalsWithoutDefaultExport;
@@ -276,42 +192,15 @@ export function isLockedPeerSpecifier(specifier: string): boolean {
 }
 
 /**
- * Specifiers a `kind: live` bundle must externalise, for the framework given.
+ * Specifiers a `kind: live` bundle must externalise for `framework`.
  *
- * `externalSpec` answers two different questions, and issue #280 is the point
- * where they stopped having the same answer:
+ * Only identity-critical singletons (React/Vue runtime, router context, Next
+ * shims) are externalised; non-identity deps stay bundled at the repo's own
+ * versions. Matches by locked importmap keys (exact + prefix) rather than
+ * `entry.locked` so subpaths like `react/jsx-runtime` (resolved via the locked
+ * `react/` prefix) are included.
  *
- *   - **Identity.** The frame creates the React root, runs react-live's
- *     transpile/eval, and mounts the router provider. The bundle's components
- *     must come from the same React our root renders, and its `<Link>` must
- *     read the same router context our provider set. Two copies is a broken
- *     frame, not a version disagreement.
- *   - **A default.** Everything else — `styled-components`, Emotion, `clsx`,
- *     `tailwind-merge`, `class-variance-authority`, `@radix-ui/react-slot`,
- *     the styletron and Ant Design internals — is externalised for softer
- *     reasons: bundle size, and sharing one instance with `additionalModules`.
- *     Once externalised, *something* has to name a version, and that something
- *     is a URL hand-typed into this file. That is where staleness lives:
- *     `styled-components` was pinned to 5.3.11 in April 2026, and v6 had
- *     shipped in June 2023.
- *
- * A `kind: live` design system is a real repo on disk that has already
- * resolved a version, so it needs the first job and not the second. It gets
- * the identity set; everything else stays inlined at the version the repo
- * itself installs. `kind: npm` has no repo to read from, so `computeBaseExternals`
- * keeps the full `externalSpec` set and `peers:` remains the only lever there.
- *
- * The filter is deliberately NOT `entry.locked`. `react/jsx-runtime` is an
- * unlocked `PeerEntry` — it needs an `externalSpec` of its own — that resolves
- * in the browser through the locked `react/` prefix, so dropping it would
- * inline a second JSX runtime against the host's React. The question is
- * "does this specifier resolve to a locked importmap key", under the same
- * exact-then-prefix rule `buildFrameImportmapEntries` applies, not "is this
- * row flagged locked".
- *
- * Mirrored on the daemon side by `REACT_IDENTITY_EXTERNALS` /
- * `VUE_IDENTITY_EXTERNALS` in `daemon/core/src/importer/bundler.rs`, diffed
- * against this by `scripts/check-peer-parity.ts` check 1a.
+ * Checked against `daemon/core/src/importer/bundler.rs` by `scripts/check-peer-parity.ts`.
  */
 export function liveBaselineExternals(framework: 'react' | 'vue'): string[] {
   const { exact, prefixes } = lockedImportmapKeys(framework);
@@ -345,27 +234,10 @@ export function droppedLiveExternals(framework: 'react' | 'vue'): string[] {
 export type DeclaredPeer = { specifier: string; url: string };
 
 /**
- * Build the importmap for a state frame: the host baseline, then the design
- * system's own `peers:` applied over it.
- *
- * **A locked host pin wins; a non-locked host pin loses to the design
- * system's own.** That is what `PeerEntry.locked` has always meant, and it is
- * the whole of the rule. Two copies of React or Vue in one frame is fatal —
- * vnodes minted by one runtime are silently refused by the other, and the
- * portal/ref bridge breaks — so those pins are not negotiable. A CSS-in-JS
- * runtime pinned at a version older than the library needs is merely a
- * preference of ours, and the design system's own build knows better.
- *
- * Both frame builders route through here so they cannot drift. Before issue
- * #276 they expressed host-wins two different ways (React filled only absent
- * keys, Vue spread peers underneath the baseline) and neither consulted
- * `locked` at all, so every host pin behaved as if it were locked. That made
- * `peers:` inert for exactly the packages it was added for — the comment on
- * the schema's `PeerZ` names "styled-components v6" as the motivating case.
- *
- * `alsoLocked` carries entries the frame injects that are not host peers but
- * are equally non-negotiable (React frames add `react-live`, the iframe's own
- * transpiler; Vue frames add the `vueVersion`-resolved runtime URLs).
+ * Builds a state frame's importmap by merging the host baseline with the DS's `peers:`.
+ * Locked host pins (singleton React/Vue runtimes, router context, Next shims) always win;
+ * non-locked host pins yield to DS `peers:`. `alsoLocked` adds frame-injected non-negotiables
+ * (`react-live`, `vueVersion` runtime), and `ownPeers` replaces host pins when a bundle ships its own.
  */
 export function buildFrameImportmapEntries(
   framework: 'react' | 'vue',
@@ -385,10 +257,8 @@ export function buildFrameImportmapEntries(
 }
 
 /**
- * Make every origin-relative importmap URL (`/vendor/...`, `/canvas-shims/...`)
- * absolute on `origin`. A srcdoc frame resolves importmap URLs against
- * `about:srcdoc` in WebKit, where an origin-relative one does not resolve
- * (issue #221).
+ * Makes origin-relative importmap URLs (`/vendor/...`, `/canvas-shims/...`)
+ * absolute on `origin` because WebKit srcdoc frames resolve against `about:srcdoc`.
  */
 export function absoluteImportmapUrls(
   imports: Record<string, string>,
@@ -402,17 +272,10 @@ export function absoluteImportmapUrls(
 }
 
 /**
- * Point the importmap at the packages a bundle provides itself.
- *
- * A bundle built with the design system's own bundler ships its own React
- * (see `bundlePeerUrls` in `backend/lib/bundlePeers.ts`). Those files replace
- * the host pins, locked ones included: the lock exists so a frame has exactly
- * one React, and the bundle's React is the one its components already use.
- *
- * A prefix key under a provided specifier, such as `react/`, goes too. Left
- * in place, any subpath the bundle does not provide would load a second
- * React. Host subpath files that stay, such as `react/jsx-dev-runtime`, import
- * `react` as a bare specifier, so they reach the bundle's React.
+ * Points the importmap at packages a bundle ships itself (e.g. its own React/Vue),
+ * replacing host pins including locked ones so the frame has a single runtime.
+ * Also deletes `${specifier}/` prefix keys so unlisted subpaths don't load a second
+ * runtime; remaining host subpath files import the bare specifier and reach the bundle's copy.
  */
 export function applyOwnPeers(
   imports: Record<string, string>,

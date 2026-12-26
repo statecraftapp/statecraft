@@ -1,11 +1,6 @@
 /**
  * Split an array into consecutive chunks of at most `size` items.
- *
- * Used to fan a large `getBytes` id list out across multiple Backend queries.
- * Each `yjsUpdates` row's `bytes` is <= ~1 MB (Backend per-document limit), so
- * a chunk of ~8 ids stays well under Backend's 16 MB per-query read budget.
- * A single all-at-once fetch on a heavily-edited project would otherwise throw
- * "Too many bytes read in a single function execution".
+ * Used to fan large `getBytes` ID lists across bounded backend queries.
  */
 export function chunk<T>(arr: readonly T[], size: number): T[][] {
   if (size <= 0) throw new Error('chunk size must be positive');
@@ -16,5 +11,5 @@ export function chunk<T>(arr: readonly T[], size: number): T[][] {
   return out;
 }
 
-/** Ids per `getBytes` call. ~8 * <=1 MB ≈ <=8 MB, safely under the 16 MB cap. */
+/** Update IDs fetched per `getBytes` call to keep each response bounded. */
 export const YJS_BYTES_CHUNK_SIZE = 8;

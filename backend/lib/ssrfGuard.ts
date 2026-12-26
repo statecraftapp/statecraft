@@ -1,36 +1,11 @@
-// SSRF guard for the Trace URL-capture path (issue #225).
+// Dependency-free SSRF guard shared by backend create-time checks and worker
+// fetch-time checks (DNS resolution and redirect hops are only catchable worker-side).
 //
-// The worker fetches an arbitrary user-supplied URL with a real headless
-// browser. Without a guard that is a server-side-request-forgery primitive:
-// a URL like `http://169.254.169.254/latest/meta-data/` (cloud metadata),
-// `http://localhost:6379` (in-cluster Redis), or a `10.x`/`192.168.x` host
-// would let the capture reach internal services from the worker's network
-// position.
-//
-// This module is intentionally dependency-free (no backend/, no node builtins)
-// so it can be imported from both the Backend mutation (create-time literal
-// check) and the journey-worker (fetch-time re-check, including every redirect
-// hop; DNS-rebinding and redirect-into-private are only catchable there).
-//
-// The create-time check is a fast-fail for obviously-bad input. It cannot
-// resolve DNS, so a hostname that resolves to a private IP still passes here
-// and is caught worker-side where the resolved address is known.
-
-// Which private addresses a deployment may reach depends on the path.
-//
-// Git hosts: private and loopback addresses are allowed by default in both
-// modes, so a local Gitea or a company GitLab works. The worker already runs
-// an imported repository's install scripts, so blocking the clone itself
-// protects little. A team server's operator can set
-// `STATECRAFT_BLOCK_PRIVATE_HOSTS=true` to block them again.
-//
-// Trace capture: private addresses are allowed only in Local mode
-// (`LOCAL_SINGLE_USER=1`), or on a team server whose operator sets
-// `STATECRAFT_ALLOW_PRIVATE_HOSTS=true`. `STATECRAFT_BLOCK_PRIVATE_HOSTS=true`
-// blocks them in every case.
-//
-// Cloud metadata and link-local addresses stay blocked on every path: nobody
-// needs to trace or clone from them, and they hand out cloud credentials.
+// Private/loopback policy:
+// - Git hosts: allowed by default (local Gitea / corporate GitLab) unless `STATECRAFT_BLOCK_PRIVATE_HOSTS=true`.
+// - Trace capture: allowed only when `LOCAL_SINGLE_USER=1` or `STATECRAFT_ALLOW_PRIVATE_HOSTS=true`
+//   (overridden by `STATECRAFT_BLOCK_PRIVATE_HOSTS=true`).
+// - Cloud metadata and link-local addresses are always blocked on every path.
 export interface SsrfOptions {
   allowPrivate?: boolean;
   /** Accept `ssh://` git hosts. Local mode only, where git uses the user's own SSH setup. */
@@ -77,10 +52,7 @@ export interface SsrfCheck {
   message?: string;
 }
 
-// Ports we refuse outright: the common internal-service footguns. The allow
-// path is http/https, which normally hit 80/443, so an explicit unusual port is
-// a strong SSRF signal. This is a denylist rather than an allowlist, so ordinary
-// non-standard-but-public ports (e.g. :8080 on a real site) still work.
+// Common internal-service ports refused outright (denylist so public non-standard ports like 8080 work).
 const BLOCKED_PORTS = new Set([
   22, 23, 25, 3306, 5432, 6379, 9200, 11211, 27017,
 ]);
@@ -125,18 +97,9 @@ export function checkUrlForSsrf(raw: string, opts: SsrfOptions = {}): SsrfCheck 
   return { ok: true };
 }
 
-// Guard for a user-supplied git host (issue #207: self-hosted GitLab / Gitea /
-// any git remote). Same threat as the Trace capture path above, different
-// input shape: here we hold a git host in any form `parseGitHost` reads, which
-// will become a clone URL handed to a `git` subprocess.
-//
-// Any port is allowed, and so is http, because self-hosted git servers often
-// use both. SSH hosts are allowed only with `allowSsh` (Local mode).
-//
-// Like its sibling this is a string check and cannot resolve DNS. A hostname
-// whose A record points somewhere private still passes here and must be caught
-// worker-side, where the resolved address is known. See
-// `services/journey-worker/src/repoIngest/git.ts`.
+// Guard for user-supplied git hosts (any port and http allowed for self-hosted
+// servers; SSH only with `allowSsh`). String-only check; resolved IPs are
+// re-checked worker-side in `services/journey-worker/src/repoIngest/git.ts`.
 export function checkGitHostForSsrf(rawHost: string, opts: SsrfOptions = {}): SsrfCheck {
   const trimmed = rawHost.trim().replace(/\/+$/, '');
   if (!trimmed) {
@@ -181,16 +144,9 @@ export function checkGitHostForSsrf(rawHost: string, opts: SsrfOptions = {}): Ss
 }
 
 /**
- * May Statecraft send an access token to this git host? Over https, yes. Over
- * http the token can be read on the way, so only to a loopback or private
- * address (`isPrivateHost`).
- *
- * This is a string check, so it can only refuse an http host that is a public
- * IP address, such as `http://203.0.113.5`. A name, such as
- * `http://git.corp:3000`, passes. Only the worker sends a token, and it refuses
- * an http host unless every address the name resolves to is private: for a
- * clone in `services/journey-worker/src/repoIngest/git.ts`, and for every
- * other request in `services/journey-worker/src/gitHostRequests/`.
+ * Tokens may be sent over https, or over http only to loopback/private addresses.
+ * String-only check (rejects public IP literals); hostnames over http are
+ * re-checked after DNS resolution in the worker before sending any token.
  */
 export function checkGitHostTokenTransport(rawHost: string): SsrfCheck {
   const parts = parseGitHost(rawHost);
@@ -227,10 +183,8 @@ export interface GitHostParts {
 const DEFAULT_PORT: Record<GitTransport, string> = { https: '443', http: '80', ssh: '22' };
 
 /**
- * Read a git host in any form a person might type or Statecraft might store:
- * `gitlab.com`, `git.corp:8443`, `https://gitlab.com/`, `http://localhost:3000`
- * or `ssh://git@github.com`. Returns null when it cannot be a host at all.
- * Callers still have to run `checkGitHostForSsrf`. This does not authorize.
+ * Parse a git host (`gitlab.com`, `git.corp:8443`, `http://localhost:3000`, `ssh://git@github.com`).
+ * Returns null if invalid; callers must still run `checkGitHostForSsrf`.
  */
 export function parseGitHost(rawHost: string): GitHostParts | null {
   const stripped = rawHost.trim().replace(/\/+$/, '');
@@ -290,15 +244,8 @@ function sshNumericHost(h: string): string | null | undefined {
   return bytes.join('.');
 }
 
-// Normalize a git host to the canonical form we store and compare on:
-//
-// - https: `host` or `host:port`, with no scheme and no `:443`
-// - http: `http://host` or `http://host:port`
-// - ssh: `ssh://user@host` or `ssh://user@host:port`
-//
-// Lowercased, with no trailing dot or slash. A plain hostname, the only form
-// older rows hold, is already canonical. Returns null when the input cannot be
-// a host at all.
+// Canonical stored form: `host[:port]` (https, no `:443`), `http://host[:port]`,
+// or `ssh://[user@]host[:port]`. Lowercased, no trailing dot/slash.
 export function normalizeGitHost(rawHost: string): string | null {
   const p = parseGitHost(rawHost);
   if (!p) return null;
@@ -348,14 +295,9 @@ export interface RepoAddress extends GitHostParts {
 export type RepoAddressResult = ({ ok: true } & RepoAddress) | (SsrfCheck & { ok: false });
 
 /**
- * Read a full repository address: `https://host/org/repo`, `http://host:3000/org/repo`,
- * `ssh://git@host/org/repo.git` or `git@host:org/repo.git`. SSH addresses need
- * `allowSsh`. The host goes through `checkGitHostForSsrf`, and the path must be
- * 2 or more segments of letters, digits, `.`, `_` and `-`.
- *
- * The daemon (`daemon/core/src/git_address.rs`) and the local editor server
- * (`scripts/local/lib/gitAddress.mjs`) carry copies of these rules. All 3 run
- * the cases in `daemon/core/src/git_address_cases.json`.
+ * Parse and SSRF-check a full repo URL (`https://`, `http://`, `ssh://`, or scp form).
+ * Parity copies live in `daemon/core/src/git_address.rs` and
+ * `scripts/local/lib/gitAddress.mjs`; all three run `daemon/core/src/git_address_cases.json`.
  */
 export function parseRepoAddress(raw: string, opts: SsrfOptions = {}): RepoAddressResult {
   const fail = (reason: NonNullable<SsrfCheck['reason']>, message: string): RepoAddressResult => ({
@@ -446,9 +388,7 @@ export function isPrivateHost(host: string): boolean {
   // normalized host never matches. Decode the embedded IPv4 and re-check.
   if (h.includes(':')) {
     const g = parseIpv6(h);
-    // A colon-bearing host we cannot parse is not a clean public target, so be
-    // conservative and treat it as private. We only ever want to capture a
-    // normal public site, never an exotic literal.
+    // Fail closed on unparseable IPv6 literals.
     if (!g) return true;
 
     const allZeroExceptLast = g.slice(0, 7).every((x) => x === 0);

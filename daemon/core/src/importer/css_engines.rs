@@ -1,38 +1,8 @@
-//! Registry of build-time CSS-in-JS engines the daemon knows how to wire
-//! into the scratch toolchain.
+//! Registry of CSS-in-JS engines wired into the scratch build toolchain.
 //!
-//! Modern design systems are increasingly built around a Vite/Babel/PostCSS
-//! plugin that extracts CSS at build time. `vanilla-extract` is the
-//! motivating case (Affine `packages/frontend/component` imports
-//! `.css.ts` files at module top level; without
-//! `@vanilla-extract/vite-plugin` in the scratch the bundle compiles but
-//! the canvas throws `Styles were unable to be assigned to a file` on
-//! first import, and `cssBytes` is silently `0`). The same shape applies
-//! to Linaria (now `@wyw-in-js/vite`), Pigment CSS, StyleX, Compiled,
-//! Macaron, and Panda CSS, so this module covers all seven with a single
-//! registry-driven plumbing path.
-//!
-//! Three integration shapes:
-//!   1. **Drop-in Vite plugin** (vanilla-extract, Linaria, Pigment CSS,
-//!      Macaron): one extra import + one entry in the `plugins:` array
-//!      of `vite.config.mjs`, plus matching `devDependencies` in the
-//!      scratch `package.json`.
-//!   2. **Babel-plugin-nested-in-react** (Compiled, partially StyleX):
-//!      the plugin lives inside `@vitejs/plugin-react`'s `babel.plugins`
-//!      array rather than at the top level. The bundler conditionally
-//!      rewrites the `react()` call's signature when `react_babel_plugins`
-//!      is non-empty.
-//!   3. **Codegen + PostCSS** (Panda): a `panda codegen` subprocess
-//!      runs before `vite build` to generate the `styled-system/`
-//!      directory the user's source imports from, plus a PostCSS plugin
-//!      goes into `postcss.config.js`. Requires an explicit
-//!      `panda.config.*` path on the sidecar, following the same "ask,
-//!      don't detect" principle that drove the Tailwind v3 config rewrite.
-//!
-//! The runtime never reads this module; it only feeds the daemon's
-//! bundle-build path. Engine selection lives in the manifest's `cssEngine`
-//! field in `statecraft.yaml` (edit + save to change it); the bundler
-//! resolves that string against this registry on every build.
+//! Selected via `cssEngine` in `statecraft.yaml` and resolved by the bundler per build.
+//! Shapes: drop-in Vite plugin (`vanilla-extract`, Linaria/WyW, Pigment, Macaron),
+//! React Babel plugin (`Compiled`, `StyleX`), or pre-build codegen + PostCSS (`Panda`).
 
 use std::path::Path;
 
@@ -127,24 +97,12 @@ pub struct CssEngineSpec {
     /// `import` / `require`. Combined with the Tailwind v3 PostCSS
     /// plugin block when both are active.
     pub postcss_plugins: &'static [&'static str],
-    /// Side-effect imports the scratch bundle entry has to prepend for
-    /// this engine's CSS to land in the published bundle. Each entry
-    /// is a raw module specifier the daemon emits as
-    /// `import '<entry>';` at the top of `bundle-entry.tsx`. For
-    /// engines whose Vite plugin emits a virtual CSS module that the
-    /// user is responsible for importing (StyleX → `virtual:stylex.css`,
-    /// Windi → `virtual:windi.css`), this is non-empty and fixed.
-    /// For self-discovery plugins (vanilla-extract, linaria/wyw,
-    /// pigment, macaron, astroturf) and runtime CSS-in-JS (Emotion,
-    /// styled-components, Stitches, Goober, JSS, Theme UI, Fela,
-    /// Compiled), this is empty, because those engines either crawl the
-    /// component tree on their own or inject styles at render time.
-    /// For Panda the path is user-defined (`@layer` directives live
-    /// wherever the user puts their CSS), so the default stays empty
-    /// here and the CLI prompts the user to declare the path explicitly
-    /// via `cssEngineImports`, which the bundler appends to this list
-    /// at synthesis time (see
-    /// `crate::importer::bundler::synthesise_local_entry`).
+    /// Raw side-effect import specifiers prepended to `bundle-entry.tsx`
+    /// (`import '<entry>';`). Non-empty for plugins that expose a fixed virtual
+    /// CSS module (StyleX → `virtual:stylex.css`, Windi → `virtual:windi.css`);
+    /// empty for self-discovery plugins, runtime engines, and Panda (whose CSS
+    /// path is user-supplied via `cssEngineImports` and appended at synthesis
+    /// time in `crate::importer::bundler::synthesise_local_entry`).
     pub entry_imports: &'static [&'static str],
     /// When `true`, this engine injects styles at render time via a
     /// runtime library, with no build-time CSS extraction. A 0 KB CSS
@@ -167,19 +125,10 @@ pub struct CssEngineSpec {
     /// supports. The bundler hard-errors on mismatch (see
     /// `FrameworkScope::permits`).
     pub framework: FrameworkScope,
-    /// Packages that have to be installed in `<install_cwd>/node_modules/`
-    /// (the user's own repo rather than the scratch) for the engine's
-    /// build pipeline to function. Verified after install and before the
-    /// vite build; a missing peer aborts with a clean
-    /// "your demo's install didn't put X in node_modules" error.
-    ///
-    /// Use this for packages whose lookup is anchored at `install_cwd`
-    /// rather than the scratch, typically because the engine's plugin
-    /// invokes babel/eval with a `filename` at the demo root, so
-    /// node's preset/plugin/require resolution walks up from there.
-    /// List only the transitives that extracted or eval'd code
-    /// `require()`s directly, not the whole tree.
-    /// Currently only Macaron has a non-empty list.
+    /// Packages required in `<install_cwd>/node_modules/` (not the scratch)
+    /// when an engine's plugin anchors babel/require resolution at the demo
+    /// root (currently Macaron only). Verified pre-build; list only direct
+    /// transitives.
     pub host_peer_deps: &'static [&'static str],
 }
 
@@ -187,14 +136,8 @@ const VANILLA_EXTRACT: CssEngineSpec = CssEngineSpec {
     id: "vanilla-extract",
     display: "vanilla-extract",
     npm_devdeps: &[
-        // v5.x bump (was ^4.0.18): v4 pulled @vanilla-extract/compiler@0.1.3
-        // which mishandles outside-root `/@fs/<abs>` URLs by re-joining
-        // them with viteRoot (issue #43 — only manifests on Linux where
-        // /tmp/scratch and /home/runner/work/<repo> are disjoint
-        // subtrees). v5 pulls @vanilla-extract/compiler@^0.7.0, which
-        // split out as a separate package and rewrote the module-ID
-        // computation. Vite peer range is `^5.0.0 || ^6.0.0 || ^7.0.0
-        // || ^8.0.0`, compatible with our scratch's `vite ^5.4.10`.
+        // v5+ pulls `@vanilla-extract/compiler@^0.7.0`, avoiding v4's bug that
+        // re-joined outside-root `/@fs/<abs>` URLs with `viteRoot` on Linux.
         ("@vanilla-extract/vite-plugin", "^5.2.2"),
         ("@vanilla-extract/css", "^1.15.5"),
     ],
@@ -392,19 +335,10 @@ const KUMA_UI: CssEngineSpec = CssEngineSpec {
     host_peer_deps: &[],
 };
 
-// Runtime CSS-in-JS engines. These don't need a Vite plugin, Babel
-// plugin, codegen step, or entry import, because the engine's runtime
-// library injects `<style>` tags at render time. The registry entry
-// exists so the user can declare `cssEngine: emotion` (etc.) in their
-// YAML and have the validator accept it, the CLI's import picker list
-// it, and `_status.md` report "runtime CSS-in-JS, 0 KB bundle is
-// expected" instead of the "Heads up: bundle has 0 KB CSS" warning.
-//
-// npm_devdeps stays empty for these. The user's repo carries the
-// runtime library as a regular dep and the Statecraft bundle
-// externalizes it (the canvas resolves it via importmap at render
-// time). Adding them to scratch devDeps would be wasteful and could
-// conflict with the user's pinned version.
+// Runtime CSS-in-JS engines inject `<style>` tags at render time, so they need no
+// Vite/Babel plugin or scratch devDeps (the repo supplies the runtime and the bundle
+// externalizes it via importmap). Registry entries exist for YAML validation, CLI
+// selection, and suppressing the 0 KB CSS warning.
 
 const EMOTION: CssEngineSpec = CssEngineSpec {
     id: "emotion",
@@ -470,18 +404,9 @@ const GOOBER: CssEngineSpec = CssEngineSpec {
     host_peer_deps: &[],
 };
 
-/// Khan Academy's own CSS-in-JS runtime, and what every Khan front end is
-/// built on — `wonder-blocks` is a well-maintained public design system that
-/// uses nothing else. Aphrodite buffers rules and flushes them into
-/// `document.head` at render, so a 0 KB `bundle.css` is the correct output.
-///
-/// Measured in the Play viewer on 2026-09-08 rather than assumed: the parent
-/// document carries **0** `<style data-aphrodite>` tags, the `about:srcdoc`
-/// frame carries **1**, holding 74,031 bytes of generated CSS across 88 nodes.
-/// The engine works correctly in the frame realm; the only defect was that we
-/// had no way to say so, and the manifest carried a 20-line comment explaining
-/// why to ignore `css_empty`. Naming one of the other runtime engines instead
-/// would have silenced a real signal under a false label.
+/// Aphrodite runtime CSS-in-JS (e.g. Khan Academy's `wonder-blocks`).
+/// Flushes `<style data-aphrodite>` into `document.head` at render, so a
+/// 0 KB `bundle.css` is expected.
 const APHRODITE: CssEngineSpec = CssEngineSpec {
     id: "aphrodite",
     display: "Aphrodite",

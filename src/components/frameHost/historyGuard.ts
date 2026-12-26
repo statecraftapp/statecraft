@@ -1,35 +1,13 @@
 /**
- * Let a design system's own router survive being loaded in a state frame.
+ * Swallows `SecurityError` from `history.pushState` / `history.replaceState`
+ * inside `about:srcdoc` state frames.
  *
- * Every state frame is an `about:srcdoc` document, and `history.pushState` /
- * `history.replaceState` throw `SecurityError` there for ANY page — the
- * document's URL is `about:srcdoc`, which can never be same-origin with the
- * state object's URL. That is a property of our render environment, not of any
- * one library: `createWebHistory` / `createWebHashHistory` (vue-router),
- * `createBrowserHistory` / `createHashHistory` (React Router), and every
- * router built on the History API call one of the two while being constructed.
- *
- * Issue #257: a brownfield app routinely builds its router in a MODULE BODY
- * (`src/router/index.ts` doing `createRouter({ history: createWebHashHistory() })`),
- * and a bundle evaluates its whole module graph on import. So the throw lands
- * at bundle LOAD, before a single component renders, and takes the entire
- * design system down with it — reached transitively through a store barrel, so
- * excluding the components that look guilty does not clear it.
- * `youlaitech/vue3-element-admin` is the worked example.
- *
- * Swallowing is safe here because Statecraft navigates by its own transitions,
- * never by frame history: nothing in a frame reads back what a router wrote to
- * the URL. Only `SecurityError` is swallowed — anything else the browser
- * objects to is a real bug and still throws.
- *
- * The principled alternative is to stop serving frames from `about:srcdoc` and
- * give them a real same-origin URL, which would also retire the WebKit
- * module-base workarounds in `buildVueFrameSrcdoc` / `buildReactFrameSrcdoc`.
- * That is a much larger change across every frame host, Play and previews.
- *
- * Injected inside <head>, before the bundle is imported. Both the React
- * (`buildFrameSrcdoc`) and Vue (`buildVueFrameSrcdoc`) builders embed it
- * verbatim — it patches a browser global, so it is framework-agnostic.
+ * Routers built on the History API (vue-router, React Router, etc.) often run
+ * at module-load time and throw `SecurityError` because `about:srcdoc` cannot
+ * be same-origin with any target URL. Statecraft navigates via transitions
+ * rather than frame history, so swallowing `SecurityError` is safe; other
+ * errors still throw. Injected in `<head>` before bundle import for both React
+ * (`buildFrameSrcdoc`) and Vue (`buildVueFrameSrcdoc`).
  */
 export const HISTORY_SECURITY_ERROR_GUARD = `<script>(() => {
     const h = window.history;

@@ -8,16 +8,8 @@ import { runWasCancelled } from './lib/runCancel';
 import type { Doc, Id } from './_generated/dataModel';
 import type { QueryCtx } from './_generated/server';
 
-// -----------------------------------------------------------------------------
-// Workspace Activity feed — one aggregation query that unifies every agent run
-// (journey imports + design-system imports + traces inbound, proposals +
-// exports outbound) into a single time-ordered list. Each run table carries
-// `workspaceId` + a `by_workspace` index, `userId`, `status`, and `createdAt`,
-// so this reads the newest N from each and merges them; no schema change.
-//
-// v1 takes ~50 from each index and slices the merged list. A `createdAt` cursor
-// covers "load more" later with no new index. See issue #230.
-// -----------------------------------------------------------------------------
+// Workspace Activity feed: queries the newest N rows per run kind and merges
+// them into a single time-ordered list.
 
 export type ActivityKind =
   | 'journey-import'
@@ -116,15 +108,7 @@ function captureLabel(capture: RunOf<'trace'>['capture']): string {
   }
 }
 
-/**
- * The eyebrow's provider word. Issue #207: three call sites tested
- * `kind === 'folder' ? 'Folder' : 'GitHub'`, or `kind === 'github' ? 'GitHub' :
- * 'Local'`, which labelled every GitLab import "Local". The feed exists to say
- * where a run's code came from, so that mislabelling defeated its purpose.
- *
- * Named after the host rather than the arm, because the host is what a reader
- * is trying to identify.
- */
+// Display provider label for the eyebrow, using the host name for generic git sources.
 function providerLabel(source: {
   kind: 'github' | 'git' | 'folder' | 'local';
   host?: string;
@@ -143,8 +127,7 @@ function providerLabel(source: {
 
 function repoLabel(repo?: string | null, path?: string | null, repoPath?: string | null): string {
   if (repo) return repo;
-  // The `git` arm carries `repoPath` instead of `repo`. Without this a GitLab
-  // run's title fell through to the literal string "repo".
+  // Generic `git` sources carry `repoPath` instead of `repo`.
   if (repoPath) return repoPath;
   if (path) {
     const parts = path.replace(/\/+$/, '').split('/');
@@ -228,8 +211,6 @@ function normalizeJourney(
 function normalizeDsImport(
   run: RunOf<'dsImport'>,
 ): Omit<ActivityItem, 'id' | 'createdAt' | 'authorName' | 'authorEmail' | 'authorImageUrl'> {
-  // The eyebrow hardcoded "· GitHub", so a local-folder import was filed in the
-  // feed as a GitHub one, and after issue #207 so was a GitLab one.
   const isFolder = run.repoSource.kind === 'folder';
   const repo = isFolder
     ? (run.repoSource.label ?? 'a local folder')
@@ -246,31 +227,23 @@ function normalizeDsImport(
   let statusLabel: string;
   let cta: string;
   switch (run.status) {
-    // `idle` is three outcomes wearing one status — see
-    // backend/lib/dsImportPublish.ts. Reading `status` alone put a primary
-    // "Review & publish" button on cancelled and non-rendering runs, promising
-    // an action the run route (correctly) doesn't offer.
+    // `idle` covers cancelled, render-check-failed, and awaiting-review states;
+    // see `backend/lib/dsImportPublish.ts`.
     case 'idle':
       if (run.currentPhase === 'cancelled') {
         bucket = 'cancelled';
         statusLabel = 'Cancelled';
         cta = '';
       } else if (run.currentPhase === 'render_check_failed') {
-        // Built, but nothing renders. The backstop staged nothing on purpose,
-        // so the run route marks the review phase failed too.
         bucket = 'failed';
         statusLabel = "Doesn't render";
         cta = 'See what happened →';
       } else if (isDsImportAwaitingReview(run)) {
-        // Build succeeded and a manifest is staged: the next move is the user's.
         bucket = 'awaiting';
         statusLabel = 'Waiting on you';
         cta = 'Review & publish';
       } else {
-        // Idle with nothing staged. The give-up branch now ends such runs as
-        // `failed` instead, so this covers legacy rows only. They ended the
-        // same way, so they read as failed, matching the run route
-        // (`phasesForDsRun`), and are never offered a publish.
+        // Legacy idle rows with nothing staged; treat as failed so publish isn't offered.
         bucket = 'failed';
         statusLabel = 'Failed';
         cta = 'See what happened →';
@@ -315,16 +288,8 @@ function normalizeDsImport(
   };
 }
 
-/**
- * Import from Figma.
- *
- * The eyebrow carries the run's scope where the other inbound kinds carry a
- * provider. The provider is Figma in every case, so "· Figma" would be
- * redundant. (`normalizeExport` already ships provider-less eyebrows.)
- *
- * The frame count and file name both live on the run row, so this needs no
- * project lookup, and the title never falls back to the project's name.
- */
+// Eyebrow shows scope rather than a redundant Figma provider; file name and
+// frame count live on the run row, so no project lookup is needed.
 function normalizeFigmaImport(
   run: RunOf<'figmaImport'>,
 ): Omit<ActivityItem, 'id' | 'createdAt' | 'authorName' | 'authorEmail' | 'authorImageUrl'> {
@@ -463,16 +428,11 @@ function normalizeTrace(
   };
 }
 
-/**
- * Component editing's inline half (issue #164). Inbound: it reads a component's
- * real source and produces frames, exactly like the other `direction: 'in'`
- * families.
- */
+// Inbound component edit: reads a component's source and produces variant frames.
 function normalizeComponentImport(
   run: RunOf<'componentImport'>,
 ): Omit<ActivityItem, 'id' | 'createdAt' | 'authorName' | 'authorEmail' | 'authorImageUrl'> {
-  // Folder-served systems (issue #244) carry no repo, only a display label,
-  // deliberately, since the path never leaves the user's machine.
+  // Folder-served systems store only a display label, never the local path.
   const source =
     run.repoSource.kind === 'folder'
       ? (run.repoSource.label ?? 'a local folder')
@@ -523,15 +483,9 @@ function normalizeComponentImport(
   };
 }
 
-/**
- * The preview build (issue #164, decision 6).
- *
- * The direction is 'internal'. It writes into a real copy of the repo, but that
- * copy is scratch, and nothing reaches the user's repo, their GitHub, or any
- * third party. Filing it as outbound put a run that produces a Statecraft-only
- * artifact under the Activity feed's "Exports" tab, alongside pull requests and
- * published issues. Internal rows show under "All" and neither directional tab.
- */
+// `direction: 'internal'` because preview builds only produce a Statecraft-only
+// bundle from a scratch copy and never write to the user's repo or third parties.
+// Shown under "All" only, not under Imports or Exports.
 function normalizePreviewBuild(
   run: RunOf<'previewBuild'>,
 ): Omit<ActivityItem, 'id' | 'createdAt' | 'authorName' | 'authorEmail' | 'authorImageUrl'> {
@@ -610,8 +564,7 @@ function proposalDestination(run: RunOf<'proposal'>): {
     case 'github-issue':
     default:
       return {
-        // The kind's wire name is historical. Since issue #207 it means "the
-        // repo's own issue tracker", which may be GitLab's.
+        // Wire name is historical; targets the repo's own issue tracker (GitHub or GitLab).
         label: `${providerLabel(run.repoSource)} issue`,
         targetLine: `→ ${repoLabel(run.repoSource.repo, null, run.repoSource.repoPath)}${
           run.issueNumber ? ` · #${run.issueNumber}` : ''
@@ -628,9 +581,7 @@ function normalizeProposal(
   project: Doc<'projects'> | null,
 ): Omit<ActivityItem, 'id' | 'createdAt' | 'authorName' | 'authorEmail' | 'authorImageUrl'> {
   const dest = proposalDestination(run);
-  // Same collective-handoff gap as normalizeExport: a queued run has no
-  // planTitle yet and a component handoff has no source project, so this fell
-  // through to the repo name.
+  // Collective component handoffs have no sourceProjectId and queued runs have no planTitle yet.
   const cc = run.coveredComponents;
   const title =
     run.planTitle ??
@@ -692,9 +643,7 @@ function normalizeExport(
   const written = run.writtenFiles?.length ?? 0;
   const cc = run.coveredComponents;
 
-  // A collective component handoff (#164) has no source project, so falling
-  // back to the repo name told you nothing about what was in the run. Title it
-  // by what it covered instead, the way normalizePreviewBuild does.
+  // Collective component handoffs have no source project; title by component count.
   const title =
     project?.name ??
     (cc?.length ? `${cc.length} component${cc.length === 1 ? '' : 's'}` : target);
@@ -733,9 +682,6 @@ function normalizeExport(
         cta = 'Retry ↻';
       }
       break;
-    // Export shares the feed's cancel vocabulary: the cancel is still in flight
-    // until the worker acknowledges it. It used to call `cancel_requested`
-    // "Cancelled" outright.
     case 'cancel_requested':
       bucket = 'cancelled';
       ({ statusLabel, cta } = cancelRequestedFields(run.updatedAt));

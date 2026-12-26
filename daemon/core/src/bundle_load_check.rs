@@ -1,65 +1,12 @@
-//! "Can the bundle we just built actually evaluate?" — Rust side.
+//! Post-build static check verifying that an emitted design-system bundle can
+//! evaluate in the browser (`bundle_load_check.mjs`, embedded via `include_str!`).
 //!
-//! Issue #275. `vuetifyjs/vuetify` built green, published, reported OK in
-//! `_status.md`, and every frame on the canvas was blank. The only signal was
-//! `__VUETIFY_VERSION__ is not defined` in a browser console: a module-scope
-//! read of a build-time constant our generated Vite config never replaced,
-//! because the manifest declared no `defines:`. The repo's own dev server fails
-//! identically without it, so the omission was the author's; the defect was
-//! that nothing told them.
-//!
-//! A parser that catches exactly this already existed
-//! (`services/journey-worker/src/dsImport/freeIdentifiers.ts`) but ran only
-//! under the DS-import agent. The path a real user takes ran
-//! `BUILD_TIME_SENTINEL_GLOBALS`, an eight-name lexical scan, and
-//! `__VUETIFY_VERSION__` was not one of the eight. The strict check was gated
-//! on an agent being present, and an agent is who least needs it.
-//!
-//! So the same TypeScript is built into `bundle_load_check.mjs`
-//! (`npm run build:bundle-load-check`), `include_str!`-ed here, and spawned
-//! after every successful live build. Both paths now run one parser, so they
-//! cannot give two answers; that divergence was the underlying bug.
-//!
-//! It answers two questions, because the sweep that found Vuetify found the
-//! same symptom from a second cause. `nuxt-ui-dashboard` wrote
-//! `import { useState } from 'vue'` (its `#imports` shim opens
-//! `export * from 'vue'`, which silently promises every name asked of it), and
-//! the browser refuses the whole module: 'vue' does not provide an export
-//! named 'useState'. The build was green and the bundle was dead, with no
-//! signal in between.
-//!
-//! ## Tiers
-//!
-//! Not every undefined name is fatal, and treating them alike would refuse
-//! design systems that work. Measured across the 35 emitted bundles on disk,
-//! six report free identifiers and all six build and render, because in all
-//! six every reference is inside a function body, in a branch that is never
-//! taken, or on a name the bundle plants on the global object itself.
-//!
-//! - **Fatal** — the reference is unconditionally evaluated at module scope, in
-//!   a chunk reachable from the entry by static import. It throws before a
-//!   component exists. Likewise a named import of a pinned peer that the peer
-//!   does not export. The build is refused.
-//!   A static import of a Node built-in module (`node:http`, `fs`) in that
-//!   closure is fatal too: a browser cannot load one, although Node, where
-//!   `project check` renders, can. An `import()` of a built-in is allowed,
-//!   because it runs only when the code calls it.
-//!   A static import of a bare package that nothing gives the frame is fatal
-//!   for the same reason. A package is given when it is a declared peer, in
-//!   the frame's import map, or a file under the bundle's `peers/` folder.
-//! - **Warn** — the same, but only reachable through a dynamic `import()`. It
-//!   throws when that route is opened, which may be never.
-//! - **Neither** — a free name inside a function body. Reported in the build
-//!   log and nowhere else. The agent path has a runtime probe
-//!   (`applyRuntimeProbe`) that clears these; this path structurally cannot, so
-//!   we stay quiet rather than ship the noise. On the corpus that costs
-//!   nothing: six bundles fire, zero are broken.
-//!
-//! Mirrors [`crate::state_validator`]'s shape: the same `Outcome` split and the
-//! same content-addressed tmp-bundle spill (now shared, in
-//! [`crate::embedded_node`]). It differs in two ways: a longer deadline,
-//! because this parses a whole chunk graph rather than one state, and a pure
-//! [`classify`] so the tier logic is testable without spawning anything.
+//! Classification tiers ([`classify`]):
+//! - Fatal (build rejected): module-scope undefined globals in statically reachable
+//!   chunks, missing named exports on a pinned peer, static Node built-in imports,
+//!   or unprovided bare package imports.
+//! - Warn: the same issues when only reachable via dynamic `import()`.
+//! - Log-only: free identifiers inside function bodies.
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -74,16 +21,10 @@ use tokio::time::timeout;
 use crate::importer::{BuildWarning, ImportError};
 
 /// The Node bundle, produced by `npm run build:bundle-load-check`.
-/// If this fails to resolve at `cargo build` time, you haven't built it yet:
-/// run the npm command in the repo root and retry.
 const BUNDLE_LOAD_CHECK_BUNDLE: &str =
     include_str!("bundle_load_check_embedded/bundle_load_check.mjs");
 
-/// How long we wait for `node` before giving up.
-///
-/// Measured worst case in the corpus is `vue3-element-admin`: 135 chunks and
-/// ~17 MB, parsed and walked in 3.2 s. 30 s is ten times that, against a build
-/// measured in minutes.
+/// Upper bound on waiting for the embedded `node` check process.
 const BUNDLE_LOAD_CHECK_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// How many findings a message lists before it says "and N more".
@@ -234,25 +175,12 @@ pub enum Outcome {
     InfraError { reason: String },
 }
 
-/// Run the check against an emitted bundle.
+/// Run the static load check against an emitted bundle (`dist/bundle.js`) and its chunk graph.
 ///
-/// `entry_js` is the built `dist/bundle.js`; the scan follows its chunk graph,
-/// so a code-split design system is covered too. The lexical scan this replaces
-/// never was, because it only ever saw the entry's bytes. `define_keys` are
-/// the manifest's `defines:` keys, already substituted by the build and
-/// therefore forgiven.
-///
-/// `overridden_specifiers` are the manifest's `peers:` specifiers. The
-/// missing-export half of the check is skipped for those, because the export
-/// table it consults (`src/adapters/peerExports.json`) describes the URL the
-/// host pins — which is precisely the URL a `peers:` entry says not to use.
-/// Same rule as an unrecorded specifier, and the same reason: it is not our
-/// URL, so we do not know what it exports.
-///
-/// `framework` chooses the frame's import map, which decides which bare
-/// imports a frame can resolve. `vue_version` is the manifest's `vueVersion:`:
-/// the Vue frame has no runtime for a version Statecraft does not ship, unless
-/// the bundle brings its own `vue`.
+/// - `define_keys`: manifest `defines:` keys (already substituted, so forgiven).
+/// - `overridden_specifiers`: manifest `peers:` specifiers (skipped for missing-export checks
+///   since `peerExports.json` only describes host-pinned peer URLs).
+/// - `framework` / `vue_version`: selects the frame's import map for bare-specifier resolution.
 pub async fn check_bundle(
     entry_js: &Path,
     define_keys: &[String],
@@ -288,12 +216,8 @@ async fn run_check(
     }))
     .context("building bundle-load-check stdin envelope")?;
 
-    // Bare `node`, deliberately not `node_manager::build_command`. That routes
-    // through the repo's pinned Node version, which is right for running the
-    // repo's own toolchain and wrong here: this bundle is ours, built for
-    // node18, and a repo pinning something older would break our check rather
-    // than its own build. `probe_node_version` has already succeeded by the
-    // time a build reaches this point.
+    // Bare `node`, not `node_manager::build_command`: this embedded script targets
+    // Node 18+, and a repo's older pinned Node should not break our own check.
     let mut cmd = Command::new("node");
     cmd.arg(&bundle_path)
         .arg("--stdin-json")
@@ -340,14 +264,8 @@ async fn run_check(
         .with_context(|| format!("parsing bundle-load-check output: {}", stdout.trim()))
 }
 
-/// Does this name look like a build-time constant a toolchain would `define`?
-///
-/// Used to choose wording, never to decide policy. `__VUETIFY_VERSION__` and
-/// `ElMessage` are equally fatal when read at module scope; they just have
-/// different fixes, and a message that offers a `defines:` block for
-/// `ElMessage` misleads. `BUILD_TIME_SENTINEL_GLOBALS` gated the check itself
-/// on name shape, one abstraction level up, and that is why Vuetify shipped
-/// broken.
+/// Whether `name` looks like a `__BUILD_TIME_CONSTANT__` (used only to tailor
+/// suggestion wording, never to gate severity).
 fn looks_like_build_time_constant(name: &str) -> bool {
     let inner = match name.strip_prefix("__").and_then(|n| n.strip_suffix("__")) {
         Some(i) if !i.is_empty() => i,
@@ -369,9 +287,7 @@ fn join_names(names: &[String]) -> String {
 }
 
 /// Turn a report into either the build-stopping error or a set of warnings.
-///
-/// Pure: the caller does the I/O, this decides. The split lets the tier rules
-/// be tested without a `node` on the machine.
+/// Pure so tier rules can be unit-tested without `node`.
 pub fn classify(
     report: &BundleLoadReport,
     build_log: &Path,
@@ -472,13 +388,8 @@ pub fn classify(
     Ok(warnings)
 }
 
-/// Name the source file of each Node built-in import the check could trace
-/// only to a built file. The build driver writes `node-imports.json` to the
-/// scratch folder while it builds with Vite, Rollup or tsdown: the repo file
-/// that imports each built-in, keyed without the `node:` prefix. Live builds
-/// make no source map, so a bare `import "node:http"` hoisted above every
-/// module's code is otherwise named only as `bundle.js`. A missing or
-/// unreadable file changes nothing.
+/// Enrich Node built-in imports with repo source files from `scratch/node-imports.json`
+/// (written by the build driver, keyed without `node:`), since live builds emit no source maps.
 pub fn fill_node_import_sources(report: &mut BundleLoadReport, scratch: &Path) {
     let Ok(text) = std::fs::read_to_string(scratch.join("node-imports.json")) else {
         return;
@@ -532,8 +443,7 @@ fn capitalise_first(text: String) -> String {
     }
 }
 
-/// The check could not run. This never fails a build, but it is never silent
-/// either: an unreported no-op is what issue #275 cost.
+/// Warning emitted when the load check could not run (never silent, never fails the build).
 pub fn scan_unavailable_warning(reason: &str) -> BuildWarning {
     BuildWarning::new(
         "bundle_load_check_skipped",

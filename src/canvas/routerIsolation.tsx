@@ -1,44 +1,15 @@
 /**
- * Routing-isolation wrapper for the canvas.
+ * Mounts inert routing providers (`MemoryRouter`, in-memory wouter `<Router>`)
+ * so DS components calling router hooks render without navigating the host.
  *
- * Design-system components frequently call into a routing library at render
- * time (`react-router-dom`'s `<Link>`, `wouter`'s `<Link>`, …). Those
- * primitives call `useContext(NavigationContext)` and crash when no
- * provider is mounted above them. A DS component must never navigate the
- * host editor, but it does need to render, so the canvas mounts a no-op
- * provider per routing library: a `MemoryRouter` for react-router, an
- * in-memory `<Router>` for wouter, and so on.
+ * Context sharing requires editor and DS bundle to resolve to the same module
+ * instance via the page importmap (`/vendor/`), daemon
+ * `REACT_IDENTITY_EXTERNALS`, and `vite.config.ts` `REACT_URL_MAP`.
  *
- * For a wrapper's provider context to reach the DS bundle's consumer
- * components, both sides must resolve the routing package to the same
- * module instance. We get that by:
- *   1. Pinning the package in the page's `<script type="importmap">`
- *      (`index.html` / `canvas.html`, from `pageImportmapEntries` in
- *      vite.vendor-modules.ts) so bare imports resolve to the pinned copy
- *      served under /vendor/.
- *   2. Adding the same specifier to the daemon's `REACT_IDENTITY_EXTERNALS`
- *      so live-built bundles emit a bare `import "<pkg>"` instead of inlining
- *      a private copy.
- *   3. Externalising it in `vite.config.ts`'s `REACT_URL_MAP` so the editor's
- *      own static imports land at the same /vendor/ URL, giving one browser
- *      module cache entry and one context instance.
- *
- * The `@tanstack/react-router` case is more delicate because the editor
- * chrome uses it locally (via Vite bundling). The importmap + daemon
- * baseline still help DS bundles externalise it cleanly, but we do not ship
- * a `<RouterProvider>` wrapper here, because a wrapper using the
- * editor-bundled tanstack would not share module identity with the DS
- * bundle's tanstack from /vendor/. Tanstack-using DSes either declare their
- * provider via the DS YAML `providers:` list or via a `frame` component on
- * the bundle.
- *
- * Next.js (`next/link`, `next/navigation`, `next/router`) is handled
- * differently. Next exposes no provider that a Storybook-style wrapper
- * could mount, so the canvas redirects the bare specifiers to inert shim
- * modules hosted at `public/canvas-shims/next-*.js`. The
- * importmap entries in `index.html` / `canvas.html` point at those
- * shims, so a DS bundle that imports `next/link` etc. lands in our
- * stand-in instead of crashing. No wrapper needed at this level.
+ * `@tanstack/react-router` is not wrapped here because the editor bundles its
+ * own copy (DSes supply a provider via YAML `providers:` or a `frame`
+ * component). Next.js (`next/link`, `next/navigation`, `next/router`) is
+ * redirected to inert shims at `public/canvas-shims/next-*.js` via the importmap.
  */
 import * as React from 'react';
 import { MemoryRouter } from 'react-router-dom';

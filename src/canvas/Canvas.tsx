@@ -1,9 +1,6 @@
-// Canvas-bundle copy of `src/components/Canvas.tsx`. Imports rewired to
-// canvas-side contexts and canvas-bundle sibling components. The Code +
-// Layers editors were lifted editor-side into floating dock windows
-// (issue #154), and the Undo/Redo + Add-state/comment/sticky action bars
-// were folded into the editor-side bottom-center PanelDock — so no floating
-// action chrome renders inside the canvas iframe any more.
+// Isolated canvas-origin surface. Floating chrome (Code/Layers windows,
+// Undo/Redo, and the PanelDock) renders editor-side and talks to this surface
+// over the MessageChannel bridge.
 import React, { useRef, useState, useEffect, useMemo, useCallback } from 'react';
 import { shallowEqual, useProject, useProjectSelector } from './contexts/CanvasProjectContext';
 import { useDesignSystem } from './contexts/CanvasDesignSystemContext';
@@ -87,8 +84,7 @@ interface CanvasProps {
     onZoomOutReady?: (fn: () => void) => void;
     onCenterOnFrameReady?: (fn: (frameId: string, targetScale?: number) => void) => void;
     /** Element-level sibling of onCenterOnFrameReady. Handles `scroll-to-element`
-     *  from the editor, which can't resolve an element inside the frame iframes
-     *  itself (issue #242). */
+     *  from the editor, which can't resolve an element inside frame iframes. */
     onCenterOnElementReady?: (fn: (stateId: string, pid: string, targetScale?: number) => void) => void;
     /** Fired when every state-frame iframe has reported ready. Used by the
      *  parent App.tsx to drop its CanvasLoadingOverlay once the canvas has
@@ -120,16 +116,10 @@ const FRAME_HEIGHT_OPTIONS: FrameSizePreset[] = [
 ];
 
 /**
- * A state frame on the canvas. Thin chrome wrapper around <FrameBody />:
- * header (name + W/H selectors), canvas-container div with state-driven
- * width/height/outline, and the eight Figma-style resize handles. All
- * interactive behavior (iframe, drag, selection, inline edit, comments) lives
- * inside FrameBody and is shared with FloatingCanvasElement.
- *
- * Resize is driven from the Canvas level (see `beginFrameResize`): the handles
- * here only emit pointer-downs upward, because a NW/N/W drag — and Alt-from-
- * centre on any handle — moves the frame's x/y, which lives on the wrapper
- * outside this component. `resizeOverride` feeds the live width/height back in.
+ * Thin chrome wrapper around `<FrameBody />` (header, container outline, and
+ * resize handles). Resize is driven at the Canvas level (`beginFrameResize`)
+ * because NW/N/W and Alt-center drags also move the wrapper's x/y; live
+ * dimensions flow back via `resizeOverride`.
  */
 const StateFrame: React.FC<{
     state: State,
@@ -206,14 +196,9 @@ const StateFrame: React.FC<{
         setEditingName(false);
     };
 
-    // Auto-fit unsized frames to their rendered content height (#190). A state
-    // born without an explicit `height` (dropped via the sync folder, minted by
-    // an agent) used to render at the hard 600 default and clip everything
-    // below the fold. We measure the iframe's `#frame-root` scrollHeight — which
-    // reports the full content extent even though the artboard clamps it with
-    // `overflow: hidden` — and grow the frame to it. This mirrors the proven
-    // measure-then-persist pattern in `FloatingCanvasElement`. Height axis only:
-    // the device WIDTH is intentional, so it stays at `state.width`.
+    // Auto-fit unsized frames to rendered content height (height axis only;
+    // `state.width` is intentional). Measures `#frame-root` scrollHeight inside
+    // the iframe and grows the frame so content isn't clipped at the 600 default.
     const [iframeHandle, setIframeHandle] = useState<IframeReadyPayload | null>(null);
     const [autoHeight, setAutoHeight] = useState<number | null>(null);
 
@@ -427,16 +412,10 @@ const StateFrame: React.FC<{
 StateFrame.displayName = 'StateFrame';
 
 /**
- * Static drag ghost shown while dragging a palette component over empty canvas
- * (dropping there spawns a new frame). Deliberately a *placeholder* — it must
- * NOT boot a live IframeStateFrame. Mounting a design-system iframe and then
- * tearing it down mid-boot, as the cursor sweeps off empty canvas onto a frame,
- * hard-freezes WebKit (Safari / the desktop app) — the same iframe-lifecycle
- * wedge `frameLoopGuard` guards against for reloads (issue #222). Confirmed for
- * palette drag on 2026-07-07: a live trace showed the freeze land exactly on
- * this ghost's unmount commit. The dragged component still renders live the
- * instant it is actually dropped, so a cheap outline is all the affordance the
- * drag itself needs.
+ * Static placeholder ghost shown while dragging a palette component over empty
+ * canvas. Must NOT mount a live `IframeStateFrame`: tearing down an iframe
+ * mid-boot as the cursor leaves empty canvas freezes WebKit (the same lifecycle
+ * wedge `frameLoopGuard` guards against).
  */
 const CanvasDropPreviewGhost: React.FC<{ preview: CanvasDropPreview }> = React.memo(({ preview }) => (
     <DropGhost x={preview.x} y={preview.y} width={preview.width} height={preview.height}>
@@ -565,9 +544,9 @@ export const Canvas: React.FC<CanvasProps> = ({ showTransitions, onZoomChange, o
     // forwards the drag over the command port; this runs the drop machinery
     // against the canvas-side frame registry. See usePaletteDrag.
     usePaletteDrag();
-    // Native image drop / paste onto the canvas (issue #198): catches the File
-    // inside the iframe, ships it to the editor for upload, and commits the
-    // returned <img> snippet through the same drop machinery as the palette.
+    // Native image drop / paste onto the canvas: catches the File inside the
+    // iframe, ships it to the editor for upload, and commits the returned <img>
+    // snippet through the same drop machinery as the palette.
     useImageDrop();
     const handleCanvasMouseLeave = useCallback(() => { cursorRef.current = null; }, [cursorRef]);
 
@@ -594,18 +573,10 @@ export const Canvas: React.FC<CanvasProps> = ({ showTransitions, onZoomChange, o
         onCenterOnFrameReady?.(centerOnFrame);
     }, [centerOnFrame, onCenterOnFrameReady]);
 
-    // Center on a single element inside a frame — the canvas half of the
-    // editor's "jump to source element" affordances (issue #242). The editor
-    // hands us (stateId, pid) because it can't reach the element's DOM node
-    // itself: it lives inside the cross-origin canvas iframe and then inside
-    // the per-state frame iframe. We resolve the rect through the frame's
-    // registry entry, pan to it, and step into the frame so the canvas sits at
-    // element level (the selection outline is already bridged, but at object
-    // level the next click would re-select the whole frame).
-    //
-    // The frame's iframe may still be booting when the message lands, so retry
-    // for a beat before falling back to centering the frame — a jump that does
-    // nothing is exactly the bug this replaces.
+    // Center on a single element inside a frame (canvas half of "jump to source
+    // element"). Resolves the rect via the frame registry, pans to it, and steps
+    // into element level; retries briefly while the frame boots before falling
+    // back to centering the frame.
     const centerOnElement = useCallback((stateId: string, pid: string, targetScale?: number) => {
         const RETRY_MS = 1000;
         const start = performance.now();
@@ -812,13 +783,9 @@ export const Canvas: React.FC<CanvasProps> = ({ showTransitions, onZoomChange, o
                 if (!clip || clip.snippets.length === 0) return;
                 e.preventDefault();
 
-                // Defer element paste one animation frame. On parent focus a
-                // Cmd-V ALSO fires a `paste` event that useImageDrop may turn
-                // into an image insert; that handler stamps a flag first, so if
-                // an image was just pasted we skip the element paste and avoid
-                // inserting BOTH a stale copied element and the image (#198).
-                // In-iframe pastes fire no parent `paste`, so this simply runs a
-                // frame later — imperceptible.
+                // Defer element paste one animation frame: on parent focus Cmd-V
+                // also fires `paste` for `useImageDrop`, which stamps a flag so
+                // an image paste doesn't also re-paste a stale copied element.
                 requestAnimationFrame(() => {
                     if (wasImagePasteRecentlyHandled()) return;
 
@@ -1339,15 +1306,9 @@ export const Canvas: React.FC<CanvasProps> = ({ showTransitions, onZoomChange, o
     // Expose the true content extent to zoom-to-fit (read at fit-time).
     contentBoundsRef.current = layout.bounds;
 
-    // All state frames mount and stay mounted (issue #222). We used to lazily
-    // mount only frames intersecting the viewport (#158) and unmount the rest,
-    // but each (re)mount re-boots a full iframe realm (react + react-live + the
-    // DS bundle), so the viewport set churning under pan/zoom thrashed
-    // mount<->unmount and pegged the WebKit render process into a freeze.
-    // Fit-on-open already put every frame in view (so they all mounted anyway);
-    // dropping the gate removes the churn. Burst cost is bounded by the
-    // boot-concurrency queue (`canvasMountQueue`) and any runaway by the
-    // reload-breaker (`frameLoopGuard`).
+    // All state frames mount and stay mounted: lazily unmounting offscreen
+    // frames under pan/zoom re-boots full iframe realms and wedges WebKit.
+    // Burst cost is bounded by `canvasMountQueue` and reloads by `frameLoopGuard`.
 
     const [readyStateIds, setReadyStateIds] = useState<Set<string>>(() => new Set());
     const handleFrameReadyChange = useCallback((stateId: string, ready: boolean) => {
@@ -1388,12 +1349,9 @@ export const Canvas: React.FC<CanvasProps> = ({ showTransitions, onZoomChange, o
         prevStateIdsRef.current = currentStateIds;
         didMountRef.current = true;
     }, [currentStateIds]);
-    // Ready-gate: every frame mounts (issue #222), but only frames currently in
-    // the viewport block initial readiness (Win #6). Offscreen frames continue
-    // trickle-booting in the background via `canvasMountQueue` so
-    // `stateRenderStatus` and `autoHeight` stay accurate without holding the
-    // loading overlay open. Before the first IntersectionObserver callback (or
-    // if no frames intersect the viewport), fall back to all current frames.
+    // Ready-gate: every frame mounts, but only frames in the viewport block
+    // initial readiness while offscreen frames trickle-boot via `canvasMountQueue`.
+    // Falls back to all current frames before the first IntersectionObserver tick.
     const trackedFrameIds = useMemo(() => {
         if (!visibleStateIds || visibleStateIds.size === 0) return currentStateIds;
         const visible = currentStateIds.filter((id) => visibleStateIds.has(id));
@@ -1457,13 +1415,9 @@ export const Canvas: React.FC<CanvasProps> = ({ showTransitions, onZoomChange, o
         const timer = setTimeout(() => {
             setOverlayHidden(true);
             overlayDismissedRef.current = true;
-            // Also release the EDITOR's overlay — otherwise a single broken
-            // frame that never flips `allFramesReady` holds the whole editor
-            // hostage at "Preparing canvas…" forever (issue #227). The broken
-            // frame then shows its error inline on the canvas (where
-            // `_status.md` reporting handles it) instead of dead-ending the
-            // editor. Guarded by the same once-ref the ready path uses so we
-            // never double-fire if the frame later recovers.
+            // Also release the editor's overlay so a broken frame that never
+            // flips `allFramesReady` doesn't leave "Preparing canvas…" stuck;
+            // guarded by the same once-ref so later recovery won't double-fire.
             if (!allFramesReadyFiredRef.current) {
                 allFramesReadyFiredRef.current = true;
                 onAllFramesReady?.();
@@ -1472,7 +1426,7 @@ export const Canvas: React.FC<CanvasProps> = ({ showTransitions, onZoomChange, o
         return () => clearTimeout(timer);
     }, [iframeFrames, allFramesReady, onAllFramesReady]);
 
-    // ---- Draggable state frames + marquee multi-select (issue #98) ----
+    // ---- Draggable state frames + marquee multi-select ----
     // Live offset applied to the moving frames' wrappers during a name-drag;
     // null when idle. A rubber-band marquee, also in world coords. Both are
     // mirrored to refs so the window-level pointer handlers read the latest

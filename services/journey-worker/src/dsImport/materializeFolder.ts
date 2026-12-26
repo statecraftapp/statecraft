@@ -1,18 +1,8 @@
-// Folder import (issue #223) for DS import: materialize a user's local folder
-// into a temp tree on the worker, so the existing bundler path
-// (`try_build`/`statecraft publish`), which needs a real on-disk tree (npm
-// install + Vite), runs unchanged. Journey import can stream reads on demand
-// because it never bundles; DS import must compile, so the whole filtered
-// tree is downloaded up front and then run against like a github clone.
-//
-// The daemon is still the enforcement point: it only serves paths in its
-// deny-list/.gitignore/confinement-filtered allow-set, so the temp tree can
-// only ever contain files the daemon agreed to expose. Each file is read with
-// the binary-safe base64 mode (RemoteSocketSource.readBytes) so fonts/images
-// and other assets the build needs reconstruct byte-for-byte (a utf8-lossy
-// read would corrupt them). The socket is closed as soon as the download
-// finishes, so the build then runs entirely against local disk and the app
-// only has to stay open through the (fast) download, not the whole build.
+// Materialize a folder-served repo into a temp tree on the worker so the
+// bundler (`try_build` / `statecraft publish`) can run against real disk.
+// The daemon enforces deny-list/.gitignore/confinement; reads use binary-safe
+// base64 so fonts/images/binaries reconstruct byte-for-byte; the socket closes
+// once download finishes so the build runs offline against local disk.
 
 import { promises as fs } from 'node:fs';
 import { createHash } from 'node:crypto';
@@ -23,18 +13,9 @@ import { RemoteSocketSource, type FolderRunId } from '../remoteSource.js';
 import { removeTree as removeBuildCopy } from '../buildHost/index.js';
 import { markWorkerCopy, unmarkWorkerCopy } from '../workerCopies.js';
 
-// Matches the daemon's ceiling for the binary read path (folder_serve.rs
-// MAX_BINARY_FILE_BYTES). Files above it are refused daemon-side (too_large);
-// they are skipped here too so a huge generated artifact doesn't stall the
-// download. A skipped lockfile can change install resolution, so it is logged
-// so it's diagnosable.
-//
-// This is deliberately far above the daemon's *text* ceiling: these bytes go
-// to disk as build inputs, not into anyone's context. Under the old shared
-// 2 MB cap a repo's committed package-manager binary (Yarn Berry's
-// `.yarn/releases/yarn-4.x.cjs`, ~5.8 MB), a large font or an icon sprite were
-// all silently dropped and the build failed downstream with no visible cause
-// (issue #249).
+// Matches the daemon's binary-read ceiling (`folder_serve.rs` MAX_BINARY_FILE_BYTES).
+// Sized above the text cap so committed package-manager binaries (e.g. Yarn
+// Berry `.yarn/releases/*.cjs`) and fonts are materialized instead of dropped.
 const MAX_FILE_BYTES = 16_000_000;
 
 // The daemon answers a base64 read in bounded chunks (its MAX_BASE64_CHUNK_BYTES)
@@ -53,23 +34,12 @@ export interface MaterializedFolder {
   repoRoot: string;
   cleanup: () => Promise<void>;
   /**
-   * sha256 of every file as downloaded, keyed by repo-relative path.
-   *
-   * Computed here rather than by a later pass over the temp tree, because by
-   * then an agent may have rewritten files, and hashing then would capture
-   * the edited bytes rather than the original. Component handoff (issue
-   * #244) uses these as the `sha256Before` precondition when writing changes
-   * back to the user's real working tree: if the on-disk file no longer
-   * matches, someone edited it since it was read, and the apply must refuse
-   * rather than clobber.
+   * sha256 of every file as downloaded (keyed by repo-relative path). Computed
+   * before any agent edits so local-apply can send `sha256Before` preconditions
+   * and refuse if the user's on-disk file changed since download.
    */
   hashes: Map<string, string>;
 }
-
-// The materializer only ever passes the run id through to
-// `RemoteSocketSource.connect` and the temp-dir name, so it is generic in
-// everything but that type. Widened for issue #244 so the preview build can
-// materialize a folder-imported design system exactly as DS publish does.
 
 export async function materializeFolderToTemp(opts: {
   relayUrl: string;
@@ -178,9 +148,8 @@ export async function materializeFolderToTemp(opts: {
           skippedDenied++;
           continue;
         }
-        // Hash and write the assembled bytes. `hashes` is the `sha256Before`
-        // precondition for writing back to the user's tree (issue #244), so
-        // it has to describe the whole file, not its first chunk.
+        // Hash the full assembled buffer (used as the `sha256Before`
+        // precondition when applying changes back to the user's tree).
         const buf = chunks.length === 1 ? chunks[0] : Buffer.concat(chunks);
         await fs.mkdir(path.dirname(dest), { recursive: true });
         await fs.writeFile(dest, buf);

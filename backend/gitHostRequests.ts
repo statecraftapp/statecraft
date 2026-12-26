@@ -1,30 +1,8 @@
-// Requests that send a git access token to a git host, run by the worker.
-//
-// Backend cannot look up a host's address before it connects. So it cannot
-// tell whether `http://git.corp:3000` is on a private network, where sending a
-// token over http is acceptable, or on the internet, where it is not. The
-// worker can. It resolves the name, checks every address against the
-// private-address rules, and connects only to an address it checked
-// (`services/journey-worker/src/gitHostRequests/`).
-//
-// The worker already holds the service token and subscribes to Backend for its
-// run queue (`workerClaims.nextClaimable`). This queue works the same way:
-//
-// 1. A Backend action calls `runOnWorker`. It encrypts the token with the
-//    `gitConnections` key and adds a row here.
-// 2. The worker sees the row through `nextQueued`, claims it with `claim`
-//    (which decrypts the token for the worker only), sends the requests and
-//    writes what it found with `complete`. The result holds no token.
-// 3. `runOnWorker` polls the row, deletes it and returns the result.
-//
-// The browser never sees a token: the actions that call this return only the
-// result. A row lives for one request. A row left behind by an action that
-// died is deleted by the next `_enqueue`.
-//
-// A claim is a lease (`GIT_HOST_LEASE_MS`). When the worker that claimed a row
-// restarts before it answers, the lease runs out and the next claim takes the
-// row again. The worker ends every job within `GIT_HOST_JOB_DEADLINE_MS`, and
-// the action waits long enough for a second claim to finish.
+// Worker-executed git host requests (`gitHostRequests` queue).
+// Actions enqueue requests with an encrypted token; the worker claims them under
+// a `GIT_HOST_LEASE_MS` lease, decrypts over the service-token channel, validates
+// resolved DNS addresses against SSRF/private-network rules, and writes back a
+// token-free result. Stale rows from dead actions are pruned on `_enqueue`.
 
 import { v } from '../server/runtime/values';
 import { action, internalMutation, internalQuery, mutation, query, type ActionCtx } from './_generated/server';
@@ -190,13 +168,6 @@ export const _remove = internalMutation({
   },
 });
 
-/**
- * Have the worker send `job`, and wait for what it found. Throws when the
- * worker does not answer in time, with a message that says whether a worker
- * picked the request up. A failure the worker reports, such as a host it
- * refused or one that did not answer within the job deadline, comes back as
- * `{ ok: false, reason, message }`.
- */
 /**
  * Execute `job` directly in-process via DNS-pinned, SSRF-guarded `node:dns` +
  * `node:http(s)` without bouncing through the database `gitHostRequests` queue.

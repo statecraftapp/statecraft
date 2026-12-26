@@ -1,34 +1,15 @@
-// FileSource is the one seam between the journey-import agent loop and where
-// the repo's files physically live (issue #223).
-//
-// The agent's three read tools (`list_files`, `read_file`, `grep`) used to
-// touch `node:fs` directly against a `repoRoot`. That coupled the whole loop
-// to a locally-present checkout, which is fine for a GitHub shallow-clone or
-// a daemon-local path, but folder import serves files from the *user's*
-// machine over a relay socket, with the agent still on the Fly worker. So the
-// file I/O was hoisted behind this interface:
-//
-//   - `LocalFsSource` (below) is the extract of today's logic, byte-for-byte
-//     the same tool output for github/local runs. It wraps `repoRoot`,
-//     the checks in `pathInside.ts`, the bounded glob walk, the MAX_* caps, and the
-//     `wrapUntrusted` presentation.
-//   - `RemoteSocketSource` (remoteSource.ts) turns each call into a relay
-//     frame the daemon answers, and answers list/glob locally from a manifest
-//     streamed once at connect.
-//
-// Both return the fully-formatted tool-result string (including the untrusted
-// wrapping), so `tools.ts` stays a thin dispatcher and the agent sees an
-// identical surface regardless of where bytes came from. The daemon is the
-// authoritative security boundary for remote sources; the caps/formatting here
-// are shared UX plus defense-in-depth.
+// `FileSource` abstracts repo file I/O behind a uniform surface for both
+// local checkouts (`LocalFsSource`) and daemon-served folders (`RemoteSocketSource`).
+// Both return identically formatted, `wrapUntrusted`-wrapped tool output so
+// `tools.ts` stays source-agnostic; the daemon enforces security for remote
+// sources while caps and formatting here provide shared UX and defense-in-depth.
 
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { existingFileInside, safeResolve } from './pathInside.js';
 import { wrapUntrusted } from './untrusted.js';
 
-// Bounded so the agent can't accidentally drown its own context on a 50K-file
-// monorepo. These tracked the spike — adjust empirically.
+// Bounded so the agent cannot drown its context on large monorepos.
 export const MAX_LIST_RESULTS = 200;
 export const MAX_GREP_RESULTS = 80;
 export const MAX_FILE_CHARS = 12_000;
@@ -41,18 +22,9 @@ export interface FileSource {
   /** Fully-formatted `list_files` tool output for a glob pattern. */
   listFiles(pattern: string): Promise<string>;
   /**
-   * Raw matching paths for a glob: no formatting, no untrusted wrapping, no
-   * MAX_LIST_RESULTS truncation.
-   *
-   * `listFiles` is the agent's view: prose, capped, and wrapped as untrusted.
-   * This is the worker's view, for deterministic pre-flight work that has to
-   * reason about paths itself rather than hand them to a model, component
-   * location (issue #164) being the first. Parsing the formatted string back
-   * into paths would re-derive data already available, through a format
-   * that exists for a different reader.
-   *
-   * Still repo-authored data: treat results as untrusted input if they ever
-   * reach a prompt.
+   * Raw matching paths for a glob (no formatting, wrapping, or `MAX_LIST_RESULTS`
+   * cap), for deterministic worker-side pre-flight work. Still repo-authored
+   * data: treat as untrusted if it ever reaches a prompt.
    */
   listPaths(pattern: string): Promise<string[]>;
   /** Fully-formatted `read_file` tool output for a repo-relative path. */
@@ -90,8 +62,7 @@ export function formatFileList(matches: string[], cutOff = false): string {
   ].join('\n');
 }
 
-// The original in-process implementation, unchanged in behaviour. Everything
-// github/local flows through here so those paths stay identical.
+// In-process `FileSource` backed by a local checkout directory.
 export class LocalFsSource implements FileSource {
   constructor(private readonly repoRoot: string) {}
 
@@ -187,7 +158,7 @@ export class LocalFsSource implements FileSource {
   }
 }
 
-// ---- shared file-walking + glob helpers (moved verbatim from tools.ts) ----
+// ---- shared file-walking + glob helpers ----
 
 /**
  * The most matches one listing collects. A listing that reaches it is cut

@@ -1,24 +1,8 @@
-// Per-run dispatcher for the user-confirmed real publish step. Runs in
-// the same worker process as `processDsRun` (the agent loop) but on a
-// distinct queue: see the `publish` claim in backend/workerClaims.ts.
-//
-// Lifecycle:
-//   claimed (status=publishing) → clone repo → pre-create DS row → mint
-//   bundle:publish token → spawn real `statecraft publish` → on success
-//   call completePublishRun (DS becomes renderable), on failure call
-//   failPublishRun. The bundle:publish token is revoked in both terminal
-//   paths via the tokenId returned from mintPublishTokenForRun.
-//
-// Why a separate processor: the agent loop (`processDsRun`) is
-// Anthropic-token-heavy and ANT-API bound; the publish step is bundler-
-// heavy and shell-spawn bound. Their failure modes barely overlap, so
-// splitting them keeps each handler readable. Same worker still polls
-// both queues; see services/journey-worker/src/index.ts.
-//
-// The real publish itself is a child `statecraft publish` (no flags, real
-// publish) invoked via `runPublish`. Same SIGTERM-grace +
-// cancel-signal plumbing as bundlerRunner, so a user-clicked cancel
-// during publish lands cleanly within ~5s.
+// Dispatcher for user-confirmed DS publishes (`publish` queue).
+// Lifecycle: claimed (`publishing`) → clone/materialize → pre-create DS row →
+// mint `bundle:publish` token → run `statecraft publish` → complete or fail
+// (revoking the minted token in both paths). Split from `processDsRun` because
+// publish is bundler/shell-bound rather than LLM-bound.
 
 import { openTree } from '../buildHost/index.js';
 import { runPublish } from './publishCommand.js';
@@ -98,11 +82,9 @@ export async function processPublishRun(
     }
   };
 
-  // -- Resolve the repo tree: github clone, or issue-#223 folder materialize --
-  // For a folder run the analyze socket closed long ago, so the editor re-serves
-  // the folder (resume_folder_import_serve) when the user confirms publish; we
-  // re-materialize it into a temp tree so the real `statecraft publish` runs
-  // against a real tree exactly like the clone path.
+  // -- Resolve the repo tree: github clone or folder materialize --------------
+  // For a folder run the analyze socket is closed, so the editor re-serves the
+  // folder on publish confirmation and we materialize it into a temp tree.
   let cloneDir: string;
   let cleanupClone: () => Promise<void> = async () => undefined;
   // Local mode: publish builds the user's folder in place. The manifests go
@@ -160,7 +142,7 @@ export async function processPublishRun(
     }
     log.info('ds-publish: materialized folder', { runId: run._id, repoRoot: cloneDir });
   } else {
-    // A clonable remote: GitHub or any other HTTPS host (issue #207).
+    // Clonable remote: GitHub or any other HTTPS host.
     const target = cloneTargetFor(toRepoRef(run.repoSource));
     if (!target) {
       await failTerminal(
@@ -227,19 +209,10 @@ export async function processPublishRun(
     });
 
     // -- Resolve the manifest the CLI will read ----------------------------
-    // statecraft.yaml: CI-format (build / install / tailwind / cssEngine /
-    // resolveConditions). Fed to --manifest. The CLI reads `build:` for
-    // entry + framework + frame; everything else feeds the bundler.
-    //
-    // Two paths:
-    //   (a) Agent-driven DS-import: `generatedManifest` was rendered by the
-    //       analyze loop. Write it next to the clone (it doesn't exist as a
-    //       file in the repo yet). Also write `_dsyaml.yaml` for --yaml-for-row.
-    //   (b) PR-review DS-build: the PR's repo already has `statecraft.yaml`
-    //       checked in (the canonical row was published from it). Use the
-    //       file in the clone directly + skip --yaml-for-row so the daemon
-    //       derives editor-format yaml from the manifest (the same path a
-    //       human CI publish takes).
+    // Agent-driven DS-import writes `generatedManifest` (`_statecraft_publish.yaml`
+    // + `_dsyaml.yaml` for `--yaml-for-row`). PR-review DS-builds use the repo's
+    // checked-in `statecraft.yaml` directly and omit `--yaml-for-row` so the
+    // daemon derives editor-format YAML from it.
     let manifestPath: string;
     let dsYamlPath: string | undefined;
     if (run.prReviewParentId) {
@@ -419,20 +392,11 @@ function buildPublishArgs(
   slug: string,
   config: Record<string, unknown>,
 ): string[] {
-  // Real publish: no `--dry-run` / `--build-only`, just `publish` +
-  // slug + manifest. `--yaml-for-row` keeps the row's yaml in editor
-  // format (so DesignSystemYamlZ parses cleanly) instead of letting the
-  // CLI derive it from the CI manifest. Build config (install /
-  // package-manager / resolveConditions / etc.) comes from the manifest
-  // itself now (issue #49; the agent renders it into statecraft.yaml via
-  // renderStatecraftYaml), so the publish CLI no longer takes those flags;
-  // the only override left is `--skip-install`. Token is passed via env
-  // (STATECRAFT_TOKEN) to keep it off /proc cmdline.
-  //
-  // PR-review path: `yamlForRowPath` is undefined and we let the daemon
-  // derive the row's yaml from the manifest (same as a human CI publish).
-  // The daemon's strip_ci_only_blocks + rewrite_import_seed_preamble path
-  // produces the editor-format yaml from the repo's checked-in manifest.
+  // Real publish: build config comes from the manifest itself; only
+  // `--skip-install` is passed as a flag and the token rides `STATECRAFT_TOKEN`.
+  // `--yaml-for-row` keeps editor-format YAML on agent-driven imports, while
+  // PR-review builds omit it so the daemon derives editor YAML from the repo's
+  // checked-in manifest.
   const args = [
     'publish',
     '--slug',

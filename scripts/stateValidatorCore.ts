@@ -1,33 +1,12 @@
-// Pure state-JSX validator core. The Node CLI wrapper (`scripts/validate-state.ts`)
-// and the journey-worker (`services/journey-worker/src/tools.ts:commit_state`)
-// both import from here.
+// Pure React & Vue state validator shared by `scripts/validate-state.ts` and
+// `services/journey-worker/src/tools.ts:commit_state` (no I/O or process exit).
 //
-// Inputs are described by `ValidateInput`; outputs by `ValidateResult`. No
-// I/O, no process-exit — callers handle that. The CLI wrapper preserves the
-// stdin/stdout contract documented in `validate-state.ts`'s header.
-//
-// Two validators live here:
-//   - validateReact: Babel-parse JSX, collect locals + JSX identifier refs,
-//     run banned-globals + unresolved-identifier checks
-//   - validateVue: parse with @vue/compiler-dom, walk every expression
-//     interpolation / directive, run banned-globals (+ in v2: unresolved
-//     identifiers — see `validateVueUnresolved` block)
-//
-// New in v2 (Phase 1 of the journey-import render-feedback work):
-//   - scopeAliases input — honors `scope: ["default as Button"]` style entries
-//   - bundleExports input — flat list of all named exports from the
-//     published bundle. It is not an allow-list: the runtime binds the YAML
-//     `scope:` names (plus a `scopeNamespace` alias) and nothing else, so a
-//     bundle-only export is used purely to turn "not in scope" into the
-//     sharper "exported but not declared in `scope:`" hint. It was accepted
-//     as resolvable until 2026-07-25, which let states validate green and
-//     then throw ReferenceError on the canvas as a silent blank frame.
-//     Adds a `class: 'scope-unknown'` warning when the validator
-//     genuinely cannot resolve any of them (empty scope + empty exports +
-//     uppercase identifier; Phase 3's runtime check will catch these).
-//   - identifier refs are collected from JSX *expressions* as well as tag
-//     names, so `Icon={IconFoo}` is scope-checked like `<IconFoo/>` is.
-//   - Vue identifier check now runs (was skipped entirely in v1).
+// - `validateReact`: Babel-parses JSX, checks banned globals and unresolved
+//   identifiers (both JSX tags and expressions).
+// - `validateVue`: parses via `@vue/compiler-dom`, checks SFC blocks, banned
+//   globals, and unresolved identifiers.
+// - `bundleExports` is NOT an allow-list: runtime only binds YAML `scope:`
+//   names, so bundle-only exports only sharpen error hints.
 
 import { parse as babelParse, parseExpression as babelParseExpression } from '@babel/parser';
 import { parse as vueCompilerParse } from '@vue/compiler-dom';
@@ -60,21 +39,10 @@ export interface ValidateInput {
   tokens?: {
     colors?: Record<string, unknown>;
   };
-  // Optional: every class name the design system's own emitted CSS defines.
-  // When present, static `class` / `className` tokens are checked against it
-  // and unknown ones are reported as `unknownClassName`.
-  //
-  // The authority is the CSS the build emitted, following the same rule as the
-  // Tailwind inspector: measure the classes rather than tabulate them. A design
-  // system that customises its theme therefore cannot be wrong about itself,
-  // and a utility the build never emitted is correctly flagged. There is no
-  // table of "valid classes" anywhere, and there must not be one.
-  //
-  // Callers must omit this when the frame loads a runtime Tailwind, since the
-  // play CDN generates utilities on demand and the emitted CSS is not the
-  // authority there, or when the CSS could not be fetched. Omitting it skips
-  // the check, which is the safe default: a false "this class does nothing"
-  // costs the agent a turn and teaches it something untrue.
+  // Optional: class names extracted from the DS's emitted CSS (the sole
+  // authority; no hardcoded class table). When present, static `class` /
+  // `className` tokens are checked against it. Omit when Tailwind CDN is loaded
+  // in-frame or when CSS cannot be fetched, which disables the check.
   cssClassNames?: string[];
 }
 
@@ -113,11 +81,9 @@ export type ErrorJson = ValidateError;
 export type Result = ValidateResult;
 
 /**
- * Identifiers banned from state JSX / Vue templates as a security defense.
- * State code runs in the editor's same-origin realm (react-live + Babel +
- * the Vue iframe runtime, all eval-based), so any of these would be a
- * direct credential-exfiltration channel against the user's localStorage
- * Backend auth tokens.
+ * Identifiers banned from state JSX / Vue templates to keep states pure views
+ * and provide defense-in-depth alongside cross-origin canvas isolation
+ * (`canvas.<domain>` holds no editor auth session).
  */
 const BANNED_GLOBALS: ReadonlySet<string> = new Set([
   'window',
@@ -843,14 +809,14 @@ function collectReactClassSlots(ast: AnyNode): ClassSlot[] {
 }
 
 function banErrorMessage(name: string): string {
-  return `\`${name}\` is not allowed in state code (security policy — it can read auth tokens or exfiltrate via the network).`;
+  return `\`${name}\` is not allowed in state code (states must be pure views without browser globals or network access).`;
 }
 
 function banErrorHint(name: string): { hintTitle: string; hintSuggestion: string } {
   return {
     hintTitle: 'Disallowed identifier',
     hintSuggestion:
-      `\`${name}\` would let untrusted state code reach the editor's realm or network. Use component props / local state instead, and ask a maintainer if you have a legitimate use case.`,
+      `\`${name}\` is blocked in state code so states stay pure views without browser storage or network access. Use component props or local state instead.`,
   };
 }
 
@@ -1050,27 +1016,10 @@ function validateReact(input: ValidateInput): ValidateResult {
   return { ok: !fatal, errors };
 }
 
-// A state file is a single `<template>` block, and both render surfaces get
-// there through the same `extractTemplate` — `buildVueFrameSrcdoc.ts` for the
-// canvas and `vueRender.ts` for the agents' render harness. That function
-// anchors on `^<template`, so a `.vue` file written the conventional way, with
-// `<script setup>` above the template, does not match: it returns the source
-// untouched and the WHOLE file is compiled as a template. A block written
-// after `</template>` is discarded instead. Neither is reported by anything —
-// which is how a 4 July import session recorded the state format as
-// "`<template>` root + optional `<script setup>`" and was never contradicted.
-// 
-// There is no version of this that works, so both shapes are errors rather
-// than warnings: the canvas has no SFC compiler (`@vue/compiler-sfc` does not
-// load cleanly via esm.sh, see `buildVueFrameSrcdoc.ts`'s header), so a
-// `<script setup>` in a state can never run whichever side of the template it
-// is on. What differs is the damage, so the two messages differ.
-// 
-// Detected on the parsed AST rather than by re-implementing `extractTemplate`:
-// a top-level `<script>` / `<style>` is exactly the SFC-block shape, and
-// reading it off `parsed.children` cannot be confused by a nested
-// `<template v-if>` or `<template #slot>`, which are ordinary template syntax
-// and must never be flagged.
+// State files are single `<template>` blocks (the canvas has no SFC compiler,
+// and `extractTemplate` in `buildVueFrameSrcdoc.ts` / `vueRender.ts` anchors on
+// `^<template>`). Flag top-level `<script>`/`<style>` blocks via `parsed.children`
+// so nested `<template v-if>` / `<template #slot>` directives are never flagged.
 function collectVueSfcBlockErrors(root: unknown): ValidateError[] {
   const out: ValidateError[] = [];
   const children = (root as { children?: unknown[] } | null)?.children;

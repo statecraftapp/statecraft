@@ -86,21 +86,16 @@ export interface BackendClientWrapper {
     manifestPath?: string | null;
   }>;
 
-  // Resolve the run's repo credential (issue #207). For a GitHub source that's
-  // a freshly-minted App installation token; for any other host it's the
-  // user's stored credential, decrypted. `null` means "no credential" and is
-  // not an error: public repos clone anonymously on every host.
-  // `{ accessToken: null, requiresReconnect: true }` means a credential exists
-  // but cannot be used (suspended install, revoked token, a read grant asked
-  // to write); `reason` says which.
+  // Resolve the run's repo credential (GitHub App installation token or
+  // decrypted user credential). `null` means no credential (public repos clone
+  // anonymously); `{ accessToken: null, requiresReconnect: true }` means a
+  // credential exists but cannot be used (`reason` says why).
   getRepoCredentialForRun(
     token: string,
     runId: Id<'runs'>,
   ): Promise<RepoCredential | null>;
 
-  // Phase 3 — hydrate the worker's local Y.Doc before appending new states.
-  // Split into a metadata list + a chunked bytes fetch so no single Backend
-  // query exceeds the 16 MB per-execution read limit.
+  // Hydrate the worker's local Y.Doc via metadata list + chunked byte fetches.
   listYjsIdsForRun(
     token: string,
     runId: Id<'runs'>,
@@ -115,9 +110,8 @@ export interface BackendClientWrapper {
     Array<{ _id: Id<'yjsUpdates'>; kind: 'update' | 'snapshot'; bytes: ArrayBuffer }>
   >;
 
-  // Phase 3 — list a run's transcript turns from the worker side. Used to
-  // pluck the latest user message (the refinement prompt) at the start of
-  // a refinement run.
+  // List a run's transcript turns; used to pluck the latest user message at the
+  // start of a refinement run.
   listTurnsForRun(
     token: string,
     runId: Id<'runs'>,
@@ -129,15 +123,14 @@ export interface BackendClientWrapper {
     kind: 'message' | 'tool_use' | 'tool_result' | 'phase';
   }>>;
 
-  // Phase 4 — drain queued user prompts at a turn boundary. Returns the
-  // prompts and marks them consumedAt (idempotent: next call returns []).
+  // Drain queued user prompts at a turn boundary and mark them consumedAt
+  // (idempotent: next call returns []).
   drainQueuedPrompts(
     token: string,
     runId: Id<'runs'>,
   ): Promise<{ drained: Array<{ id: string; text: string; ts: number }> }>;
 
-  // Phase 4 — lightweight status check at turn boundaries (looking for
-  // `cancel_requested`).
+  // Lightweight status check at turn boundaries (looking for `cancel_requested`).
   getRunStatus(
     token: string,
     runId: Id<'runs'>,
@@ -189,13 +182,10 @@ export interface BackendClientWrapper {
     }>,
   ): Promise<void>;
 
-  // Phase 4: worker call when the agent's `finalize` validates cleanly.
-  // Stages the manifest (and optional clean publish-ready bundle from the last
-  // green `try_build`) on the run row and lands in `idle`. The user confirms
-  // the actual publish via `designSystemImports.publishToWorkspace` from the
-  // editor. `alreadyPublished: true` is returned only on the pathological
-  // re-claim case where the user already published this run (a second finalize
-  // coming in after a terminal `done` is a no-op).
+  // Stages the validated manifest (and optional publish-ready bundle) on the
+  // run row and lands in `idle` until the user confirms publish.
+  // `alreadyPublished: true` is returned only if a duplicate finalize arrives
+  // after a terminal `done` (no-op).
   generateStagedBundleUploadUrls(
     token: string,
     runId: Id<'runs'>,
@@ -474,17 +464,10 @@ export function isCancelStateError(err: unknown): boolean {
   return msg.includes('cancel-state-transition');
 }
 
-// The row is already `done` or `failed`, so the terminal-state guard in every
-// run table's `update` mutation rejected our write (CONFLICT, hint
-// `terminal-state`).
-//
-// For a worker trying to finish up this is not an error. Something else
-// terminalized the row first: the boot sweep or envelope failed it, an
-// operator force-failed it, or a newer attempt closed it out. Treating it as a
-// failure would log an error for a run that ended correctly, and would send a
-// `fail()` down its rethrow path and take the whole processor with it.
-// Distinct from `isCancelStateError`, which matches one hint only so that
-// other CONFLICTs still surface.
+// The row is already `done` or `failed`, so the terminal-state guard rejected
+// our write (CONFLICT, hint `terminal-state`). Not an error when finishing up:
+// another path (boot sweep, envelope, operator, or newer attempt) terminalized
+// the row first. Distinct from `isCancelStateError`, which matches one hint only.
 export function isTerminalStateError(err: unknown): boolean {
   const data = (err as { data?: { hint?: string } })?.data;
   if (data?.hint === 'terminal-state') return true;
@@ -499,7 +482,7 @@ export interface ClaimedPrReviewRun {
   workspaceId: Id<'workspaces'>;
   userId: Id<'users'>;
   repo: string;
-  // Issue #207 Phase 3. Absent ⇒ github.com.
+  // Absent ⇒ github.com.
   provider?: 'github' | 'gitlab';
   host?: string;
   prNumber: number;
@@ -569,9 +552,9 @@ export interface ClaimedDsRun {
   workspaceId: Id<'workspaces'>;
   userId: Id<'users'>;
   status: string;
-  // 'github' → shallow clone; 'folder' (issue #223) → the user's daemon serves
-  // files over the relay and the worker materializes them to a temp tree.
-  // `repo` is only set for github; `label` is the folder's display name.
+  // 'github' → shallow clone; 'folder' → the user's daemon serves files over
+  // the relay and the worker materializes them to a temp tree. `repo` is only
+  // set for github; `label` is the folder's display name.
   repoSource: {
     kind: 'github' | 'folder';
     repo?: string;
@@ -651,7 +634,7 @@ export interface ProposedConfigPatch {
   verifyCommand?: string;
   nodeVersion?: string;
   nodeManager?: 'nvm' | 'fnm' | 'volta';
-  /** Scope → registry URL (issue #278). `default`/`*` sets the base. */
+  /** Scope → registry URL. `default`/`*` sets the base. */
   registry?: Record<string, string>;
   tailwindMode?: 'v3' | 'v4' | 'none';
   tailwindGlobalsCss?: string[];
@@ -674,8 +657,8 @@ export interface ProposedConfigPatch {
   pandaConfig?: string;
   resolveConditions?: string[];
   aliases?: Array<{ name: string; path?: string; source?: string }>;
-  // One path or an ordered list (issue #249), plus the load path their own
-  // bare `@use`s resolve against.
+  // One path or an ordered list, plus the load path their own bare `@use`s
+  // resolve against.
   scssShared?: string | string[];
   scssLoadPaths?: string[];
   defines?: Array<{ key: string; value: string }>;
@@ -788,8 +771,8 @@ export interface ClaimedRun {
     kind: 'github' | 'folder';
     repo?: string;
     ref?: string;
-    // Display name for kind: 'folder' (issue #223). The real path stays on the
-    // user's machine and is never sent to us.
+    // Display name for kind: 'folder'. The real path stays on the user's
+    // machine and is never sent to us.
     label?: string;
   };
   parentRunId?: Id<'runs'>;
@@ -813,7 +796,7 @@ export interface ClaimedRun {
   folderLocalPath?: string;
 }
 
-// -- Outbound agent types (issue #208 proposal / #186 export) -----------------
+// -- Outbound agent types -----------------------------------------------------
 // The mirror of journey-import: read a project out of Statecraft and hand it
 // off to GitHub. The processRun functions use `client.raw` + `client.api`
 // directly rather than typed wrapper methods, so only the claimed-row shapes
@@ -824,8 +807,8 @@ export interface ClaimedProposalRun {
   workspaceId: Id<'workspaces'>;
   userId: Id<'users'>;
   status: string;
-  // Absent for a collective component handoff (issue #164), which covers N
-  // projects; see `coveredComponents`. Exactly one of the two is set.
+  // Absent for a collective component handoff, which covers N projects; see
+  // `coveredComponents`. Exactly one of the two is set.
   sourceProjectId?: Id<'projects'>;
   coveredComponents?: Array<{ projectId: Id<'projects'>; componentName: string }>;
   exportUnit: { kind: 'project' } | { kind: 'state'; stateId: string } | { kind: 'components' };
@@ -855,22 +838,22 @@ export interface ClaimedProposalRun {
 }
 
 export interface ClaimedExportRun {
-  // Issue #244. Absent ⇒ github, resolved from `targetRepo` as before. `folder`
-  // means the tree is materialized over the #223 relay and the handoff writes
-  // into the user's own working tree instead of opening a pull request.
+  // Absent ⇒ github, resolved from `targetRepo`. `folder` means the tree is
+  // materialized over the relay and changes apply to the user's working tree
+  // instead of opening a pull request.
   repoSource?: { kind: 'github' | 'folder'; repo?: string; ref?: string; label?: string };
   _id: Id<'runs'>;
   workspaceId: Id<'workspaces'>;
   userId: Id<'users'>;
   status: string;
-  // Absent for a collective component handoff (issue #164), which covers N
-  // projects; see `coveredComponents`. Exactly one of the two is set.
+  // Absent for a collective component handoff, which covers N projects; see
+  // `coveredComponents`. Exactly one of the two is set.
   projectId?: Id<'projects'>;
   coveredComponents?: Array<{ projectId: Id<'projects'>; componentName: string }>;
   exportUnit: 'single' | 'feature' | 'component';
   selectedStateIds?: string[];
-  // Component editing's write scope (issue #164, risk 7): the design system's
-  // own source tree, resolved server-side before the run. See the schema.
+  // Component editing's write scope: the design system's own source tree,
+  // resolved server-side before the run. See the schema.
   allowedPathPrefixes?: string[];
   designSystemId?: Id<'designSystems'>;
   framework: 'react' | 'vue';
@@ -924,10 +907,9 @@ export interface ClaimedFigmaRun {
   attemptId?: string;
 }
 
-// Trace (issue #225) is the inbound sibling: capture a live web page and
-// rebuild it as a frame in the user's DS. Only the claimed-row shape lives
-// here; `trace/processRun.ts` drives materialization via `makeRunSurfaceClient`
-// over `client.api.traceRuns`.
+// Trace is the inbound sibling: capture a live web page and rebuild it as a
+// frame in the user's DS. Only the claimed-row shape lives here;
+// `trace/processRun.ts` drives materialization via `makeRunSurfaceClient`.
 export interface ClaimedTraceRun {
   _id: Id<'runs'>;
   workspaceId: Id<'workspaces'>;
@@ -957,9 +939,8 @@ export interface ClaimedTraceRun {
   attemptId?: string;
 }
 
-// Component editing (issue #164): the preview build's claimed row. It carries
-// N projects where every other outbound family carries one, because the
-// deliverable is a single bundle covering every pending edit.
+// Component editing: the preview build's claimed row. Carries N projects
+// because the deliverable is a single bundle covering every pending edit.
 export interface ClaimedPreviewRun {
   _id: Id<'runs'>;
   workspaceId: Id<'workspaces'>;
@@ -974,7 +955,7 @@ export interface ClaimedPreviewRun {
   folderLocalPath?: string;
 }
 
-// Component editing (issue #164): the inline half's claimed row.
+// Component editing: the inline half's claimed row.
 export interface ClaimedComponentImportRun {
   _id: Id<'runs'>;
   workspaceId: Id<'workspaces'>;
@@ -983,9 +964,8 @@ export interface ClaimedComponentImportRun {
   designSystemId: Id<'designSystems'>;
   componentName: string;
   framework: 'react' | 'vue';
-  // Snapshotted from the DS row at create time. `folder` (issue #244) means the
-  // source is served from the user's own machine over the #223 relay rather
-  // than cloned; see `repoSource.kind` in componentImport/processRun.ts.
+  // Snapshotted from the DS row at create time. `folder` means the source is
+  // served from the user's machine over the relay rather than cloned.
   repoSource: {
     kind: 'github' | 'folder';
     repo?: string;
@@ -1434,16 +1414,9 @@ export function makeBackendClient(url: string): BackendClientWrapper {
   };
 }
 
-// Run-surface adapter for the kinds that reuse journey import's agent loop and
-// ProjectMutator: trace (issue #225) and component import (issue #164). Both
-// modules mirror `journeyImports`' worker functions argument for argument, so
-// the loop is reused verbatim; only the module the run lifecycle writes to
-// changes. The returned wrapper routes `appendTurn` / `updateRun` /
-// `getRunStatus` / `drainQueuedPrompts` / `getDsForRun` / `listTurnsForRun` to
-// that module and inherits everything else from `base`.
-//
-// Every kind is a `runs` row, so the run id passes straight through. The
-// routing stays, because each module checks that the id is its own kind.
+// Run-surface adapter for run kinds that reuse journey import's agent loop and
+// ProjectMutator (trace and component import). Routes run-lifecycle calls to
+// the target module (which validates run kind) and inherits everything else.
 export type RunSurfaceModule = typeof api.traceRuns | typeof api.componentImports;
 
 export function makeRunSurfaceClient(

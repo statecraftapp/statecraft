@@ -1,49 +1,11 @@
-// Reach the source markers — `data-element-id`, `data-pid`, `data-transition` —
-// onto every DOM node in a state-frame's preview, even when the engineer's React
-// components don't spread arbitrary props onto their root element.
+// Propagates JSX source markers (`data-element-id` for selection, `data-pid`
+// for durable comments/pins/transitions, `data-transition` for Play navigation)
+// onto rendered DOM nodes for React components that don't spread unknown props.
 //
-// Background. We inject markers into a state's JSX source
-// (`astUtils.ts:injectElementIds` for the per-render `data-element-id`,
-// `ensurePersistentIds` for the durable `data-pid`, `attachTransitionToElement`
-// for `data-transition`) and read them back from the DOM. For React's built-in DOM
-// elements (`<div>`, `<button>`, …) they land on the DOM automatically. For
-// engineer-authored components — `function Card({ title, children }) { return
-// <div>{children}</div> }` — they arrive as props and are dropped. That is the
-// common case: 24 of the 25 components in the Bazaar demo design system have a
-// closed props interface and forward nothing.
-//
-// Fix. After every render, walk the DOM, and for any element missing a marker,
-// look up its React fiber, climb the fiber tree to the JSX call site that carries
-// it, and stamp it onto the DOM. The climb uses React internals
-// (`__reactFiber$xxx`) the way React DevTools does: not officially supported, but
-// stable across every React 18 minor.
-//
-// What each marker anchors. `data-element-id` is per-render and drives selection.
-// `data-pid` is durable and is what comments, comment pins and element-bound
-// transitions attach to. `data-transition` is what Play/prototype mode hit-tests
-// to navigate. All three are read from the DOM rather than the source, so a
-// component that swallows props broke all three. Until 2026-07-12 this stamper
-// rescued only `data-element-id`, which is why selecting a Bazaar `<TextField>`
-// always worked while commenting on it did nothing, no pin rendered, no transition
-// could be attached, and clicking it in Play mode was dead.
-//
-// Stamping only propagates a marker down from a fiber ancestor; it never mints
-// one. So a DS component's internal nodes inherit the same pid as the JSX element
-// they belong to, which is what `closest()` and `querySelector` want: document
-// order puts the outermost host first, so a pin anchors to the component's own
-// box. Descending into shadow roots is safe for the same reason: we cannot
-// invent a selectable node with no source element behind it.
-//
-// Shadow roots. A DS component may render into a shadow root; Lit-based design
-// systems are a supported shape, see `frameHost/customElementsShim.ts`. Neither
-// `TreeWalker`, `querySelectorAll` nor `closest` crosses a shadow boundary, so a
-// stamped node inside one would be invisible to every reader. The walk below
-// descends into open shadow roots, and `queryDeep` / `queryAllDeep` /
-// `closestDeep` below are the shadow-aware lookups the readers use. Closed shadow
-// roots are unreachable by construction.
-//
-// The `hasAttribute` guards short-circuit before any fiber introspection for
-// components that do forward their props.
+// Climbs `__reactFiber$` ancestors after render to inherit existing markers
+// without ever minting new ones, short-circuiting via `hasAttribute` when props
+// are already forwarded. Descends into open shadow roots (Lit/Web Components);
+// readers use `queryDeep` / `queryAllDeep` / `closestDeep` to match.
 
 const ELEMENT_ID_ATTR = 'data-element-id';
 const PID_ATTR = 'data-pid';

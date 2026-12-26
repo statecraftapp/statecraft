@@ -391,7 +391,7 @@ function slimRow(
     repoSourceFromManifest: r.repoSourceFromManifest ?? false,
     builtinKey: r.builtinKey,
     // Provenance for the new-project DS picker: distinguishes installed
-    // gallery clones from honest imports of the same name (issue #182).
+    // gallery clones from user imports of the same name.
     installedFromBuiltinKey: r.installedFromBuiltinKey,
     status: r.status && cleanStatus(r.status),
     // The failed build the YAML and design system pages show to the caller,
@@ -410,18 +410,11 @@ function slimRow(
     // prReviewRuns row. Picker UIs hide rows where this is set; the
     // editor's adapter resolution uses them to render preview projects.
     prReviewRunId: r.prReviewRunId,
-    // Component-editing preview marker (issue #164). Lets the editor offer a
-    // Live ⇄ Preview toggle from the adapter list it already has.
+    // Component-editing preview marker for the editor's Live ⇄ Preview toggle.
     previewOfDesignSystemId: r.previewOfDesignSystemId,
-    // What that preview was built from, so a comment written while previewing
-    // can say so without a second query (decision 6).
+    // Components covered by this preview bundle (so comments can record them without a second query).
     previewCoveredComponents: r.previewCoveredComponents,
-    // Where this design system's source lives (issue #164 decision 8). The
-    // Components list needs the kind: a `folder` system is editable only
-    // from the machine that holds the folder (issue #244), so the entry point
-    // renders "Locate folder…" or "Desktop only" instead of Edit. Deliberately
-    // the whole object rather than a boolean, because the label names the
-    // folder in the confirmation and it never carries a path.
+    // Repo coordinates (kept as the full object so folder labels show in confirmations; never carries a path).
     repoSource: r.repoSource,
   };
 }
@@ -454,29 +447,12 @@ function withCleanBuildText<T extends Pick<Doc<'designSystems'>, 'status' | 'las
   };
 }
 
-// Why two list queries:
-//
-// Both return every row in the workspace, including PR-review ephemerals (with
-// `prReviewRunId` exposed so consumers can branch). v1 hid those server-side,
-// but the editor's DesignSystemContext builds its adapter list from this and
-// uses it to resolve the active project's `designSystemId` for rendering. A
-// PR-review v2 preview project references an ephemeral DS, so hiding it here
-// makes the editor render the project as `requestedId (not found)` even though
-// the row exists. Picker UIs (Home, ImportFromRepoForm, DesignSystemsRoute)
-// filter ephemerals out client-side so they don't clutter the picker.
-//
-// They differ only in the YAML bodies, which live in `designSystemBodies` (see
-// backend/lib/designSystemBodies.ts) and are 85-92% of the payload:
-//
-//   - `listForWorkspace` joins them back. It exists for the sync daemon and CLI:
-//     `DesignSystemRow.yaml` in daemon/core/src/backend_client.rs is a required
-//     serde field with no `#[serde(default)]`, so dropping it breaks every
-//     released binary. One-shot calls only.
-//   - `listSlimForWorkspace` doesn't, and is what the editor subscribes to. The
-//     editor re-runs this on every unrelated row change, and joining ~600 KB of
-//     manifests it mostly doesn't need is why the bodies were moved off the row
-//     in the first place. Surfaces that do need body text fetch it by id via
-//     `getBodiesByIds`, for the handful of rows that need it.
+// Both list queries include PR-review ephemerals so `DesignSystemContext` can
+// resolve preview projects (picker UIs filter ephemerals client-side).
+// - `listForWorkspace` joins YAML bodies from `designSystemBodies` (required by
+//   shipped daemon/CLI binaries whose `DesignSystemRow.yaml` has no serde default).
+// - `listSlimForWorkspace` omits bodies for the editor's reactive subscription;
+//   surfaces needing YAML fetch only the required IDs via `getBodiesByIds`.
 
 export const listSlimForWorkspace = query({
   args: { workspaceId: v.id('workspaces') },
@@ -637,19 +613,10 @@ export const getYamlByIds = query({
 });
 
 /**
- * The YAML bodies for a specific set of design systems: the editor's companion
- * to `listSlimForWorkspace`.
- *
- * Every editor surface that needs body text needs it for a known, small set of
- * rows: the one being viewed, the one being downloaded, the active adapter, or
- * the handful whose `updatedAt` moved since `DesignSystemContext` last resolved
- * them. Asking for those by id reads three manifests where listing them all
- * reads 25 on every unrelated row change.
- *
- * Deliberately separate from the daemon's `getYamlByIds`, which returns row meta
- * + `yaml` only and skips ephemerals. That shape is a shipped-binary contract;
- * widening it to carry `manifestYaml` would put the editor's needs inside the
- * daemon's payload. Membership is enforced per distinct workspace, same as there.
+ * Batched YAML body fetch for the editor (companion to `listSlimForWorkspace`),
+ * enforcing membership per distinct workspace. Kept separate from the daemon's
+ * `getYamlByIds` (which omits `manifestYaml` and skips ephemerals per the
+ * shipped-binary contract).
  */
 export const getBodiesByIds = query({
   args: { ids: v.array(v.id('designSystems')) },
@@ -695,26 +662,10 @@ export const getBySlug = query({
 });
 
 /**
- * Attach a source to a design system that has none: the missing half of
- * `repoSource` (issue #164).
- *
- * Until this existed, a design system acquired its source at creation or never.
- * Only `designSystems.create` and the import agent set `repoSource`, and nothing
- * could patch it afterwards, so anything imported from pasted YAML, an npm
- * package, a CSS bundle, or created before repo identity was recorded was
- * permanently disqualified from component editing, often with the repo sitting
- * on disk.
- *
- * This records where the source lives; it does not re-read the catalogue from
- * it. The caller is asserting that this row's components correspond to that
- * repo, and if they do not, the inline agent will hunt for components that are
- * not there. The UI says so, and a mismatched connection is fixed by
- * re-importing rather than by this.
- *
- * `kind: 'folder'` stores a display label only, never a path, as with folder
- * import (#223). The path lives on the user's machine in `folder-sources.json`,
- * written separately by the daemon's `bind_design_system_folder`. Both are
- * needed to make a folder system reachable.
+ * Attach or update `repoSource` on an existing design system so component
+ * editing can locate its source. Does not re-read the catalog. `kind: 'folder'`
+ * stores a display label only (the local path lives in `folder-sources.json`
+ * via the daemon's `bind_design_system_folder`).
  */
 export const connectRepoSource = mutation({
   args: {
@@ -722,11 +673,7 @@ export const connectRepoSource = mutation({
     designSystemId: v.id('designSystems'),
     source: v.union(
       v.object({ kind: v.literal('github'), repo: v.string(), ref: v.optional(v.string()) }),
-      // Issue #207. A design system on any connected host, the same arm every
-      // run table carries. Without it, component editing was unreachable for a
-      // GitLab-hosted system even though everything downstream already resolved
-      // credentials generically, because there was no way to record where the
-      // source lived.
+      // Any connected non-GitHub HTTPS host (GitLab, Gitea, etc.).
       v.object({
         kind: v.literal('git'),
         host: v.string(),
@@ -867,18 +814,9 @@ export const create = mutation({
     workspaceId: v.id('workspaces'),
     name: v.string(),
     yaml: v.string(),
-    // Where this design system's source lives (issue #164 decision 8, extended
-    // by #244).
-    //
-    // Only the daemon passes this, and only for live registrations,
-    // where a local repo is the design system. Before this, `repoSource` was
-    // written exclusively by the agentic brownfield importer, so component
-    // editing refused every live design system with "no repo on record" even
-    // though the daemon knew exactly where the repo was. That is the primary
-    // local workflow, so refusing it made the feature close to unusable.
-    //
-    // `kind: 'folder'` stores a display label only, never a path. The path stays
-    // on the machine, in `folder-sources.json`, exactly as folder import does.
+    // Repo coordinates (passed by the daemon on live registrations).
+    // `kind: 'folder'` stores a display label only; the local path stays in
+    // `folder-sources.json`.
     repoSource: v.optional(
       v.object({
         kind: v.union(v.literal('github'), v.literal('git'), v.literal('folder')),
@@ -889,13 +827,8 @@ export const create = mutation({
       }),
     ),
     framework: v.optional(v.union(v.literal('react'), v.literal('vue'))),
-    // Optional explicit slug. The desktop daemon's `init-live --slug X` honors
-    // X locally (sidecar + per-machine registry + sync-folder filename), so the
-    // Backend row must use the same slug or they diverge, and a slug divergence
-    // wedges the build loop until an app restart (#183 Bug A). When omitted
-    // (e.g. the `design-system create` CLI verb), the slug is derived from the
-    // name as before. Always re-slugified server-side as a light kebab guard so
-    // a malformed value can't land a non-slug in the row.
+    // Optional explicit slug (honored by `init-live --slug` so local registry
+    // and Backend row stay in sync); re-slugified server-side.
     slug: v.optional(v.string()),
   },
   handler: async (ctx, { workspaceId, name, yaml, framework, slug: providedSlug, repoSource }) => {
@@ -963,12 +896,9 @@ export const update = mutation({
       }
     }
     if (yaml !== undefined) {
-      // Manifest-managed rows reject web YAML edits, because `statecraft.yaml`
-      // in the repo is the source of truth and any web edit would be silently
-      // overwritten on the next publish/rebuild. `'ci'` is pushed by
-      // `statecraft publish`; `'desktop'` is mirrored by the local daemon
-      // (issue #49 follow-up). Use "Duplicate this design system" to fork
-      // into a web-managed copy.
+      // Manifest-managed rows (`'ci'` or `'desktop'`) reject web YAML edits
+      // since `statecraft.yaml` is authoritative. Use "Duplicate this design
+      // system" to fork into a web-managed copy.
       if (row.manifestSource === 'ci' || row.manifestSource === 'desktop') {
         const via =
           row.manifestSource === 'ci'
@@ -1023,11 +953,7 @@ export const designSystemStatusValidator = v.object({
       ),
     }),
   ),
-  // Non-fatal findings (issue #256). Optional and independent of `ok`: a
-  // row can be `ok: true` and still carry these, meaning the build worked
-  // but the manifest, or the bundle it produced, is likely not what the
-  // author meant. Absent on rows written by a binary that predates the
-  // field.
+  // Non-fatal findings; independent of `ok` (`ok: true` may still carry warnings).
   warnings: v.optional(
     v.array(v.object({ code: v.string(), message: v.string() })),
   ),
@@ -1043,26 +969,11 @@ export const designSystemStatusValidator = v.object({
 });
 
 /**
- * Publish DS validation status from one of four writers: the frontend resolver,
- * the CLI `import` flow, the tray watcher, or the daemon's periodic health
- * check. On a team server the worker runs the health check instead, through
- * `designSystemHealth.recordHealthStatus`. Agents
- * read the resulting field via `_design-systems/_status.md` to know whether a DS
- * they just wrote is usable in the canvas.
- *
- * Intentionally bypasses `assertWorkspaceWritable`, because status has to land
- * on read-only workspaces too so agents still see regressions. The
- * `checkedAt`-ordering guard stops a late, stale write clobbering a fresher
- * result; the browser, daemon and periodic check all race, and whichever saw the
- * freshest YAML should win.
- *
- * Requires `editor`, so a viewer's browser does not spray status writes when
- * viewing a workspace they cannot edit. Viewers still see whatever editor-level
- * writes produced. A viewer's call is a no-op rather than a throw: the resolver
- * that calls this is mounted in the shared workspace layout and so runs on every
- * `/w/:id/*` route for every role, and the client treats the result as
- * fire-and-forget, so throwing only logged a server error per design system on
- * each viewer page load.
+ * Publish DS validation status (surfaced in `_design-systems/_status.md`).
+ * Intentionally bypasses `assertWorkspaceWritable` so read-only workspaces
+ * still report regressions. `checkedAt` guards against stale out-of-order
+ * writes. Silently no-ops for viewers (since the shared workspace layout calls
+ * this fire-and-forget on every route).
  */
 export const updateStatus = mutation({
   args: {
@@ -1082,41 +993,16 @@ export const updateStatus = mutation({
 });
 
 /**
- * Build-state mutation surface: the polling target for `statecraft live
- * status --wait`, `import --wait`, and `live build --wait`. Called by the
- * daemon's `run_live_build` at four discrete moments:
+ * Build-state transitions for `statecraft live status --wait` / `import --wait`
+ * / `live build --wait`:
+ * - `starting`: mints a fresh `attemptId`, clears prior error.
+ * - `phase`: updates `build` → `publish` preserving `attemptId` (no-ops if no build is in flight).
+ * - `ok` / `failed`: terminal state; preserves `attemptId` (or mints one if `starting` was missed)
+ *   without touching `publishedBundle`.
+ * - `cancelled`: ends the attempt as failed so `--wait` returns without recording a member failure.
  *
- *   - `starting`: build is kicking off. Server mints a fresh `attemptId`,
- *     sets status=building, phase, clears any prior error.
- *   - `phase`:    within-build phase change (build → publish). Preserves
- *     `attemptId` so a polling client tracks "still in this build" rather
- *     than treating each poll as a new attempt. No-op if no build is in
- *     flight (lastBuild absent or already terminal), which covers
- *     out-of-order delivery without rewriting history.
- *   - `ok`:       build reached terminal success. Preserves `attemptId` +
- *     `startedAtMs` + `publisherKind`; stamps `completedAtMs`; clears
- *     `error`. If no prior `starting` was observed (daemon restart, lost
- *     message), mints a synthetic `attemptId` so the row is still
- *     queryable.
- *   - `failed`:   build reached terminal failure. Same preservation as ok,
- *     plus stores the classified `error` payload for CLI / agent
- *     consumption. The bundle pointer is not touched here; that stays with
- *     `publishLiveBundle` / `publishedBundle` so last-good keeps serving.
- *   - `cancelled`: the build stopped before it finished, for example because
- *     the app quit. Ends the attempt as failed, so `--wait` returns, without
- *     recording a failure of the member's change.
- *
- * Every update stores the caller as `userId`. The error text is cleaned of
- * home folders, URL credentials and, on the token path, the token itself,
- * before it is stored.
- *
- * Each update also keeps the caller's own row in `memberBuildFailures`,
- * which the YAML and design system pages read. See
- * `applyMemberBuildFailure`. Another member's builds never change it.
- *
- * Bypasses `assertWorkspaceWritable` deliberately, mirroring `updateStatus`:
- * a workspace on an expired trial still needs build feedback so agents see
- * regressions. Membership stays at `editor` so viewers can't spray writes.
+ * Strips home paths/credentials/tokens before storing, updates the caller's
+ * `memberBuildFailures` row, and bypasses `assertWorkspaceWritable` (editor-gated).
  */
 const BUILD_STATE_UPDATE_SHAPE = v.union(
   v.object({
@@ -1436,9 +1322,8 @@ export const getMetaBySlug = query({
  * next page until it reaches the end, so no single run reads too much. Safe
  * to run again: rows that are already clean are not written.
  *
- * The local stack and team server run it after installing new backend
- * functions (`scripts/local/stack.mjs`). On another deployment, run
- * `npx backend run designSystems:_cleanStoredBuildText` once.
+ * The local stack and team server invoke this automatically on startup
+ * (`scripts/local/stack.mjs`).
  */
 export const _cleanStoredBuildText = internalMutation({
   args: {
@@ -1485,12 +1370,8 @@ export const remove = mutation({
       .query('projects')
       .withIndex('by_workspace', (q) => q.eq('workspaceId', row.workspaceId))
       .collect();
-    // Component projects don't count as "in use" (issue #164, decision 3).
-    // They exist only as pending edits to this design system, so counting them
-    // would make a system permanently undeletable the moment someone edited two
-    // components, and the CONFLICT would name projects the user can neither
-    // see on Home nor open from it. The check answers "is anyone's design work
-    // using this".
+    // Exclude component projects from the "in use" check: they are pending edits
+    // to this DS and cascade-delete below.
     const referencing = projects.filter(
       (p) => p.designSystemId === designSystemId && p.source !== 'component-import',
     );
@@ -1507,11 +1388,8 @@ export const remove = mutation({
       });
     }
 
-    // The system's own component projects cascade with it. They only exist as
-    // edits to this row, so keeping them would orphan them. There is no "revert
-    // these first" gate, because they aren't work the user can get back to any
-    // other way. Routed through the real deleter so the yjs log, snapshots,
-    // presence and images all go with them rather than leaking.
+    // Cascade-delete the system's component projects so their yjs logs,
+    // snapshots, presence, and images do not leak.
     const componentProjects = projects.filter(
       (p) => p.designSystemId === designSystemId && p.source === 'component-import',
     );
@@ -1519,9 +1397,7 @@ export const remove = mutation({
       await deleteProjectCascade(ctx, p._id);
     }
 
-    // Preview rows are a property of this system too (issue #164, decision 6):
-    // the bundle built from its pending edits has no meaning once the parent is
-    // gone, and leaving it behind would strand a row that every picker hides.
+    // Cascade-delete component-editing preview rows so they are not stranded.
     await deletePreviewRowsFor(ctx, designSystemId);
 
     // Cached palette screenshots are blobs only this row's shots can reach.
@@ -2002,21 +1878,10 @@ async function updateManifestCore(
 }
 
 /**
- * Continuous-publish entry point for live design systems. Called by
- * the daemon's build-and-publish loop after each successful esbuild run:
- * the daemon uploads the new JS (and optional CSS) blobs via the existing
- * `generateBundleUploadUrls` flow, then calls this mutation with the storage
- * ids + content hashes.
- *
- * Behaves like `updateBundle` for the storage-pointer rotation (patch-before-
- * delete so concurrent renders never see a broken reference, blob size caps
- * mirror the importer) and additionally writes `publishedBundle` metadata
- * for surfacing in `_status.md`. The `publishedBy` field is taken from the
- * authenticated caller and never trusted from a client arg.
- *
- * Rejects on rows whose YAML isn't live so a mis-routed daemon can't
- * silently overwrite an npm/url/host design system's bundle pointer. Rejects
- * on the same builtin guard `updateBundle` uses.
+ * Continuous-publish entry point for live design systems (legacy name for
+ * `publishLiveBundle`). Rotates bundle storage pointers patch-before-delete,
+ * stamps server-derived `publishedBy` / `publishedBundle` metadata, and rejects
+ * non-live or built-in rows.
  */
 export const publishLocalBundle = mutation({
   args: legacyBundlePublishArgs,
@@ -2053,18 +1918,9 @@ export const generateBundleAssetUploadUrlsViaToken = mutation({
 });
 
 /**
- * Token-authed sibling of `publishLocalBundle`. Same body and same guarantees
- * (membership, builtin / non-local rejection, blob size caps,
- * patch-before-delete), but the caller authenticates via
- * a `workspaceApiTokens` bearer token rather than a Backend Auth session.
- * Stamps `publisherKind: 'ci'` + `publisherTokenId` on the published bundle
- * so the desktop daemon's `_status.md` can render "Bundle rotated by CI at
- * HH:MM" instead of the generic "another machine" label, and so revocations
- * can be traced back to specific tokens.
- *
- * The `designSystem`'s `workspaceId` must match the token's `workspaceId`, so
- * a token leaked into a different workspace's CI cannot rotate that
- * workspace's design systems even if the leaker knows the `designSystemId`.
+ * Token-authed sibling of `publishLocalBundle` for CI. Stamps
+ * `publisherKind: 'ci'` + `publisherTokenId` and enforces that the target
+ * design system belongs to the token's workspace.
  */
 export const publishLocalBundleViaToken = mutation({
   args: {
@@ -2080,25 +1936,14 @@ export const publishLocalBundleViaToken = mutation({
 });
 
 /**
- * `publishLocalBundle` under its post-rename name. Behaviour is identical:
- * same args, same membership / writable / builtin / non-live guards, same
- * patch-before-delete blob rotation, same `publisherKind: 'desktop'` stamp.
- * Only the function name changes, plus an error string referencing the new
- * spelling.
- *
- * Why both names exist: see the rename plan. `publishLocalBundle` stays as a
- * back-compat entry point for CLI binaries pinned to the old API name until
- * the hard-cutover follow-up PR retires it.
+ * Post-rename alias of `publishLocalBundle` (`publishLocalBundle` stays for
+ * older CLI binaries). Also accepts optional mirrored manifest YAML.
  */
 export const publishLiveBundle = mutation({
   args: {
     ...legacyBundlePublishArgs,
-    // Stripped manifest YAML (build/CI blocks removed) the daemon mirrors
-    // onto the row so `scope:`/`components:` edits in `statecraft.yaml` reach
-    // the canvas palette (issue #49 follow-up). When present the row's `yaml`
-    // is overwritten and `manifestSource` flips to `'desktop'` (editor
-    // read-only). Absent for an un-upgraded daemon → today's bundle-only
-    // behaviour, leaving `yaml`/`manifestSource` untouched.
+    // Stripped manifest YAML mirrored from `statecraft.yaml`; when present,
+    // overwrites `yaml` and flips `manifestSource` to `'desktop'` (read-only).
     yaml: v.optional(v.string()),
     // Full unstripped `statecraft.yaml` for the in-app YAML view. Optional
     // for back-compat; daemon binaries pre-dating the field skip it.
@@ -2121,17 +1966,9 @@ export const publishLiveBundle = mutation({
 });
 
 /**
- * Desktop sibling of `updateManifestViaToken` (the CI manifest-only path).
- * Called by the daemon on a no-op rebuild, where the bundle bytes matched the
- * row's current hash so nothing rotated, but the engineer may have edited
- * `scope:`/`components:`/`name:`/providers in `statecraft.yaml` (those are
- * metadata, not compiled into the bundle, so they always produce a no-op
- * build). Mirrors the stripped manifest onto the row and stamps
- * `manifestSource: 'desktop'` so the palette updates and the editor stays
- * read-only. No storage upload, no `publishedBundle` shift.
- *
- * Idempotent: returns without patching when the stored body already matches, so
- * repeated no-op rebuilds don't churn `updatedAt`.
+ * Desktop sibling of `updateManifestViaToken` for no-op rebuilds where bundle
+ * bytes match the current hash but `statecraft.yaml` metadata changed.
+ * Stamps `manifestSource: 'desktop'` and skips patching if unchanged.
  */
 export const pushLiveManifest = mutation({
   args: {
@@ -2149,14 +1986,8 @@ export const pushLiveManifest = mutation({
     // A frame change leaves the bundle bytes (and stripped row YAML)
     // identical, so this is the only signal that it changed.
     hasFrame: v.optional(v.boolean()),
-    // Repo-relative path to the manifest that builds this design system
-    // (issue #164, decision 8). Component editing's preview build spawns the
-    // real `statecraft publish` inside a clone and has to be told where the
-    // manifest is; without this it assumed `statecraft.yaml` at the repo root,
-    // which is a convention rather than a guarantee, and a wrong guess fails
-    // the build with a confusing "no manifest" rather than saying we looked in
-    // the wrong place. Optional: older binaries don't send it, and an absent
-    // value must never overwrite a known one.
+    // Repo-relative manifest path (used by component-editing preview builds).
+    // Optional; absent must never overwrite a known value.
     manifestPath: v.optional(v.string()),
   },
   handler: async (ctx, args) =>
@@ -2195,25 +2026,10 @@ export const publishLiveBundleViaToken = mutation({
 });
 
 /**
- * Repo-authored manifest publish: the v2 CI entry point. Replaces the
- * legacy `publishLiveBundleViaToken` (bundle-only) + `autoPopulateScopeViaToken`
- * (scope-only, one-shot, dumps every export) split with a single atomic
- * mutation that takes the manifest YAML, the bundle blobs, and the bundle's
- * named exports together. Stamps `manifestSource: 'ci'` so the editor flips
- * read-only and rejects web YAML writes; stamps `bundleExports` so the sync
- * folder can render `_design-systems/<slug>.exports.txt` for agents
- * authoring `scope:`.
- *
- * Engineer's workflow:
- *   1. Hand-author `statecraft.yaml` (or download one from a DS-import run
- *      in the editor). Commit it to the repo. PR review the manifest.
- *   2. CI runs `statecraft publish --manifest packages/foo/statecraft.yaml
- *      --slug foo --token $STATECRAFT_TOKEN`. First publish bootstraps the
- *      `designSystems` row from the manifest via
- *      `bootstrapDesignSystemForToken`; subsequent publishes resolve the
- *      existing row and rotate the bundle here.
- *   3. The mutation here writes YAML + bundle pointer + bundleExports +
- *      `manifestSource: 'ci'` in one transaction.
+ * Atomic CI manifest + bundle publish (`statecraft publish`). Writes YAML,
+ * bundle pointers, `bundleExports`, and `manifestSource: 'ci'` (locking web
+ * YAML edits) in one transaction. First-time publishes bootstrap the row via
+ * `bootstrapDesignSystemForToken` before calling this.
  */
 export const publishLiveManifestViaToken = mutation({
   args: {
@@ -2245,19 +2061,10 @@ export const publishLiveManifestViaToken = mutation({
 });
 
 /**
- * Manifest-only sibling of `publishLiveManifestViaToken`. Used by
- * `statecraft publish` when the bundle hash matches the row's current
- * `publishedBundle.jsHash`. The bytes don't need to rotate, but the
- * engineer's YAML edits (scope, components, name, providers, …) still
- * need to land. Rewriting only the manifest fields costs nothing extra:
- * no storage upload, no GC of prior bundle blobs, no `publishedBundle`
- * timestamp shift.
- *
- * Same auth + workspace + kind checks as the full publish mutation.
- * Idempotently re-stamps `manifestSource: 'ci'` so a row that was
- * created via `import` and is being CI-published for the first time
- * still flips read-only even when the first publish happens to hit a
- * matching bundle hash.
+ * Manifest-only sibling of `publishLiveManifestViaToken` for hash-matching
+ * CI publishes where only YAML metadata changed (no bundle upload or
+ * `publishedBundle` timestamp shift). Idempotently re-stamps
+ * `manifestSource: 'ci'`.
  */
 export const updateManifestViaToken = mutation({
   args: {
@@ -2272,10 +2079,8 @@ export const updateManifestViaToken = mutation({
     // Manifest frame flag, stamped so a frame add/remove on a hash-match
     // (no bundle rotation) publish still propagates to row-only consumers.
     hasFrame: v.optional(v.boolean()),
-    // Repo-relative manifest path (issue #164, decision 8); see the same arg
-    // on `pushLiveManifest`. Optional, and an absent value never clears a
-    // known one: an older CI binary must not erase what the desktop daemon
-    // recorded.
+    // Repo-relative manifest path (see `pushLiveManifest`). Optional; absent
+    // must never clear a previously recorded path.
     manifestPath: v.optional(v.string()),
   },
   handler: async (ctx, { token, ...args }) =>
@@ -2343,21 +2148,10 @@ export const duplicateDesignSystem = mutation({
 });
 
 /**
- * Token-authed bootstrap for `statecraft publish` first-publish path. When the
- * CLI's `resolveDesignSystemForToken` returns null (no row at this slug in the
- * token's workspace), the CLI calls this to insert an empty-but-claimed row,
- * then re-resolves and runs the existing publish flow against it.
- *
- * The row is intentionally bare: `yaml`, `name`, `slug`, `framework`,
- * `manifestSource: 'ci'`. Bundle fields are absent and filled by the
- * subsequent `publishLiveManifestViaToken` call. If publish fails after
- * bootstrap, the row stays empty, which is survivable and retryable (it
- * matches the failure-as-noop principle the daemon already follows).
- *
- * Same workspace / entitlement / kind:live gates as `publishLiveManifestViaToken`.
- * Refuses tokens bound to a specific DS (PR-review ephemerals can't bootstrap
- * new rows). Idempotent on slug collisions: it returns the existing row's id
- * so concurrent first-publishes and editor/CI races don't fail.
+ * Token-authed bootstrap for `statecraft publish`'s first-publish path when no
+ * row exists at `slug`. Inserts a bare `manifestSource: 'ci'` row (bundle
+ * fields filled by the subsequent `publishLiveManifestViaToken`). Rejects
+ * `boundDesignSystemId` tokens and is idempotent on slug collisions.
  */
 export const bootstrapDesignSystemForToken = mutation({
   args: {
@@ -2498,20 +2292,11 @@ export const deleteStorageIds = mutation({
 });
 
 // -----------------------------------------------------------------------------
-// Dev helpers (admin-invoked via `npx backend run`). Used by the PR-review
-// ephemeral-DS smoke-test recipe in services/journey-worker/SMOKE_TEST.md.
+// Internal test helpers
 // -----------------------------------------------------------------------------
 
-// Seeds a stub canonical DS row for the workspace. Used when the smoke test
-// runs against a dev deployment that has no real DS yet. The row carries
-// `manifestSource: 'ci'` + a minimal `generatedStatecraftYaml` so the
-// ephemeral DS path's reads (in `prepareImportDesignSystemRow` and the
-// detect-DS-diff fallback) have a non-empty value to work with. Caller
-// supplies a slug to keep this idempotent across re-runs of the recipe.
-// Mirrors `listForWorkspace`'s row-filtering logic without the user-auth
-// gate. Lets smoke tests verify that ephemeral PR-scoped DS rows really
-// are hidden from the picker without standing up an authenticated CLI
-// session. Pure read, no writes.
+// Mirrors `listForWorkspace`'s row-filtering logic without the user-auth gate
+// so smoke tests can verify ephemeral PR-scoped DS rows stay hidden. Pure read.
 export const _devListForWorkspaceFiltered = internalMutation({
   args: { workspaceId: v.id('workspaces') },
   handler: async (ctx, { workspaceId }) => {

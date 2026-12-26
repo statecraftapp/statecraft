@@ -1,40 +1,12 @@
-// Post-flight headless render harness. After the agent commits its states,
-// this module loads the design system's published JS bundle in a JSDOM
-// realm, then renders each state's source. Render exceptions are caught
-// and returned per-state so the agent loop can feed them back into a
-// refinement turn.
+// Post-flight headless render harness: loads the DS bundle in JSDOM and runs
+// in-process SSR for each committed state so render exceptions feed back to
+// the agent loop.
+//   React: JSX → @babel/standalone → React.createElement → renderToStaticMarkup
+//   Vue:   <template> → @vue/compiler-dom → render fn → renderToString (see `vueRender.ts`)
 //
-// Both frameworks take the same shape: in-process SSR under JSDOM, with no
-// browser and no iframe anywhere.
-//
-//   React:  JSX → @babel/standalone → React.createElement → renderToStaticMarkup
-//   Vue:    <template> → @vue/compiler-dom → render fn → renderToString
-//
-// The Vue half lives in `vueRender.ts` (issue #245). Everything up to the
-// render call (bundle loading, peer resolution, error classification, the
-// per-state result shape) is shared.
-//
-// What this catches:
-//   - The "o.default is undefined" class: runtime undefined access during
-//     synchronous render (the bug that triggered Phase 3).
-//   - Missing component statics that the static check can't see
-//     (e.g., `<Header.LeftItem>` when `LeftItem` wasn't attached after
-//     tree-shaking). Vue needs an explicit AST check for this, since it
-//     warns rather than throwing. See `vueRender.ts`.
-//   - Components that throw during render (React) or in `setup()`/render (Vue),
-//     most often because the frame doesn't supply a theme or provider a
-//     component reads.
-//
-// What this does not catch, in either framework:
-//   - Anything that only runs once the component is on a real, laid-out page:
-//     React effects (`useEffect`, `useLayoutEffect`), Vue's `onMounted` and
-//     template refs, self-measurement.
-//   - Layout and styling issues. JSDOM has no layout engine.
-//   - Async errors after the initial paint.
-//
-// The MVP trade is intentional: the dominant failure class from real
-// imports is synchronous undefined-access during render. Effect-only
-// errors can be covered by a Playwright-backed phase later if needed.
+// Catches synchronous render/`setup()` throws and missing component statics.
+// Does NOT catch post-mount effects (`useEffect`/`onMounted`), layout/CSS, or
+// async errors after initial paint (JSDOM has no layout engine).
 
 import { compileFunction } from 'node:vm';
 import { createRequire } from 'node:module';
@@ -240,22 +212,16 @@ export interface DsComponentRenderRunResult {
 }
 
 /**
- * Mount each design-system component once, headless, using the same insert
- * snippet the canvas palette would drop and the same provider stack the
- * canvas wraps it in (router + the bundle's `frameComponent`). Reproduces
- * the "validates + builds but throws on render" class, e.g. a react-jss
- * component reading `theme` from a context the frame doesn't supply.
- *
- * The bundle bytes come from a local file (emitted by `statecraft publish
- * --build-only --emit-bundle`), so this needs no Backend round-trip. Never
- * throws: a bundle-load failure surfaces as a per-component error so the
- * agent gets concrete feedback rather than a silent green light.
- */
-/**
  * Resolve a bare specifier to a module, or `undefined` to fall through.
  * See the `peerResolve` call in `requireShim`.
  */
 export type PeerResolve = (id: string) => unknown;
+
+/**
+ * Mount each DS component once headlessly with the canvas provider stack
+ * (router + `frameComponent`) against a local bundle file. Never throws; load
+ * failures surface as per-component errors.
+ */
 
 export async function renderDsComponents(args: {
   framework: 'react' | 'vue';
@@ -522,21 +488,10 @@ function importMetaValue(baseDir: string | undefined): Record<string, unknown> {
 }
 
 // ------ Babel ESM→CJS transform cache -------------------------------------
-//
-// Transforming a code-split design system (e.g. 128+ chunks) through
-// `@babel/standalone` is synchronous and CPU-bound. Two layers avoid redundant
-// work without altering output or source-map composition:
-//
-//   1. An in-memory bounded LRU cache keyed by SHA-256 of version + filename +
-//      source + inputSourceMap. Eliminates repeated transforms across
-//      `loadBundleScopeFromText`'s up-to-8× bare-global retry loop and across
-//      repeated renders within the same process.
-//   2. An optional bounded on-disk cache (using `STATECRAFT_BABEL_CACHE_DIR` or
-//      `os.tmpdir()/statecraft-babel-cache`; disabled when set to `0`/`false`/
-//      `off`/`none`). Lets repeated `tsx` child-process checks reuse previous
-//      transforms across invocations. Writes are atomic (unique temp file +
-//      rename) and every filesystem error is swallowed so read-only/sandboxed
-//      environments never fail.
+// Two-layer cache for synchronous `@babel/standalone` chunk transforms:
+// 1. In-memory LRU keyed by SHA-256 of version + filename + source + inputSourceMap.
+// 2. Optional atomic on-disk cache (`STATECRAFT_BABEL_CACHE_DIR` or tmpdir;
+//    disable with `0`/`false`/`off`/`none`). All FS errors are swallowed.
 
 const BABEL_CACHE_VERSION = 'sc-esm-cjs-v1';
 const MEMORY_TRANSFORM_CACHE_MAX = 512;
@@ -965,36 +920,13 @@ function loadBundleScopeOnce(
   realm.TextEncoder ??= TextEncoder;
   realm.TextDecoder ??= TextDecoder;
 
-  // Build a tiny module-resolution shim for the bundle's `import` statements.
-  // Published kind:live bundles externalize `react` and `react-dom`; the
-  // bundle text uses `import …from "react"` etc. We rewrite those to
-  // direct accesses on a passed-in stash.
-  //
-  // The simpler path: convert the bundle to an evaluatable module that
-  // receives its peers as arguments. We treat the bundle as an ESM module
-  // and load via dynamic import on a data URL, with `react` / `react-dom`
-  // resolved via a tiny in-bundle import map injected as the loader.
-  //
-  // For v1 we evaluate as classic script. Most published bundles inline
-  // their peers; the ones that don't will fail here with a recognizable
-  // error and we surface that as `fatal` upstream.
-
-  // Many Vite/esbuild library bundles ship an immediately-executed
-  // IIFE that assigns named exports to a passed object. The shape that
-  // works for our case: `(function(exports){ … })(exports)`. We invoke
-  // the bundle source inside a Function with `exports`, `module`, `React`
-  // and `ReactDOM` provided.
-
   const exportsObj: Record<string, unknown> = {};
   const moduleObj: { exports: unknown } = { exports: exportsObj };
   const chunkCache = new Map<string, Record<string, unknown>>();
 
-  // Source map per compiled module, keyed by the absolute path we compile it
-  // under. Two things ride on this map (issue #257): it is how a stack frame
-  // is recognised as belonging to the bundle rather than to a peer we
-  // supplied, and it is how the frame is walked back to the repo's own
-  // source. An entry with no map (older CLI, or the published-URL path) is
-  // recorded as `null`, still ours but unmapped.
+  // Source map per compiled module, keyed by absolute path: distinguishes
+  // bundle frames from host peers and maps positions back to repo source.
+  // Entries without maps are recorded as `null`.
   const moduleMaps = new Map<string, TraceMap | null>();
   const entryFilename = entryPath ?? '<ds-bundle>';
 
@@ -1018,44 +950,17 @@ function loadBundleScopeOnce(
     );
   }
 
-  // Resolve the bundle's `require(...)` calls. Dispatches on the
-  // workerResolver kinds defined in `src/adapters/hostPeers.ts` (issue
-  // #74's single source of truth):
-  //
-  //   - `pinned-react` (the `react` specifier): return the worker's
-  //     React instance so context providers + element identity match
-  //     what the harness wraps each render in.
-  //   - `pinned-vue` (`vue`, `@vue/runtime-dom`, `@vue/runtime-core`): return
-  //     the worker's single Vue instance, for a stronger version of the same
-  //     reason. Vue's vnode markers (`Fragment`, `Text`, …) are plain
-  //     `Symbol()` rather than `Symbol.for()`, so two runtime copies produce
-  //     vnodes the other copy silently refuses to render, and since `vue`'s
-  //     dist build inlines runtime-dom and runtime-core, a plain
-  //     `cjsRequire('@vue/runtime-core')` would be that second copy.
-  //   - `shim` (the `next/*` set): return a Node-side inert shim from
-  //     `peerShims.ts`. The real Next packages can't run standalone, and
-  //     a bundle's `import "next/link"` would otherwise crash, tainting
-  //     every component as `bundle_load_failed` from one shared cause.
-  //   - `worker-node` (everything else in the manifest) + anything not
-  //     in the manifest: fall through to `cjsRequire`. The worker's
-  //     `package.json` installs every `worker-node` peer (clsx, the
-  //     emotion stack, styled-components, `@vue/shared`, …); `scripts/check-
-  //     peer-parity.ts` gates this on each push so the install list can't
-  //     drift back out of sync.
-  //
-  // The `react-dom`, `react-dom/client` and jsx-runtime cases were removed as
-  // redundant, since they fell through to cjsRequire anyway. `@vue/shared` is
-  // deliberately absent too: it is stateless utilities, so a second copy is
-  // harmless.
+  // Resolve bundle `require(...)` per `src/adapters/hostPeers.ts`:
+  // - `pinned-react` (`react`): worker's React so context/element identity match.
+  // - `pinned-vue` (`vue`, `@vue/runtime-dom`, `@vue/runtime-core`): worker's
+  //   single Vue instance, because vnode markers (`Fragment`, `Text`, ...) use
+  //   plain `Symbol()` (not `Symbol.for()`), so two copies cannot interop.
+  // - `shim` (`next/*`): inert Node shims from `peerShims.ts`.
+  // - Everything else (including stateless `@vue/shared`): falls through to
+  //   `cjsRequire` (kept in sync by `scripts/check-peer-parity.ts`).
   const requireShim = (id: string): unknown => {
-    // Relative specifiers are the bundle's own chunks, not peers. A design
-    // system whose components code-split builds to a small re-export entry plus
-    // a tree of siblings (vue3-element-admin emits 128 behind a 922-byte entry),
-    // and sending those through `cjsRequire` looks for
-    // `./assets/bundle-entry-X.js` in the worker's node_modules. It fails with
-    // "the worker's node_modules does not provide it", which reads as a missing
-    // dependency, is nothing of the kind, and taints every component in the run
-    // from one shared cause.
+    // Relative specifiers are the bundle's own chunks, not peers; load them
+    // from `baseDir` instead of falling through to `cjsRequire`.
     if (id.startsWith('.')) {
       if (!baseDir) {
         throw new Error(
@@ -1074,17 +979,8 @@ function loadBundleScopeOnce(
     if (id === 'react') return React;
     const nextShim = resolveNextShim(id, React);
     if (nextShim !== undefined) return nextShim;
-    // An injected table, consulted before the worker's `node_modules`.
-    //
-    // It exists for the daemon's `project check`, which ships this harness as
-    // one self-contained `.mjs` inside the CLI binary and therefore has no
-    // `node_modules` beside it — every peer the fall-through below would have
-    // resolved is instead compiled in and handed over here. The set is closed
-    // and small: a `kind: live` bundle only emits bare imports for the identity
-    // externals (`REACT_IDENTITY_EXTERNALS` / `VUE_IDENTITY_EXTERNALS` in
-    // `bundler.rs`), because issue #280 stopped externalising everything else.
-    //
-    // Absent for the worker, which keeps the fall-through unchanged.
+    // Injected peer table for the CLI's self-contained bundle (no `node_modules`
+    // beside it). Absent for the worker, which falls through to `cjsRequire`.
     if (peerResolve) {
       const injected = peerResolve(id);
       if (injected !== undefined) return injected;
@@ -1102,23 +998,11 @@ function loadBundleScopeOnce(
     }
   };
 
-  // DOM globals jsdom does provide, forwarded so the bundle can reach them as
-  // bare identifiers. `window` is already a parameter, so `window.Node` works,
-  // but minified library code writes `node.nodeType === Node.ELEMENT_NODE` and
-  // `Math.round(x * devicePixelRatio)`, and a bare identifier resolves past
-  // these function parameters into Node.js's global scope, where no DOM exists.
-  //
-  // The list is derived from `globals.browser ∩ Object.getOwnPropertyNames(realm)`
-  // minus a stated deny-list, rather than curated by hand. See `realmGlobals.ts`
-  // for why that inverts a list rather than deleting one. The predecessor was 33
-  // names added one failed import at a time, and it is now a test fixture in
-  // `scripts/check-realm-globals.ts` rather than production config.
-  //
-  // Computed before the shims below are installed. Every shim name is also
-  // a `globals.browser` name, so once written onto the realm it would satisfy
-  // this intersection too and land in both lists, producing a duplicate
-  // parameter name, which under the Babel-emitted `"use strict"` is a hard
-  // SyntaxError on every chunk of every design system.
+  // Forward jsdom DOM globals as bare identifiers (derived in `realmGlobals.ts`
+  // via `globals.browser ∩ Object.getOwnPropertyNames(realm)` minus deny-list).
+  // Must run BEFORE `browserShims` are installed onto `realm`, or shimmed
+  // browser globals would appear in both lists and cause a strict-mode
+  // duplicate-parameter `SyntaxError`.
   const forwarded = resolveForwardedGlobals(realm);
   if (forwarded.unbindable.length > 0) {
     log.warn('render harness: realm globals skipped (not bindable as identifiers)', {
@@ -1126,26 +1010,10 @@ function loadBundleScopeOnce(
     });
   }
 
-  // Browser globals jsdom (25.x) doesn't implement.
-  //
-  // This realm otherwise looks like a browser: `window` is defined, so a
-  // library's `IN_BROWSER` check passes and it goes on to touch APIs jsdom has
-  // never had. VUE_SUPPORT.md names this hazard as the reason the harness
-  // renders SSR-only rather than mounting into jsdom, but SSR reaches some of
-  // them anyway, because component libraries feature-detect and subscribe during
-  // `setup()` rather than only in `onMounted`.
-  //
-  // Every shim below is deliberately inert. The pass produces no layout, so
-  // there is no size to report, nothing can intersect, and no media query can
-  // match; a stub that invented callbacks would be describing a page that does
-  // not exist. `CSS.supports` answers `false` for the same reason, which also
-  // sends libraries down their conservative fallback path.
-  //
-  // Without these the bundle dies at module scope or in `setup()` with a bare
-  // "X is not defined" naming neither the design system nor the cause, and every
-  // component in the run reports as broken when the canvas renders them fine.
-  // That false failure blocks a legitimate run and sends the agent refining code
-  // that was never broken.
+  // Inert shims for browser APIs missing from jsdom 25.x that component
+  // libraries touch at module scope or in `setup()` during SSR. Deliberately
+  // inert (no layout exists in jsdom; `CSS.supports` returns `false` so
+  // libraries take their conservative fallback).
   class InertObserver {
     observe(): void {}
     unobserve(): void {}
@@ -1199,19 +1067,9 @@ function loadBundleScopeOnce(
       }
     },
   };
-  // Only fill genuine gaps, and put them on the realm as well as in scope: a
-  // bare `ResizeObserver` is a free identifier resolved through the function
-  // parameters below, but `window.ResizeObserver` and `'matchMedia' in window`
-  // read the realm, and libraries use both spellings.
-  //
-  // These are the complement of the derived forwards above: names
-  // `globals.browser` has that jsdom does not implement. That relationship
-  // cannot be automated in this direction: the complement is ~830 names
-  // including `AudioContext` and `XRSession`, and we cannot invent an
-  // implementation for an arbitrary one. `scripts/check-realm-globals.ts`
-  // asserts it instead, including that jsdom still lacks each of these: were a
-  // future jsdom to implement `ResizeObserver`, our inert stub would become a
-  // silent downgrade with nobody noticing either way.
+  // Fill only missing globals, installing on both `realm` and function scope
+  // so both bare `ResizeObserver` and `window.ResizeObserver` resolve.
+  // `scripts/check-realm-globals.ts` verifies jsdom still lacks each shim.
   const shimNames = Object.keys(browserShims).filter((name) => realm[name] == null);
   for (const name of shimNames) {
     realm[name] = browserShims[name];
@@ -1230,19 +1088,13 @@ function loadBundleScopeOnce(
   // a chunk observe a different global set than the entry did.
   const injectedValues = injectedNames.map((name) => realm[name]);
 
-  // Deny-listed names, bound to `undefined`. Declining to pass a name does not
-  // withhold it: each module body is compiled in the worker's own context
-  // (`compileFunction`, below), so a bare reference
-  // resolves outward into the worker's own Node scope, and Node supplies
-  // `fetch` and `WebSocket` as real globals. Measured: a probe bundle asserting
-  // `typeof WebSocket === 'undefined'` failed with `typeof=function` before
-  // this existed, meaning the network was reachable from a render check for
-  // as long as the harness has existed. `bce27f5` only ever closed the
-  // `XMLHttpRequest` / `FileReader` half, and only because Node lacks those.
-  // `import.meta` is rewritten to this identifier by importMetaPlugin above.
+  // `import.meta` is rewritten to this identifier by `importMetaPlugin`.
   injectedNames.push(IMPORT_META_BINDING);
   injectedValues.push(importMetaValue(baseDir));
 
+  // Shadow deny-listed globals (`fetch`, `WebSocket`, etc.) to `undefined` as
+  // function parameters: `compileFunction` runs in the worker's Node context,
+  // so omitting a parameter would let bare references reach Node's globals.
   for (const name of forwarded.shadowed) {
     if (injectedNames.includes(name)) continue;
     injectedNames.push(name);

@@ -1,16 +1,9 @@
-//! The folder-sync supervisor: every project and workspace engine, the root
-//! file watcher, the discovery loop that keeps them matched to what the user
-//! can see, and the health loop that writes the heartbeat.
+//! Folder-sync supervisor: manages project and workspace engines, the root
+//! file watcher, the discovery loop, and the health/heartbeat loop.
 //!
-//! It used to live in the desktop app (`daemon/tray/src-tauri/src/state.rs`),
-//! with a thinner copy in `statecraft sync`. Both now host this one, so the
-//! two cannot drift: the desktop app runs it in-process when it is pointed at
-//! a team server, and `statecraft sync` runs it everywhere else, including as
-//! a child of the local stack.
-//!
-//! The host supplies three hooks (`SyncHooks`) for the things only it can do:
-//! tell its UI that design-system state changed, rebuild a menu when watcher
-//! health changes, and react to a session the server has ended.
+//! Shared by the desktop app (team server mode) and `statecraft sync`. Hosts
+//! provide optional [`SyncHooks`] for UI state updates, watcher health changes,
+//! and session termination.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -37,21 +30,12 @@ use crate::watcher::{self, EngineRoutes, RootWatcher, CANARY_INTERVAL};
 use crate::workspace_sync_engine::WorkspaceSyncEngine;
 use crate::workspace_watcher::WorkspaceFolderWatcher;
 
-/// How often the background discovery loop polls Backend for changes to the
-/// user's accessible-project set. This is also the loop that detects project
-/// renames (a changed slug → move the on-disk folder), so the interval bounds
-/// how long a rename takes to roundtrip to the tray. `reconcile_projects` is a
-/// cheap project-list fetch. Per-project Yjs polling is separate (~2s).
+/// Discovery poll cadence for accessible projects and renames (per-project Yjs
+/// polling is separate at ~2s).
 const DISCOVERY_INTERVAL: Duration = Duration::from_secs(5);
 
-/// Backoff schedule for a project whose `SyncEngine::start` keeps failing,
-/// indexed by attempt count.
-///
-/// The first retry is deliberately immediate (the next discovery tick): the
-/// common cause is a transient network or Backend blip, and those recover at
-/// once. The tail exists because `SyncEngine::start` is several Backend round
-/// trips plus disk IO, so a project that is genuinely broken (a corrupt doc,
-/// a permission it will never get) must not re-run that every 8 seconds.
+/// Per-project backoff schedule when `SyncEngine::start` fails. First retry is
+/// immediate for transient blips; tail prevents hammering broken projects.
 const ENGINE_RETRY_BACKOFF: [Duration; 5] = [
     Duration::from_secs(0),
     Duration::from_secs(30),
@@ -60,11 +44,7 @@ const ENGINE_RETRY_BACKOFF: [Duration; 5] = [
     Duration::from_secs(15 * 60),
 ];
 
-/// Why a project has no engine, and when to try again.
-///
-/// Kept per project rather than as a single "reconcile failed" flag because the
-/// failures are independent: one project with a bad document must not delay the
-/// other 139.
+/// Per-project retry state so one failing project does not delay others.
 #[derive(Clone, Debug)]
 struct EngineFailure {
     /// Consecutive failed starts. Indexes `ENGINE_RETRY_BACKOFF`, saturating.
@@ -84,25 +64,14 @@ impl EngineFailure {
     }
 }
 
-/// How many project engines start at once during a reconcile.
-///
-/// `SyncEngine::start` is a few Backend round trips plus disk IO, so the ceiling
-/// that matters is in-flight requests against one deployment rather than CPU.
-/// Small enough not to look like a thundering herd from the server's side, and
-/// large enough that 140 projects takes under a minute (issue #265).
+/// Max concurrent `SyncEngine::start` calls during reconcile (bounded to avoid
+/// overwhelming the backend while keeping large-workspace startup fast).
 const PROJECT_START_CONCURRENCY: usize = 8;
 
-/// Cadence of the health loop (folder-follow, watcher supervision, heartbeat,
-/// health hook). Must stay comfortably under
-/// [`daemon_status::STALE_AFTER_MS`]: a heartbeat written slower than readers
-/// judge staleness reports a healthy daemon as wedged. 8s against 30s leaves
-/// room for three missed ticks.
+/// Health loop cadence (folder-follow, watcher supervision, heartbeat).
+/// Must stay well under [`daemon_status::STALE_AFTER_MS`] (asserted below).
 pub const HEALTH_INTERVAL: Duration = Duration::from_secs(8);
 
-/// The two numbers live in different modules (the writer here, the reader in
-/// `daemon_status`), so nothing would fail if one drifted past the other. The
-/// daemon would just start reporting itself wedged. Pinned at compile time
-/// rather than left to a comment.
 const _: () = assert!(
     HEALTH_INTERVAL.as_millis() * 2 < daemon_status::STALE_AFTER_MS as u128,
     "the heartbeat must be written at least twice per staleness window",
@@ -189,10 +158,8 @@ struct Inner {
     auth: Option<StoredAuth>,
     folder: Option<PathBuf>,
     engines: Vec<Arc<SyncEngine>>,
-    /// One recursive FSEvents stream over the whole sync root, routing events to
-    /// the right project by path prefix (#189). Replaces the old one-watcher-
-    /// per-project pool that starved macOS event delivery under load. `None`
-    /// until the first project engine starts.
+    /// Single recursive FSEvents stream over the sync root, routing events by
+    /// path prefix. `None` until the first project engine starts.
     root_watcher: Option<RootWatcher>,
     /// Live folder→engine map the `root_watcher` reads to route events. Mutated
     /// as projects are added/removed; the OS watch itself never changes.
@@ -206,20 +173,11 @@ struct Inner {
     /// materialised a folder for, not just the ones with projects.
     workspaces: Vec<WorkspaceStatus>,
     auth_expired: bool,
-    /// Whether the first `reconcile_projects` has completed (success or
-    /// failure) since the most recent sign-in. False between sign-in and
-    /// the first reconcile finishing, which lets the frontend show a "Loading
-    /// projects…" skeleton rather than a misleading "no workspaces" empty
-    /// state. Reset to false on logout.
+    /// True after the first `reconcile_projects` finishes since sign-in (reset on logout).
     projects_loaded: bool,
-    /// Startup progress, for the heartbeat file and the account screen. It
-    /// answers "is it stuck, or is it still coming up?", which nothing could
-    /// answer before issue #265.
+    /// Startup progress for the heartbeat file and account screen.
     startup: daemon_status::StartupPhase,
-    /// Most recent reconcile_projects error message. `Some` when the
-    /// last attempt failed, `None` after a successful reconcile or
-    /// before the first attempt. Surfaced in the UI as a callout above
-    /// the projects list.
+    /// Most recent `reconcile_projects` error, or `None` when healthy.
     projects_error: Option<String>,
     /// Projects whose engine failed to start, keyed by project id, with the
     /// backoff that governs when to try again. An entry is removed the moment
@@ -323,26 +281,15 @@ fn watcher_status(g: &Inner) -> WatcherStatus {
     }
 }
 
-/// Start the root watcher, or replace one that can no longer do its job.
-///
-/// The question is liveness, not existence. This used to be
-/// `if root_watcher.is_none()`, and `None` is written in exactly one place,
-/// `stop_all`, so a watcher that was alive but deaf, dead, or pointed at a
-/// stale sync root was never replaced: the 8s discovery loop reconciled
-/// forever and never looked at it, the menu bar still read "Synced", and
-/// relaunching the app was the only cure.
-///
-/// Takes the already-held `Inner` guard so the reconcile merge can call it
-/// without dropping and re-acquiring mid-merge. Returns whether it (re)started.
+/// Start or replace the root watcher if [`watcher::needs_restart`] reports it
+/// missing, dead, stalled, or pointed at a stale root. Takes the held `Inner`
+/// guard so callers can invoke it mid-merge. Returns whether it (re)started.
 fn ensure_root_watcher_locked(g: &mut Inner, folder: &Path) -> bool {
     let health = g.root_watcher.as_ref().map(|w| w.health());
     let Some(reason) = watcher::needs_restart(health.as_ref(), folder, STALL_GRACE) else {
         return false;
     };
-    // A first start is not a restart. The count answers "is this watcher
-    // dying repeatedly?", so starting from 1 on every healthy launch would
-    // make the number that separates "died once" from "keeps dying" read as
-    // a fault on a daemon that has had none.
+    // Only count replacements as restarts, not the initial launch.
     let replacing = g.root_watcher.is_some();
     if replacing {
         tracing::warn!(
@@ -350,9 +297,7 @@ fn ensure_root_watcher_locked(g: &mut Inner, folder: &Path) -> bool {
             folder.display(),
         );
     }
-    // Drop the old watcher before starting the new one. Two FSEvents streams
-    // over one root would double-deliver every event, and that aggregate
-    // stream pressure is what #189 was about.
+    // Drop the old watcher before starting the new one to avoid overlapping FSEvents streams.
     g.root_watcher = None;
     let routes = Arc::clone(&g.routes);
     match RootWatcher::start(folder.to_path_buf(), routes) {
@@ -378,16 +323,9 @@ fn ensure_root_watcher_locked(g: &mut Inner, folder: &Path) -> bool {
     }
 }
 
-/// Whether `current` already points at `desired`, comparing canonicalised
-/// forms so `/tmp` and `/private/tmp` (or a trailing slash, or a symlinked
-/// home) don't read as a change. Falls back to the literal path when
-/// canonicalisation fails, so a folder that doesn't exist yet still compares
-/// equal to itself.
-///
-/// This matters because the CLI canonicalises before writing `settings.json`
-/// and the tray's folder picker historically did not, so the two writers could
-/// spell the same directory differently. A false "changed" here restarts every
-/// engine on every discovery tick.
+/// Compare canonicalised paths (falling back to literal when non-existent) so
+/// symlinks like `/tmp` vs `/private/tmp` or trailing slashes do not trigger
+/// spurious engine restarts.
 fn same_folder(current: Option<&Path>, desired: &Path) -> bool {
     let Some(current) = current else {
         return false;
@@ -716,20 +654,8 @@ impl SyncDaemon {
         }
     }
 
-    /// Reconcile the in-memory sync root against `settings.json`, adopting a
-    /// change made by another process. Returns whether the folder switched.
-    ///
-    /// `settings.json` is per-machine state shared by the tray and the CLI
-    /// (`statecraft config set sync-folder`, `statecraft sync <folder>`), but
-    /// the tray used to read it once, in `bootstrap`. A CLI folder change
-    /// therefore left the tray watching, and syncing to and from, the old root
-    /// indefinitely while the menu still read "Synced". Observed in the wild as
-    /// 94 minutes of CLI edits into a folder nothing was watching, resolved
-    /// only by quitting and relaunching the app.
-    ///
-    /// Called from the discovery loop with no locks held, so it can take `inner`
-    /// freely. A read failure does not tear anything down: a transiently
-    /// unreadable settings file must not stop sync.
+    /// Adopt a sync-folder change written to `settings.json` by another process.
+    /// Returns whether the folder switched. Ignores transient read failures.
     pub async fn follow_settings_folder(&self, force: bool) -> bool {
         let Some(desired) = crate::settings::load_sync_folder() else {
             return false;
@@ -741,14 +667,7 @@ impl SyncDaemon {
         if same_folder(current.as_deref(), &desired) {
             return false;
         }
-        // Anti-thrash floor. `same_folder` should make this unreachable; it
-        // exists so a bug there degrades to one switch per minute rather than a
-        // permanent teardown/rebuild loop.
-        //
-        // `force` skips it, because the floor protects the automatic loop and
-        // was never meant to throttle a person. Without the exemption, clicking
-        // "Restart file watching" within a minute of a folder change does
-        // nothing, and that is when the user is most likely to click it.
+        // Anti-thrash floor for the automatic loop; `force` bypasses it for explicit user actions.
         if !force && since_switch.is_some_and(|t| t.elapsed() < MIN_FOLDER_SWITCH_INTERVAL) {
             tracing::debug!(
                 "[settings] deferring folder switch to {} — within the {}s anti-thrash floor",
@@ -801,13 +720,8 @@ impl SyncDaemon {
         }
     }
 
-    /// Tell the host when watcher health changes.
-    ///
-    /// The desktop app's menu isn't rebuilt on a timer, so without this a
-    /// watcher that died between clicks would keep reading "Synced" until the
-    /// user happened to trigger a rebuild. Gated on change so the common case
-    /// (healthy, every discovery tick) costs one struct comparison. The hook must not
-    /// block: it runs on the health loop.
+    /// Notify `hooks.on_health_change` only when [`WatcherStatus`] transitions.
+    /// Hook must not block (runs on the health loop).
     async fn report_health_change(&self) {
         let current = {
             let g = self.inner.lock().await;
@@ -825,13 +739,8 @@ impl SyncDaemon {
         }
     }
 
-    /// Supervise the root watcher: (re)start it if it's missing, dead, stalled,
-    /// or watching the wrong folder. Rescans every project when it does, since
-    /// a watcher that wasn't delivering means edits were missed.
-    ///
-    /// Called from the discovery loop as well as the reconcile merge. The loop
-    /// is the important one: the steady state is a reconcile that adds and
-    /// removes nothing, which is exactly when the watcher was never re-examined.
+    /// (Re)start the root watcher if missing, dead, stalled, or pointed at a stale
+    /// root, and rescan all project engines when it restarts.
     pub async fn ensure_root_watcher(&self, folder: &Path) {
         let engines = {
             let mut g = self.inner.lock().await;
@@ -853,20 +762,9 @@ impl SyncDaemon {
         self.reconcile_projects().await
     }
 
-    /// Diff the currently-running engine pool against Backend's accessible-
-    /// project list and apply changes incrementally. Idempotent and safe to
-    /// call repeatedly: the background discovery loop invokes this every
-    /// `DISCOVERY_INTERVAL`, and `sync_now` calls it on demand as part of
-    /// the user-triggered full-sync path.
-    ///
-    /// Adds: new engines + folders + workspace engines for newly-granted
-    /// projects/workspaces. Removes: stops engines for projects/workspaces
-    /// the user no longer has access to (folders are left on disk; never
-    /// auto-delete user data). Unchanged: untouched, preserving Yjs state,
-    /// in-flight flushes, and the user's presence badge.
-    ///
-    /// Writability and sync-root docs are (re)written idempotently via
-    /// `write_if_changed`, so cycles where nothing changed are cheap.
+    /// Incrementally diff the running engine pool against Backend's accessible
+    /// project list (idempotent). Starts new engines, stops revoked ones (never
+    /// deleting user folders), and leaves unchanged engines intact.
     pub async fn reconcile_projects(&self) -> Result<()> {
         let result = self.reconcile_projects_inner().await;
         // Always flip `projects_loaded` to true after the first attempt
@@ -899,16 +797,9 @@ impl SyncDaemon {
         result
     }
 
-    /// User-triggered "Sync now". Does what the 30s discovery loop +
-    /// per-workspace poll loop do, but immediately and concurrently:
-    /// reconcile the project/workspace set, then force a `pull_and_apply`
-    /// on every running workspace engine so DS list changes made via the
-    /// CLI or web editor land without waiting on each engine's
-    /// individual back-off.
-    ///
-    /// Returns Ok if the project reconcile succeeded. Individual ws-engine
-    /// pull failures are logged but don't fail the call, since one stuck
-    /// workspace shouldn't block the others' results from reaching the UI.
+    /// User-triggered full sync: adopt folder changes, repair watcher, reconcile
+    /// projects, and force `pull_now` on all workspace engines concurrently.
+    /// Individual workspace pull failures are logged without failing the call.
     pub async fn sync_now(&self) -> Result<()> {
         // Make this a repair rather than only a refresh. When the menu is
         // showing "Restart file watching" these two lines are the fix: adopt a
@@ -1017,11 +908,8 @@ impl SyncDaemon {
                         .with_token(&auth.token)
                         .with_refresh_token(auth.refresh_token.clone())
                         .with_persist_callback(auth::persist_refresh_callback())
-                        // Without the load callback this client has no sibling check at
-                        // all: it would POST its cached refresh token even after another
-                        // process rotated it, and this is the loop that calls
-                        // `mark_expired()` on a 401, so the one client missing it was the
-                        // one best placed to log everyone out. See issue #248.
+                        // Load callback checks for sibling-rotated refresh tokens before
+                        // posting a stale token that would trigger `mark_expired()` on 401.
                         .with_load_callback(auth::load_callback())
                 })
                 .clone();
@@ -1199,22 +1087,10 @@ impl SyncDaemon {
             .map(|(id, _, _)| id.clone())
             .collect();
 
-        // Keyed on which projects have a live engine, not on
-        // `current_statuses`.
-        //
-        // `current_statuses` comes from `g.projects`, which the commit block
-        // builds from the whole fetched list regardless of whether each engine
-        // started. Filtering on it meant a project whose `SyncEngine::start`
-        // failed was immediately recorded as "current" with nothing behind it,
-        // so this filter excluded it on every subsequent pass and it was never
-        // retried until the tray was relaunched. A transient failure (a network
-        // blip mid-`pull_and_apply`, a Backend hiccup) silently dropped that one
-        // project from sync for the rest of the session, while the status line
-        // kept counting it as synced.
-        //
-        // Retrying is safe against folder claims: `claims` is rebuilt every
-        // reconcile and seeded only from live engines, so a project with no
-        // engine holds no claim and cannot collide with its own earlier attempt.
+        // Filter against live engines rather than `current_statuses` (which
+        // includes projects whose start failed) so failed starts are retried
+        // once their backoff expires. Retrying is safe because folder claims
+        // are seeded only from live engines.
         let now = Instant::now();
         let added_projects: Vec<&ProjectSummary> = fetched
             .iter()
@@ -1320,14 +1196,8 @@ impl SyncDaemon {
         let missing = self.send_local_deletes(&client, &folder, &server_id, &fetched).await?;
 
         // --- Restart phase ----------------------------------------------------
-        // Stop the engines that need a fresh start, so the project phase below
-        // links and starts them again:
-        //
-        // - the project was renamed, and its folder may follow the new name
-        // - the sync folder was chosen again, so the project has no link to it
-        // - the folder is gone from its place, because it was moved or deleted
-        // - the project's history was reset on the server (for example by a
-        //   framework rebase), so the engine holds content from before it
+        // Stop engines that need re-linking or a fresh start (renamed, unlinked,
+        // missing folder, or server history reset).
         let unlinked: HashSet<String> = {
             let links = FolderLinks::open(&folder, &server_id)?;
             fetched
@@ -1367,20 +1237,9 @@ impl SyncDaemon {
             .collect();
 
         // --- Additions phase A: workspaces ----------------------------------
-        // Design-system sync, and with it `WorkspaceFolderWatcher`, the only
-        // thing that hears a build request. There is no IPC: both `statecraft
-        // live build` and the tray's Rebuild button reach us as an mtime bump
-        // on a repo's `statecraft.yaml`. Until this loop has run, nothing is
-        // listening for a build, and the CLI gives up after 60s with "the
-        // daemon never started a build". On a 140-project account that happened
-        // every time, because this used to run after every project engine had
-        // started, one at a time (issue #265).
-        //
-        // `link_workspaces` has to stay ahead of it: it names the folder.
-        //
-        // Keep track of which workspace ids we just started so the AGENTS.md
-        // regen step below can find them in `added_ws_engines` as well as the
-        // existing Inner pool.
+        // Start workspace engines and `WorkspaceFolderWatcher`s before project
+        // engines so `statecraft.yaml` build triggers are serviced immediately.
+        // Requires `link_workspaces` to have run first.
         let mut added_ws_engines: Vec<Arc<WorkspaceSyncEngine>> = Vec::new();
         let mut added_ws_watchers: Vec<WorkspaceFolderWatcher> = Vec::new();
         for (ws_id, ws_slug, _ws_name) in &added_workspaces {
@@ -1417,14 +1276,7 @@ impl SyncDaemon {
         }
 
 
-        // Commit the workspace half now rather than at the end. This loop was
-        // moved up so the watcher is live before the project engines start;
-        // leaving the pool merge until after them would put it back behind the
-        // wait it was moved out of.
-        //
-        // `ws_engines` and `ws_watchers` are index-parallel (the removal phase
-        // above indexes one by the other's position), which holds only because
-        // they are appended as a pair, on the watcher's `Ok` arm. Keep that.
+        // Commit workspace engines/watchers now (must stay index-parallel for removal).
         {
             let mut g = self.inner.lock().await;
             if g.auth.is_none() || g.folder_epoch != folder_epoch {
@@ -1439,18 +1291,11 @@ impl SyncDaemon {
                 }
                 return Ok(());
             }
-            // The root watcher only needs `folder` and the shared `routes` map,
-            // and reads `routes` live, so starting it here, before any project
-            // engine has registered, costs a window of seconds in which an
-            // event routes nowhere. Each `SyncEngine::start` re-ingests its own
-            // folder against the persisted baseline, and the 20s rescan is the
-            // standing backstop for that.
+            // Start the root watcher early; it reads `routes` live as projects register.
             ensure_root_watcher_locked(&mut g, &folder);
             g.ws_engines.extend(added_ws_engines);
             g.ws_watchers.extend(added_ws_watchers);
-            // From here a build request is heard. Recorded explicitly, because
-            // the gap between this and the end of the reconcile is where
-            // `--wait` used to report "the daemon never started a build".
+            // Design-system watchers are live; mark `Watching` for heartbeat readers.
             g.startup = daemon_status::StartupPhase::Watching {
                 done: 0,
                 total: added_projects.len(),
@@ -1458,11 +1303,8 @@ impl SyncDaemon {
         }
 
         // --- Additions phase B: projects -------------------------------------
-        // Spawn new project engines. The single root watcher (started in the
-        // commit section once a folder is known) picks them up via the shared
-        // routing map, with no per-project OS watch to start here (#189).
-        // Folders are linked first, in the order the server lists the projects,
-        // and the engines then start at the same time.
+        // Link folders in server order, then start project engines concurrently;
+        // the root watcher picks them up via `routes` once committed.
         let project_folders = {
             let wanted: Vec<Wanted<'_>> = added_projects
                 .iter()
@@ -1479,12 +1321,7 @@ impl SyncDaemon {
             Vec::with_capacity(added_projects.len());
         for p in &added_projects {
             let Some(project_folder) = project_folders.get(&p.id).cloned() else { continue };
-            // Component-editing projects (issue #164) carry one fact the Y.Doc
-            // doesn't: which repo file their frames answer to. The serializer
-            // only ever sees the document, so `_component.json` is written from
-            // the row here. That matches what `statecraft component edit` leaves
-            // behind, so a component minted in the app and one minted locally
-            // are the same thing on disk (risk 6).
+            // Seed `_component.json` for component-editing projects (not stored in Y.Doc).
             if let Some(cc) = p.component_context.as_ref() {
                 let _ = std::fs::create_dir_all(&project_folder);
                 if let Err(e) = crate::serializer::seed_component_json(
@@ -1500,16 +1337,11 @@ impl SyncDaemon {
             to_start.push((p, project_folder));
         }
 
-        // Pass 2. `SyncEngine::start` is dominated by Backend round trips and
-        // disk IO, so serialising it made startup linear in project count,
-        // several minutes at 140 (issue #265). Bounded rather than unbounded:
-        // each start is a handful of round trips against one deployment.
+        // Start project engines with bounded concurrency (`PROJECT_START_CONCURRENCY`).
         let total_to_start = to_start.len();
         let mut started = 0usize;
         let mut added_engines: Vec<Arc<SyncEngine>> = Vec::with_capacity(total_to_start);
-        // Which starts failed this pass, so the ledger can be updated on commit.
-        // The id has to come back out of the task, because a failure that only
-        // logs is how this became unrecoverable in the first place.
+        // Track failed project IDs so the retry ledger updates on commit.
         let mut start_failures: Vec<(String, String)> = Vec::new();
         let mut started_ids: Vec<String> = Vec::new();
         let mut starting: tokio::task::JoinSet<Result<Arc<SyncEngine>, (String, String)>> =
@@ -1569,32 +1401,14 @@ impl SyncDaemon {
         // comparable between runs.
         added_engines.sort_by(|a, b| a.project_id.cmp(&b.project_id));
 
-        // Merge added engines into Inner and rebuild the project-status list
-        // from the fetched snapshot. We also capture the
-        // handles to all live workspace engines so AGENTS.md regeneration
-        // below can read `ds_summaries()` off them without holding the lock.
-        //
-        // If the user logged out while we were off fetching (stop_all clears
-        // auth after draining engines), bail out and stop what we just
-        // started. Otherwise orphaned engines would keep polling with
-        // just-invalidated credentials and the user would appear "online"
-        // in the browser after logging out.
+        // Merge started project engines into `Inner`, aborting if signed out or
+        // `folder_epoch` changed mid-reconcile (workspace engines were committed
+        // in phase A and are drained by `stop_all`).
         let mut statuses: Vec<ProjectStatus> = Vec::with_capacity(fetched.len());
         let workspace_meta: HashMap<String, (String, String)> = fetched_workspaces
             .iter()
             .map(|(id, slug, name)| (id.clone(), (slug.clone(), name.clone())))
             .collect();
-        // If the user logged out, or the sync folder changed, while we were
-        // off fetching, abort the merge and stop anything we just started.
-        // Otherwise orphaned engines would keep polling with just-invalidated
-        // credentials (user appears "online" post-logout), or would be re-added
-        // rooted at the folder we captured back at the top of this fn, which a
-        // concurrent `follow_settings_folder` / `choose_folder` has since made
-        // stale.
-        //
-        // Workspace engines are not in this decision any more: phase A already
-        // committed them to the pool, so a logout landing here is handled by
-        // `stop_all`, which drains `ws_engines` and clears `ws_watchers`.
         enum MergeOutcome {
             Merged(Vec<Arc<WorkspaceSyncEngine>>),
             Aborted {
@@ -1617,9 +1431,7 @@ impl SyncDaemon {
                 );
                 MergeOutcome::Aborted { added_engines }
             } else {
-                // Route the new engines before extending the pool, then make
-                // sure the single root watcher is running (#189). The watcher
-                // reads `routes` live, so inserting after it started is fine.
+                // Route new engines before extending the pool, then ensure the root watcher is up.
                 for engine in &added_engines {
                     lock_recover(&g.routes)
                         .insert(engine.project_folder.clone(), Arc::clone(engine));
@@ -2006,33 +1818,19 @@ impl SyncDaemon {
         }
     }
 
-    /// Long-lived loop that keeps the daemon's health current: adopt a
-    /// sync-folder change made by another process, supervise the root watcher,
-    /// publish the heartbeat, and refresh the tray menu when health changes.
+    /// Health loop: adopts `settings.json` folder changes, supervises the root
+    /// watcher, writes the heartbeat, and notifies health transitions.
     ///
-    /// Deliberately separate from `run_discovery_loop`. `reconcile_projects`
-    /// holds `reconcile_lock` for a whole pass, and the first pass on a large
-    /// workspace takes minutes. When these ran in one loop, a healthy daemon
-    /// stopped heartbeating for the duration and `statecraft sync status`
-    /// reported it wedged, telling the user to relaunch a daemon that was
-    /// working. A health signal the monitored work can block gives confident
-    /// wrong answers.
-    ///
-    /// Nothing here is gated on being signed in. A heartbeat written only while
-    /// signed in and configured would make those states indistinguishable from a
-    /// dead tray, and a folder change should be adopted so the next sign-in uses
-    /// the new root. Every step is cheap: a small file read, four atomic loads,
-    /// a small file write.
+    /// Separate from `run_discovery_loop` so a long `reconcile_projects` holding
+    /// `reconcile_lock` cannot block heartbeats. Runs even when signed out so
+    /// signed-out/unconfigured states stay distinguishable from a dead daemon.
     pub async fn run_health_loop(self: Arc<Self>) {
         let mut interval = tokio::time::interval(HEALTH_INTERVAL);
         interval.tick().await;
         loop {
             interval.tick().await;
             self.follow_settings_folder(false).await;
-            // Supervise on every tick rather than only when a reconcile changes
-            // the project set. The steady state is a reconcile that adds and
-            // removes nothing, and that is when a dead watcher used to go
-            // unnoticed indefinitely.
+            // Supervise on every tick, including steady-state ticks with no reconcile diffs.
             let folder = {
                 let g = self.inner.lock().await;
                 g.folder.clone()
@@ -2048,19 +1846,8 @@ impl SyncDaemon {
     }
 }
 
-/// Detect errors that mean the user's session is genuinely gone, and so should
-/// bounce them to the login screen and stamp the terminal marker on disk.
-///
-/// Delegates to [`backend_client::is_session_gone`]. The only signal that
-/// qualifies is `auth:signIn` answering with `{ tokens: null }`, which the
-/// server sends after deleting the session and all its refresh tokens.
-///
-/// This used to match `"HTTP 401 calling auth:signIn"` or a bare
-/// `"Unauthenticated"` anywhere in the message. Both were wrong, in opposite
-/// directions: the 401 was overwhelmingly a transient failure, including,
-/// before the fix, the refresh call rejecting its own expired bearer, at the
-/// one moment recovery was possible. An actually-dead session arrives as
-/// HTTP 200 and never matched at all.
+/// True when the server permanently terminated the session (`auth:signIn`
+/// returned `{ tokens: null }`), via [`backend_client::is_session_gone`].
 fn is_auth_expired(err: &anyhow::Error) -> bool {
     crate::backend_client::is_session_gone(err)
 }

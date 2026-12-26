@@ -1,30 +1,7 @@
-// Name the module that threw.
-//
-// The render harness evaluates a design system's bundle to find out whether
-// its components mount. When the bundle throws while its module graph is
-// evaluating, before a single component renders, the agent used to get
-// `Bundle evaluation threw: Cannot read properties of undefined (reading '_s')`
-// and nothing else. That message names neither a file nor a library, and the
-// offending call is routinely several imports away from any component the
-// manifest mentions: issue #257's two repos reached a Pinia store through a
-// composable and a router through a store barrel.
-//
-// Two changes make the throw addressable, and both live here:
-//
-//   1. `statecraft publish --build-only --emit-bundle` now builds with
-//      `build.sourcemap`, so each emitted chunk has a `.map` beside it.
-//   2. The harness compiles each chunk with `vm.compileFunction` under its
-//      real path and hands Babel the chunk's map as `inputSourceMap`, so
-//      Babel's ESM→CJS output map composes through to the repo's own sources.
-//
-// What survives is a stack frame like `/…/assets/index-a1b2.js:1:14812` which
-// this module walks back to `src/common/composables/useDevice.ts:4:19`.
-//
-// Everything here is best-effort by construction. A bundle built by an older
-// CLI has no maps, a published-URL bundle has no local chunks at all, and a
-// throw can happen inside a peer we supplied rather than in the bundle. In
-// every one of those cases the caller keeps the unmapped message: attribution
-// is extra information, never a precondition.
+// Best-effort source-map attribution for bundle evaluation errors.
+// Chunks compiled via `vm.compileFunction` with composed Babel inputSourceMaps
+// produce stack frames that walk back to repo-relative source positions.
+// Falls back to unmapped messages when source maps are absent or unusable.
 
 import { readFileSync } from 'node:fs';
 import { dirname, resolve as resolvePath } from 'node:path';
@@ -71,25 +48,12 @@ export function readSourceMap(filePath: string, code: string): EncodedSourceMap 
 const STACK_FRAME_RE = /\(?((?:\/|[A-Za-z]:\\)[^\s()]+?):(\d+):(\d+)\)?\s*$/;
 
 /**
- * Walk a stack back to the design system's own source, and say where.
+ * Walk a stack trace back to the first design-system source frame.
  *
- * Two rules apply. A frame is ours only if its file is a key in `maps`: a
- * frame inside the worker's React or Vue is simply absent and gets skipped,
- * since a peer's internals are never the answer to "what in this design
- * system threw?" Of the frames that are ours, the first one outside
- * `node_modules` wins.
- *
- * The second rule matters because a module-scope Pinia call throws inside
- * Pinia, so the top frame maps to
- * `node_modules/.pnpm/pinia@3.0.4…/dist/pinia.mjs:1711`, which is accurate but
- * tells the reader nothing they can act on. The caller one frame down is
- * `src/common/composables/useDevice.ts:4`, which is the line that has to
- * change. Measured on `un-pany/v3-admin-vite`, the repo the issue was filed
- * from.
- *
- * Returns `undefined` when nothing can be said, and a bare `file:line:col`
- * when the frame is ours but unmapped (no map emitted): the emitted chunk is
- * still more than the agent had before.
+ * Only frames whose file is in `maps` are considered (skipping peer internals),
+ * and the first frame outside `node_modules` wins so library throws attribute
+ * to the DS caller. Returns a repo-relative `file:line:col` (or unmapped chunk
+ * position if no source map is available), or `undefined`.
  */
 export function attributeStack(
     stack: string | undefined,

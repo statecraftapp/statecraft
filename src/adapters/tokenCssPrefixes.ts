@@ -1,19 +1,9 @@
 /**
  * Token category → CSS custom-property prefix.
  *
- * The single source of truth for how a design system's declared tokens become
- * CSS variables. Extracted from `resolver.ts` (issue #164) so the journey-worker
- * can import the same map rather than keep a copy: the component-inline prompt
- * hands the agent a token table so it writes `var(--color-brand)` instead of
- * `#0f766e`, and that table has to name variables exactly as the resolver emits
- * them or the frame references a variable that doesn't exist.
- *
- * Deliberately dependency-free (no React, no browser globals) so both the
- * editor bundle and the Node worker can import it, the same arrangement
- * `scripts/stateValidatorCore.ts` uses. Sharing one constant leaves nothing to
- * drift; a mirrored copy plus a drift check would.
- *
- * Add a category here and the resolver emits its variables automatically.
+ * Shared by the editor resolver and the Node journey-worker (kept
+ * dependency-free so both can import it). Adding a category here causes the
+ * resolver to emit its variables automatically.
  */
 export const TOKEN_CSS_PREFIX: Record<string, string> = {
     colors: '--color-',
@@ -52,38 +42,14 @@ export function cssVarSuffix(name: string): string {
 }
 
 /**
- * A token entry whose value is a `var()` reading the property that entry
- * itself declares.
+ * True when a token's value is a `var()` reading the same custom property it
+ * declares (e.g. `--color-x: var(--color-x)`).
  *
- * Issue #301. `tokensCssFromYaml` builds each custom property by prepending the
- * category prefix to the YAML key, so
- *
- * ```yaml
- * tokens:
- *   colors:
- *     stuck-red: "var(--color-stuck-red)"
- * ```
- *
- * emits `:root { --color-stuck-red: var(--color-stuck-red); }`. A
- * self-referential custom property is invalid at computed-value time, so it
- * resolves to nothing — **and because the overlay is emitted at `:root` after
- * the design system's own stylesheet, it overrides and therefore deletes the
- * value it was trying to pass through.** The author's intent is "keep the DS's
- * own value"; the effect is "remove it".
- *
- * Every signal stays green: the build succeeds, the bundle is fine, `_status.md`
- * says OK. On `mondaycom/vibe` this killed `--color-stuck-red`, `--space-8` and
- * `--font-size-h1` at once — white-on-white status cells and zero flex gaps.
- *
- * It is an easy mistake to make. Writing `var(--color-x)` as a token value
- * looks like aliasing and works fine whenever the name on the left differs from
- * the one inside `var()`. It breaks only when they are the same, which is
- * exactly what you type when you want the design system's own value. The
- * DS-import agent is prompted to read `:root { --color-…: … }` blocks straight
- * into `tokens:`, so this is a shape we actively generate.
- *
- * A fallback does not save it — `var(--color-x, #f00)` is invalid for the same
- * reason — so the fallback is ignored when matching.
+ * Self-referential custom properties are invalid at computed-value time and
+ * resolve to nothing; because the token overlay is emitted at `:root` after
+ * the design system's stylesheet, this overrides and deletes the DS's own
+ * value. Fallbacks (`var(--color-x, #f00)`) are invalid for the same reason
+ * and are ignored when matching.
  */
 export function isSelfReferentialTokenValue(property: string, value: string): boolean {
     const m = /^\s*var\(\s*(--[A-Za-z0-9_-]+)/.exec(value);

@@ -1,27 +1,15 @@
-//! Cross-process lease over the shared `auth.json` credential file.
+//! Cross-process lease over the shared credential file.
 //!
 //! Backend Auth refresh tokens are single-use and rotate on every exchange.
-//! The tray daemon and a `statecraft` CLI invocation are separate processes
-//! sharing one credential file, so `backend_client`'s `REFRESH_LOCK` (a
-//! `tokio::sync::Mutex`) only serializes the clients living inside one binary.
-//! Between processes it does nothing, and the sibling-check meant to cover the
-//! gap (re-read `auth.json`, adopt if it differs) is TOCTOU: read disk, see the
-//! same refresh token, POST it, lose to a rotation that landed in between. The
-//! loser gets a 401 and the tray records it as a terminal expiry, demanding a
-//! manual `statecraft login` while a valid token pair sits on disk. That is
-//! issue #248.
+//! In-process locking (`REFRESH_LOCK`) only serializes within one binary, and
+//! re-reading disk before posting is TOCTOU across processes, so callers claim
+//! an advisory `flock(2)` lease before refreshing.
 //!
-//! This is the local analogue of #207's `_claimRefresh` lease: claim the
-//! refresh before spending the token rather than reconciling afterwards, when
-//! both racers have already spent it.
-//!
-//! `flock(2)` fits: it is advisory, the kernel releases it when the fd closes
-//! or the process dies (so a killed CLI cannot wedge the tray), and it
-//! serializes between distinct fds even within one process.
-//!
-//! The lock lives on its own `auth.lock` file, never on `auth.json` itself:
-//! [`crate::auth::save`] writes tmp-then-rename, which swaps the inode, and a
-//! lock held on the old one would be silently dropped.
+//! `flock(2)` releases automatically when the fd closes or the process exits
+//! and serializes distinct fds even within one process. The lock lives on a
+//! separate `auth.lock` file rather than `auth.json`, because
+//! [`crate::auth::save`] writes tmp-then-rename, which swaps the inode and
+//! would silently drop a lock held on the old one.
 
 use std::fs::{File, OpenOptions};
 use std::path::PathBuf;
@@ -41,27 +29,19 @@ fn lock_path(store: Store) -> Option<PathBuf> {
     crate::auth::lock_path_for(store).ok()
 }
 
-/// Take the exclusive refresh lease, blocking until it's ours.
+/// Acquire the exclusive refresh lease, blocking until available.
 ///
-/// Blocking: call it from `spawn_blocking` in async contexts. A contended lease
-/// waits out the winner's network round-trip.
+/// Call from `spawn_blocking` in async contexts (a contended lease waits out
+/// the holder's network round-trip). Returns `None` on I/O failure so refresh
+/// degrades gracefully instead of blocking outright.
 ///
-/// Returns `None` on any I/O failure (no home dir, unwritable state dir, a
-/// filesystem without `flock`). A lock we cannot take degrades to the pre-#248
-/// behaviour, which is racy but working, rather than blocking the refresh
-/// outright.
+/// Not reentrant: `flock` is per-fd and every call opens a fresh fd, so nested
+/// calls deadlock the process. Callers (`BackendHttpClient::refresh_tokens`
+/// and [`crate::auth::mark_expired`]) must never nest; load/persist callbacks
+/// inside refresh touch the credential file without re-acquiring the lease.
 ///
-/// Not reentrant. `flock` is per-fd, and every call here opens a fresh one, so
-/// a second `acquire()` while the first lease is alive deadlocks the process
-/// against itself. There are two callers, `BackendHttpClient::refresh_tokens`
-/// and [`crate::auth::mark_expired`], and they never nest: the persist/load
-/// callbacks that run inside the refresh touch the credential file without
-/// taking the lease, because the caller already holds it. Keep it that way.
-///
-/// Scoped to a [`Store`], because the tray and the CLI hold separate sessions
-/// in separate files and have nothing to serialize between them. One case
-/// remains: two concurrent CLI invocations, a long-running `statecraft sync`
-/// plus a one-shot command, still share `cli-auth.json`.
+/// Scoped to a [`Store`]: tray and CLI use separate files and leases, while
+/// concurrent CLI invocations still serialize on `cli-auth.lock`.
 pub fn acquire(store: Store) -> Option<RefreshLease> {
     let path = lock_path(store)?;
     if let Some(parent) = path.parent() {

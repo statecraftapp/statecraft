@@ -1,21 +1,8 @@
-// Shared outbound-run processor envelope (issue #219). The proposal (#208) and
-// export (#186) processors were ~90% identical: seed turnIndex → `worker_claimed`
-// turn → BYO-key handoff → resolve GitHub token (identical not-connected /
-// suspended / needs-write / repo-not-in-install branches) → clone → read the
-// project out of its Y.Doc → load the DS scope → run the shared outbound agent
-// with identical callbacks → record usage → terminal disposition → cleanup. All
-// of that (including the security-relevant stale-attempt / cancel-state
-// classification and the `/tmp/journey-cache/<prefix>-<runId>` wipe) lives here
-// once.
-//
-// What stays per-family is supplied by an `OutboundProcessorDescriptor`: the
-// Backend adapter (`backend`), the only api.*Runs-namespace-bound part, kept
-// concrete-typed in each thin processRun because the two namespaces' Id brands
-// can't be unified without erasing types, plus the clone-ref accessor (export
-// clones the accumulated work branch with a base-branch fallback; proposal
-// clones a single ref), the design filter, the prompt builders, the tool-context
-// builder, and the terminal disposition. See proposal/processRun.ts +
-// export/processRun.ts (each now ~a descriptor) and `ARCHITECTURE.md`.
+// Shared outbound-run processor envelope for proposal, export, and preview runs.
+// Owns turn seeding, BYO-key handoff, credential resolution, clone/folder
+// materialization, Y.Doc readout, DS scope load, agent loop, stale-attempt and
+// cancel-state classification, and temp-tree cleanup. Per-family behavior is
+// supplied via `OutboundProcessorDescriptor`.
 
 import { noGithubCredentialMessage } from '../githubRemedy.js';
 import { githubHost } from '../../../../backend/lib/providerUrls.js';
@@ -61,8 +48,6 @@ import {
 import { ANTHROPIC_MODEL, resolveWorkerAnthropicModel } from '../model.js';
 import { type RunKey } from '../runKey.js';
 
-// Was a locally-declared mirror of the Backend action's return union; issue #207
-// made it an alias of the shared contract so the two can't drift.
 export type OutboundTokenResult = RepoCredential | null;
 
 export interface DsProjection {
@@ -119,18 +104,9 @@ export interface OutboundToolBuildContext<Run> {
   runId: string;
   repoRoot: string;
   /**
-   * How this run writes back, or null when it can't.
-   *
-   * Null on a folder-served run (issue #244): no repo identity, no credential,
-   * which is why it cannot open a pull request. Also null for a host whose
-   * REST API we have no implementation for. Tool factories that need it must
-   * say so; `open_pr` is withheld from the tool list rather than handed empty
-   * strings, so the impossibility is structural rather than a runtime
-   * surprise.
-   *
-   * Replaced `owner` / `repo` / `accessToken` in issue #207 Phase 2: those three
-   * only ever existed to be reassembled into GitHub REST calls, and a GitLab
-   * merge request isn't addressable that way.
+   * How this run writes back, or null when it can't (folder-served runs with
+   * no repo/credential, or hosts with no REST write implementation). Tool
+   * factories withhold `open_pr` when null rather than failing at runtime.
    */
   writeApi: GitWriteApi | null;
   design: ProjectReadout;
@@ -149,25 +125,19 @@ export interface OutboundFinalizeContext<Run> {
   outcome: OutboundOutcome;
   updateRun: (patch: Record<string, unknown>) => Promise<void>;
   fail: (phase: string, message: string) => Promise<void>;
-  // The clone still exists here: `finalize` is called before the cleanup
-  // `finally` below. Export's stop-after-verify mode (issue #164) needs it to
-  // build the verified tree in place; every other family ignores it.
+  // The clone still exists here because `finalize` runs before cleanup.
   // `undefined` only if the run failed before the clone.
   repoRoot: string | undefined;
   /**
-   * sha256 of every file as it was downloaded, for a folder-served run
-   * (issue #244). Diffing the agent's tree against this is how the local apply
-   * knows what changed, and each hash is the `sha256Before` precondition that
-   * stops a stale change clobbering work someone did in the meantime.
-   *
-   * `undefined` on the github arm, since a clone has nothing to write back to.
+   * sha256 of every downloaded file for a folder-served run. Used to diff the
+   * agent's changes and supply `sha256Before` preconditions for local apply;
+   * `undefined` on cloned repos.
    */
   folderHashes: Map<string, string> | undefined;
 }
 
 export interface OutboundProcessorDescriptor<Run> {
-  // 'proposal' | 'export': drives log prefixes, the `/tmp/journey-cache`
-  // subdir, and the crash message ("The <kind> worker hit …").
+  // 'proposal' | 'export' | 'preview': drives log prefixes, temp subdir, and crash messages.
   kind: 'proposal' | 'export' | 'preview';
   // The `needs_write` reconnect message differs per family (issue vs PR write);
   // the other three GitHub-reconnect messages are identical.
@@ -177,11 +147,7 @@ export interface OutboundProcessorDescriptor<Run> {
   // Runs after repo-spec parse, before the clone. Non-null return fails the run
   // (export uses it to guard a missing work branch); proposal returns null.
   precheck: (run: Run) => { phase: string; message: string } | null;
-  /**
-   * Where this run's tree comes from. Was `getRepoSpec: (run) => string` (an
-   * `owner/name`) until issue #207; a GitLab nested group can't be expressed
-   * that way, and the host is no longer implicit.
-   */
+  /** Where this run's tree comes from (host + repo path). */
   getRepoRef: (run: Run) => RepoRef | null;
   /**
    * True when this run only reads the repository, such as a plan for
@@ -191,22 +157,13 @@ export interface OutboundProcessorDescriptor<Run> {
    */
   readsOnly?: (run: Run) => boolean;
   /**
-   * Overrides the default "read the project out of its Y.Doc" step.
-   *
-   * Every other outbound family is one run, one project. The preview build is
-   * one run, N component projects (decision 6: a single agent run over a single
-   * tree, because N runs would verify each change in isolation and never prove
-   * the combination compiles). It supplies this to merge them into one readout.
+   * Overrides the default single-project Y.Doc readout (used by preview builds
+   * to merge N component projects into one tree so they verify together).
    */
   readDesign?: (run: Run) => Promise<ProjectReadout>;
   /**
-   * Non-null when this run's source is a folder served from the user's own
-   * machine (issue #244) rather than a GitHub repo, in which case there is
-   * nothing to clone and no installation token to fetch. The envelope
-   * materializes the tree over the #223 relay instead and skips the whole
-   * GitHub branch.
-   *
-   * Descriptors whose runs can never be folder-served simply omit this.
+   * Non-null when this run's source is a folder served from the user's machine;
+   * materializes the tree over the relay (or copies locally) and skips git clone.
    */
   resolveFolderSource?: (run: Run) => {
     attemptId: string | undefined;
@@ -289,7 +246,7 @@ export async function runOutboundProcessor<Run extends { _id: string; attemptId?
   };
 
   let cleanupRepo: (() => Promise<void>) | null = null;
-  // Held for `finalize`, which runs before the cleanup `finally` (issue #164).
+  // Held for `finalize`, which runs before the cleanup `finally`.
   let clonedRepoRoot: string | undefined;
   let materializedHashes: Map<string, string> | undefined;
 
@@ -324,20 +281,12 @@ export async function runOutboundProcessor<Run extends { _id: string; attemptId?
     // The run owner's own Anthropic key, or else the server's shared key.
     const { apiKey } = await backend.getKey();
 
-    // -- Resolve the tree: folder materialize (#244) or GitHub clone ---------
-    //
-    // A folder-served run has no repo identity and no installation, so the
-    // entire GitHub branch below (token, spec parse, clone) is skipped. What
-    // it produces is the same `{ repoRoot, cleanup }` the clone produces, so
-    // everything downstream (write guard, verify, build) is untouched.
+    // -- Resolve the tree: folder materialize or GitHub clone ----------------
+    // Folder runs skip git/credential resolution and produce the same
+    // `{ repoRoot, cleanup }` shape; `repoRefForTools` and `accessToken` stay
+    // null so `writeApi` is null and `open_pr` is withheld.
     const folderSource = desc.resolveFolderSource?.(run) ?? null;
-    // Shared across both arms. `parsed`/`accessToken` stay null on the folder
-    // arm: there is no repo to name and no installation to hold, which is
-    // precisely why a folder run cannot open a pull request (issue #244 routes
-    // its handoff through a local apply instead).
     let cloned: ClonedRepo;
-    // The ref the write API is built from. Stays null on the folder arm, which
-    // is what makes `writeApi` null and `open_pr` structurally absent there.
     let repoRefForTools: RepoRef | null = null;
     let accessToken: string | null = null;
     // App installation or the user's own token. Picks the write-error hint.

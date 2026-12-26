@@ -13,36 +13,22 @@ use std::path::Path;
 use super::workspace::{WorkspaceMember, WorkspaceRoot};
 use super::ImportError;
 
-/// Every named import the build had to shim because the module it came
-/// from doesn't export it, read off the `SC_MISSING_EXPORT` markers the
-/// generated `vite.config.mjs` writes.
+/// Report every named import shimmed by Rollup, parsed from `SC_MISSING_EXPORT`
+/// markers emitted by the generated `vite.config.mjs`.
 ///
-/// Rollup aborts on the first such name, so a shim short by five exports
-/// costs five full builds to discover, one name at a time, which no agent
-/// converges on at any attempt budget. The config sets `shimMissingExports`
-/// so every name is reported, and a guard plugin fails the build so a
-/// shimmed bundle can't be published; this reads what that produced and says
-/// it in one message.
-///
-/// The match is on markers rather than on prose: rollup has two wordings for
-/// this condition (`"X" is not exported by "y"` and `Exported variable "X" is
-/// not defined in "y"`), so matching text would silently miss half the cases.
-/// No markers ⇒ `None` ⇒ the caller falls through to [`classify`].
-///
-/// `aliases` + `scratch` let an exporter that is one of our own synthesised
-/// alias modules be named as the alias the author actually wrote (`#imports`)
-/// rather than as `statecraft.alias.imports.0.ts`, which would mean nothing
-/// to them.
+/// Rollup normally aborts on the first missing export, so the config enables
+/// `shimMissingExports` plus a guard plugin to collect all missing bindings in
+/// one pass. Matches markers rather than Rollup prose (which has two wordings);
+/// returns `None` when no markers appear so the caller falls through to [`classify`].
+/// `aliases` and `scratch` map synthesised files back to user-facing names.
 pub fn missing_exports(
     log: &str,
     aliases: &[super::bundler::BundleAlias],
     scratch: &Path,
 ) -> Option<ImportError> {
     let clean = strip_ansi(log);
-    // Exporter -> names, insertion-ordered so the message reads in the order
-    // the build hit them. `raw` is kept beside the display label so a
-    // namespace conflict (which reports rollup module ids) can be matched
-    // against it.
+    // Exporter -> names, insertion-ordered. `raw` is kept beside the display
+    // label so namespace conflicts (which report Rollup module ids) match.
     let mut groups: Vec<Group> = Vec::new();
     let mut truncated = false;
     for line in clean.lines() {
@@ -100,35 +86,27 @@ pub fn missing_exports(
     })
 }
 
-/// One exporter the build reported missing names from, with everything the
-/// suggestion needs to say why it is short of them.
 struct Group {
     /// How the exporter is named to the author.
     label: String,
     kind: ExporterKind,
-    /// The rollup module id as reported, for matching against a conflict.
+    /// Rollup module id as reported, for matching against a conflict.
     raw: String,
     names: Vec<String>,
 }
 
-/// What kind of module an exporter is. The suggestion is written against this
-/// key. It used to print the `aliases[].source` advice unconditionally, which
-/// is right for exactly one of these and sent the author of issue #260 looking
-/// at `#imports` twice.
+/// Exporter category used to tailor the remediation hint.
 #[derive(PartialEq, Eq, Clone, Copy)]
 enum ExporterKind {
-    /// One of our synthesised `aliases[].source` shims.
+    /// Synthesised `aliases[].source` shim.
     AliasShim,
-    /// One of the three modules we synthesise from an inline manifest key.
-    /// Carries the key, so the advice can name what the author wrote.
+    /// Module synthesised from an inline manifest key (carries the key name).
     Synthesised(&'static str),
-    /// A module in the repo, or a package.
+    /// A module in the repo or an installed package.
     Other,
 }
 
-/// Build the suggestion from the causes actually present, most-specific
-/// first. Every block here is written for one cause and printed only when
-/// that cause is in the log.
+/// Build the suggestion from the causes actually present, most-specific first.
 fn suggestion_for(groups: &[Group], conflicts: &[NamespaceConflict]) -> String {
     let mut out = String::from(
         "Each name above is imported by the build but missing from the module listed \
@@ -136,10 +114,7 @@ fn suggestion_for(groups: &[Group], conflicts: &[NamespaceConflict]) -> String {
          rather than one per attempt.",
     );
 
-    // 1. An ambiguous star re-export. When rollup warned about the same
-    //    binding from the same module, the missing export is a symptom: the
-    //    name was dropped, and the conflict names both modules it could have
-    //    come from, which is the only actionable fact in the log.
+    // 1. Ambiguous star re-export: the missing export is a symptom of a dropped name.
     let hits: Vec<&NamespaceConflict> = conflicts
         .iter()
         .filter(|c| {
@@ -169,10 +144,7 @@ fn suggestion_for(groups: &[Group], conflicts: &[NamespaceConflict]) -> String {
         );
     }
 
-    // 2. A missing `default`. The bundle barrel reads exactly three modules
-    //    through their default export, so this binding is decisive on its
-    //    own, including for the `frame:` / `frameInstall:` path forms, whose
-    //    exporter is a repo file we cannot recognise by name.
+    // 2. Missing `default`: the barrel reads only frame/frameInstall/plugins via default.
     let default_keys: Vec<&'static str> = groups
         .iter()
         .filter(|g| g.names.iter().any(|n| n == "default"))
@@ -194,8 +166,7 @@ fn suggestion_for(groups: &[Group], conflicts: &[NamespaceConflict]) -> String {
         ));
     }
 
-    // 3. An alias shim. The original text, printed only when one is actually
-    //    among the exporters.
+    // 3. Alias shim.
     if groups.iter().any(|g| g.kind == ExporterKind::AliasShim) {
         out.push_str(
             "\n\nFor the `aliases[].source` shim above, add the missing names to it. A shim \
@@ -207,9 +178,7 @@ fn suggestion_for(groups: &[Group], conflicts: &[NamespaceConflict]) -> String {
         );
     }
 
-    // 4. Anything else: a repo module or a package that is simply short of the
-    //    name. There is nothing more to say here, and printing one of the
-    //    blocks above instead is what issue #260 was about.
+    // 4. Repo module or package genuinely missing the named export.
     if groups.iter().any(|g| g.kind == ExporterKind::Other)
         && !groups
             .iter()
@@ -224,9 +193,9 @@ fn suggestion_for(groups: &[Group], conflicts: &[NamespaceConflict]) -> String {
     out
 }
 
-/// Two rollup module ids naming the same file. Exact first; a filename
-/// comparison as the fallback, since `SHIMMED_EXPORT.exporter` and
-/// `NAMESPACE_CONFLICT.reexporter` are produced by different code paths.
+/// Match two Rollup module ids (exact first, then filename fallback because
+/// `SHIMMED_EXPORT.exporter` and `NAMESPACE_CONFLICT.reexporter` come from
+/// different code paths).
 fn same_module(a: &str, b: &str) -> bool {
     if a == b {
         return true;
@@ -241,21 +210,14 @@ fn same_module(a: &str, b: &str) -> bool {
     !a.is_empty() && a == b
 }
 
-/// A rollup ambiguous-re-export warning, read off the `SC_NAMESPACE_CONFLICT`
-/// markers the generated `vite.config.mjs` writes.
-///
-/// Rollup emits this as a warning (`NAMESPACE_CONFLICT`, or
-/// `AMBIGUOUS_EXTERNAL_NAMESPACES` when the sources are external) and carries
-/// on. The name is gone from the bundle either way (issue #261), so the build
-/// then either fails a line later with a missing export that names the wrong
-/// module, or goes green short one component.
+/// A Rollup ambiguous-re-export warning (`NAMESPACE_CONFLICT` or
+/// `AMBIGUOUS_EXTERNAL_NAMESPACES`), parsed from `SC_NAMESPACE_CONFLICT` markers.
 pub struct NamespaceConflict {
-    /// The module whose `export *` lines collided.
+    /// Module whose `export *` lines collided.
     pub reexporter: String,
-    /// The name that was dropped.
+    /// Dropped binding name.
     pub binding: String,
-    /// The modules it could have come from. Two or more, or rollup would not
-    /// have warned.
+    /// Conflicting source modules.
     pub sources: Vec<String>,
 }
 
@@ -294,11 +256,8 @@ pub fn namespace_conflicts(log: &str) -> Vec<NamespaceConflict> {
     out
 }
 
-/// A [`BuildWarning`] for conflicts on a build that succeeded, where nothing
-/// else will ever mention them. This is the half of issue #261 that does real
-/// damage: `export * from '<ui-lib>'` beside `export * from
-/// './local-components'` drops the wrapper the author wrote, the build is
-/// green, and the component is simply not in the palette.
+/// Emit a [`BuildWarning`] for ambiguous star re-exports on a succeeding build,
+/// where the dropped component would otherwise vanish silently.
 pub fn namespace_conflict_warning(log: &str) -> Option<super::BuildWarning> {
     let conflicts = namespace_conflicts(&strip_ansi(log));
     if conflicts.is_empty() {
@@ -421,11 +380,7 @@ pub fn classify(
     // remediation; see `unresolved_import_error`.
     extra_packages: &BTreeSet<String>,
 ) -> Option<ImportError> {
-    // Missing `lucide-react`. Placed before the generic unresolved-import
-    // handler so its targeted hint wins. It used to fire against the
-    // daemon's auto-injected `export * as Lucide …`, removed in 2026-05 as
-    // a "detect, don't ask" violation; it still fires when the user's own
-    // components import lucide-react and the package isn't installed.
+    // Missing `lucide-react` (before generic unresolved-import so its targeted hint wins).
     if log.contains("lucide-react")
         && (log.contains("Could not resolve") || log.contains("failed to resolve import"))
     {
@@ -438,13 +393,7 @@ pub fn classify(
         });
     }
 
-    // esbuild rejecting a `define` value. The message names the offending
-    // value but not the rule, and the value can arrive from two places: the
-    // manifest's `defines:` block (validated at parse time since 2026-09-02),
-    // or a `define` injected by user plugin code in `build.pluginsSource`,
-    // which is arbitrary and cannot be checked ahead of time. Both produce
-    // this identical, unhelpful line, and a real import burned four build
-    // attempts on it.
+    // esbuild rejecting a `define` value (from `defines:` or user `pluginsSource`).
     if let Some(value) = extract_between(log, "Invalid define value (must be an entity name or JS literal): ", "\n") {
         let value = value.trim();
         return Some(ImportError {
@@ -470,10 +419,7 @@ pub fn classify(
         });
     }
 
-    // Node out-of-memory. Catches both the Vite/Vitest fail-shape and the raw
-    // V8 fatal. Common in monorepos with hundreds-of-components barrels. The
-    // daemon ships its own scratch toolchain, so the fix is an env var on the
-    // daemon rather than on the user's app.
+    // Node out-of-memory.
     if log.contains("JavaScript heap out of memory") {
         return Some(ImportError {
             command: None,
@@ -490,13 +436,8 @@ pub fn classify(
         });
     }
 
-    // React Native + Web codebases. The bundler hits raw Flow syntax
-    // (`import typeof * as X from './X.js.flow'`) inside
-    // `node_modules/react-native/index.js` because the user's app aliases
-    // `react-native -> react-native-web` in its own `vite.config.ts`,
-    // which the daemon doesn't read. Without the alias Vite tries to
-    // parse RN's source as JavaScript and chokes on Flow type imports.
-    // Round-2 bluesky.
+    // React Native + Web: Flow syntax in `react-native/index.js` when the
+    // `react-native -> react-native-web` alias wasn't declared in `statecraft.yaml`.
     if log.contains("react-native/index.js")
         && (log.contains("Expected 'from', got 'typeOf'")
             || log.contains("Expected 'from', got 'typeof'"))
@@ -524,12 +465,7 @@ pub fn classify(
         });
     }
 
-    // Native binding mismatch. Typically fires when the daemon's
-    // persistent scratch `node_modules` was installed against a different
-    // Node version (e.g. user upgraded Node) or a different architecture
-    // (M1 vs Rosetta vs amd64). The fix is always "blow away the scratch
-    // node_modules so the daemon reinstalls". We don't auto-clear, per
-    // "ask, don't detect"; the message names the path to remove instead.
+    // Native binding mismatch (stale scratch `node_modules` across Node/arch changes).
     if log.contains("Module did not self-register")
         || log.contains("was compiled against a different Node.js version")
         || log.contains("NODE_MODULE_VERSION")
@@ -555,14 +491,8 @@ pub fn classify(
         });
     }
 
-    // Package subpath not in the package's `exports` map. Modern packages
-    // (React 19, MUI 6, react-aria, etc.) lock down which subpaths
-    // consumers can import; deep-importing into `dist/` or `internal/`
-    // fails here. Rollup's wording is recognisable.
+    // Package subpath not in the package's `exports` map.
     if let Some(subpath) = extract_between(log, "Package subpath '", "'") {
-        // The package name appears in a subsequent path-fragment. We
-        // don't extract it, since the build excerpt shows it, so the
-        // suggestion stays generic.
         return Some(ImportError {
             command: None,
             title: format!("Subpath `{subpath}` isn't exposed by its package"),
@@ -581,21 +511,8 @@ pub fn classify(
         });
     }
 
-    // SCSS / Sass undefined variable. Both `dart-sass` (older) and
-    // `sass-embedded` (current) emit a recognisable line. The variable
-    // name appears in the source-line caret block right after, but we
-    // don't try to extract it, since the inline log excerpt fallback shows
-    // the user the variable verbatim.
-    //
-    // The wording hedges ("looks like", "if you're using…") because this
-    // infers intent: the most common cause is a missing `--scss-shared`, but a
-    // typo'd variable in a self-contained component produces the same error.
-    //
-    // The compiler-name check is case-insensitive. The plugin prefix varies by
-    // Vite version and preprocessor (`[plugin-vue:scss]` on the older path,
-    // `[vite:css] [sass]` on current Vite 5 with sass-embedded), and matching
-    // only `scss`/`Sass` missed the lowercase `[sass]` shape, which is what most
-    // SCSS failures look like today.
+    // SCSS/Sass undefined variable, mixin, or function. Case-insensitive
+    // compiler check covers both `[plugin-vue:scss]` and `[vite:css] [sass]`.
     let log_lower = log.to_ascii_lowercase();
     if (log.contains("Undefined variable")
         || log.contains("Undefined mixin")
@@ -629,17 +546,7 @@ pub fn classify(
         });
     }
 
-    // CSS-in-JS engine plugin packages missing. Fires when a DS's
-    // source references a build-time CSS-in-JS engine (vanilla-extract,
-    // Linaria, Pigment CSS, etc.) but the sidecar's `cssEngine` field
-    // is unset, so the scratch toolchain doesn't install the matching
-    // Vite/Babel plugin. The build either fails to resolve the
-    // plugin's package (rare; only when the engineer's source imports
-    // it directly) or, more commonly, succeeds with a 0KB CSS
-    // bundle that throws at canvas init time. The classifier surface
-    // catches the resolve-failure case so the failed row in the tray
-    // can point at `--css-engine`. Each arm matches the engine's
-    // signature package name to keep specificity high.
+    // Build-time CSS-in-JS engine plugin packages missing (`cssEngine` unset).
     let css_engine_signals: &[(&str, &str, &str)] = &[
         (
             "@vanilla-extract/vite-plugin",
@@ -684,10 +591,7 @@ pub fn classify(
         }
     }
 
-    // Panda codegen failure: the pre-`vite build` subprocess errored.
-    // Distinct from "Panda plugin missing" above, because here the
-    // engine is wired and the user's `panda.config.*` is broken
-    // (missing preset, malformed theme, bad output dir).
+    // Panda codegen subprocess failed (broken `panda.config.*`).
     if log.contains("panda codegen") && (log.contains("Error:") || log.contains("error")) {
         return Some(ImportError {
             command: None,
@@ -708,14 +612,8 @@ pub fn classify(
         });
     }
 
-    // Entry-level package resolution failure (#179 E1). Mature DSes whose
-    // stories import the library by its own package name make the synthetic
-    // entry barrel re-export from that bare package name, which Vite can't
-    // resolve in an unbuilt repo: `Failed to resolve entry for package
-    // "@strapi/design-system"`. This is distinct from the per-import
-    // "Could not resolve" below, because the build entry itself is
-    // unresolvable, so handle it first and point at the
-    // entry/alias/workspace-build flags.
+    // Entry-level package resolution failure (barrel re-exports its own
+    // unbuilt package name). Handled before generic unresolved-import.
     if let Some(pkg) = extract_between(log, "Failed to resolve entry for package \"", "\"") {
         return Some(ImportError {
             command: None,
@@ -792,29 +690,17 @@ pub fn classify(
     None
 }
 
-/// Build an `ImportError` for an unresolved-import case. When the
-/// specifier looks alias-shaped (`@/...`, `~/...`, or any `<key>/...`
-/// where `<key>` isn't a valid npm package name), the daemon almost
-/// certainly needs the user to declare the alias via `--alias`. The
-/// daemon doesn't read the user's `vite.config.ts` (per "ask, don't
-/// detect"), so app-level `resolve.alias` entries have to be supplied
-/// explicitly.
-///
-/// When the specifier matches `<workspace-member>` or
-/// `<workspace-member>/<subpath>`, surface a workspace-build-cmd hint
-/// instead of the generic `npm install <spec>`, which 404s for
-/// subpaths and is wrong-shaped for whole workspace packages.
+/// Build an `ImportError` for an unresolved import. Handles `extraPackages`
+/// failures, dropped canvas externals, Vite aliases (`@/...`, `~/...`, `#...`),
+/// unbuilt workspace siblings, relative local paths, and generic missing deps.
 fn unresolved_import_error(
     spec: &str,
     importer: Option<&str>,
     workspace: Option<&WorkspaceRoot>,
     extra_packages: &BTreeSet<String>,
 ) -> ImportError {
-    // Issue #263. The specifier is declared in `build.extraPackages`, so it
-    // was installed into the scratch and the fallback resolver offered the
-    // scratch copy to this importer, and resolution still failed. Every
-    // remediation below is therefore wrong here: the package is not missing
-    // from the manifest, and it is not an alias. Say what actually remains.
+    // Declared in `build.extraPackages` (already installed in scratch) yet still
+    // unresolved: point at spelling, version/subpath, or externals.
     if extra_packages.contains(package_name_of(spec)) {
         let pkg = package_name_of(spec);
         let subpath_note = if pkg != spec {
@@ -850,15 +736,8 @@ fn unresolved_import_error(
             log_path: None,
         };
     }
-    // Issue #280. Until this shipped, a `kind: live` build externalised these
-    // and the canvas supplied them from its own importmap — so a repo that
-    // imported one without depending on it built green. It no longer does, and
-    // rollup's message names the specifier and none of that history. This arm
-    // is the whole cost of the change made legible; without it the reporter
-    // sees a package that used to work, with nothing saying what moved.
-    //
-    // Matched on the package root, so a subpath import (`@emotion/react/jsx-runtime`)
-    // lands here too rather than falling through to the generic advice.
+    // Dropped canvas-supplied external (matched on package root so subpaths
+    // like `@emotion/react/jsx-runtime` land here too).
     if super::bundler::react_dropped_externals()
         .iter()
         .any(|s| s == package_name_of(spec))
@@ -926,15 +805,8 @@ fn unresolved_import_error(
         }
     }
     if looks_like_local_path(spec) {
-        // The "missing dependency" framing is wrong for relative paths. A
-        // dotted-relative specifier is unambiguously a file the project owns,
-        // not an npm package the user forgot to install. The most common
-        // failure shape here is a build-time generated file (Nuxt prepare,
-        // husky install, patch-package, custom codegen) where the project's
-        // `postinstall` produces the file and the daemon's default of
-        // `run_install_scripts: false` skipped that step. Real example:
-        // icones imports `./collections-info.json` generated by its
-        // `postinstall` (`esno scripts/prepare.ts`).
+        // Relative/absolute path: file on disk (often generated by `postinstall`,
+        // which is disabled by default), not an npm package.
         return ImportError {
             command: None,
             title: format!("`{spec}` couldn't be resolved"),
@@ -956,28 +828,17 @@ fn unresolved_import_error(
             log_path: None,
         };
     }
-    // Name the importer (issue #263). Which file asked separates "the repo
-    // is missing a dependency" from "the repo has it transitively and pnpm
-    // won't expose it", and the two have different fixes. The fix for the
-    // second is `extraPackages`, which this message never used to mention.
     let from_clause = match importer {
         Some(i) => format!(" Imported by `{i}`."),
         None => String::new(),
     };
-    // Name the user's own package manager, and the workspace member that did
-    // the importing. This hint used to end `npm install <pkg>` unconditionally.
-    // In a pnpm workspace that is wrong twice over: it installs into the root
-    // rather than the package that imports it, and npm 7+ writes a
-    // `package-lock.json` beside the existing `pnpm-lock.yaml` (and rewrites a
-    // `yarn.lock` it finds) — the same lockfile damage `LockfileGuard` exists
-    // to undo on our own installs. Reported from a real pnpm monorepo import.
+    // Use the repo's detected package manager and importing workspace member;
+    // avoid defaulting to `npm install`, which writes a conflicting lockfile.
     let install_hint = match workspace.and_then(|ws| ws.package_manager.map(|pm| (ws, pm))) {
         Some((ws, pm)) => format!(
             "install it where it is imported ({})",
             add_command_example(pm, package_name_of(spec), importer, ws),
         ),
-        // No workspace, or a workspace that does not declare its package
-        // manager. Do not say "npm": guessing wrong is the defect this avoids.
         None => format!(
             "install `{}` with the repo's own package manager",
             package_name_of(spec),
@@ -1005,12 +866,8 @@ fn unresolved_import_error(
     }
 }
 
-/// An add-a-dependency command for the user's own package manager, scoped to
-/// the workspace member that did the importing.
-///
-/// Falls back to the root form when the importing file isn't inside a member,
-/// which is the honest answer — a root-level import belongs to the root
-/// package.
+/// Add-a-dependency command for the user's package manager, scoped to the
+/// workspace member owning `importer` (or root if outside any member).
 fn add_command_example(
     pm: super::bundler::PackageManager,
     pkg: &str,
@@ -1031,12 +888,8 @@ fn add_command_example(
     }
 }
 
-/// The workspace member whose directory contains `path`, by longest matching
-/// directory prefix. `None` when the file sits above every member.
-///
-/// `importer` arrives as whatever rollup reported — absolute on some paths,
-/// repo-relative on others — so this compares against the member's directory
-/// relative to the workspace root and matches either shape.
+/// Workspace member whose directory contains `path` (longest matching prefix).
+/// Matches both absolute and repo-relative `importer` paths.
 fn member_owning_path<'a>(path: &str, workspace: &'a WorkspaceRoot) -> Option<&'a str> {
     let norm = path.replace('\\', "/");
     let mut best: Option<(&str, usize)> = None;
@@ -1057,10 +910,9 @@ fn member_owning_path<'a>(path: &str, workspace: &'a WorkspaceRoot) -> Option<&'
     best.map(|(name, _)| name)
 }
 
-/// The package half of a bare specifier: `defu/x` -> `defu`,
-/// `@scope/pkg/sub` -> `@scope/pkg`. Mirrors `scPackageNameOf` in the
-/// generated Vite config, so the error and the fallback resolver agree on
-/// what "the package" is for a subpath import.
+/// Package name portion of a bare specifier (`defu/x` -> `defu`,
+/// `@scope/pkg/sub` -> `@scope/pkg`). Mirrors `scPackageNameOf` in the
+/// generated Vite config.
 fn package_name_of(spec: &str) -> &str {
     let mut parts = spec.split('/');
     let first = parts.next().unwrap_or("");
@@ -1074,19 +926,13 @@ fn package_name_of(spec: &str) -> &str {
     }
 }
 
-/// Match `spec` against a workspace member by either exact name
-/// (`@plane/propel`) or subpath (`@plane/propel/tooltip`). Returns the
-/// member when one matches, so the caller can surface a workspace-build
-/// hint instead of the generic install-it path. Plane round-4 trial: the
-/// resolution error pointed at `@plane/propel/tooltip`; the generic
-/// hint suggested `npm install @plane/propel/tooltip`, which 404s.
+/// Match `spec` against a workspace member by exact name or `<name>/<subpath>`.
 fn match_workspace_member<'a>(spec: &str, workspace: &'a WorkspaceRoot) -> Option<&'a WorkspaceMember> {
     workspace.members.iter().find_map(|(name, member)| {
         if spec == name {
             return Some(member);
         }
-        // `<name>/<rest>`: the slash anchor avoids matching `<name>X` for some
-        // other package whose name happens to start with this member's.
+        // Slash anchor prevents matching `<name>X`.
         let rest = spec.strip_prefix(name)?;
         if rest.starts_with('/') {
             Some(member)
@@ -1143,11 +989,7 @@ fn workspace_subpath_error(
     }
 }
 
-/// Compose a workspace-build command example for the user's package
-/// manager. Format mirrors the existing
-/// `workspace::build_command_for` helper but keyed by a single
-/// package name (the unresolved-spec case) rather than a list of
-/// unbuilt siblings.
+/// Compose a workspace-build command example for a single package.
 fn build_command_example(pm: super::bundler::PackageManager, pkg: &str) -> String {
     use super::bundler::PackageManager;
     match pm {
@@ -1158,38 +1000,19 @@ fn build_command_example(pm: super::bundler::PackageManager, pkg: &str) -> Strin
     }
 }
 
-/// Returns `Some(alias_key)` when the specifier looks like a Vite alias
-/// rather than an npm package. Catches:
-///   - `@/foo`  → key `@`
-///   - `~/foo`  → key `~`
-///   - `#imports`, `#build/x` → key is the whole specifier. A leading `#`
-///     is either a Node subpath import declared in a `package.json`
-///     `imports` map or a framework virtual module (Nuxt's `#imports` /
-///     `#build/*`, Quasar's `#q-app`). Neither is installable, so the
-///     generic hint tells the author to `npm install #imports`, which is
-///     not a thing. These almost always want `aliases[].source` rather
-///     than a path, since the module doesn't exist on disk.
-///   - `@scope/name.ext`: a two-segment scoped specifier whose second
-///     segment ends in a source-file extension. A package's own entry is
-///     imported as `@scope/pkg`, and a subpath as `@scope/pkg/file.js`
-///     (three segments); two segments ending in `.js`/`.ts`/`.vue`/… is
-///     an alias prefix with a filename behind it. Real example:
-///     TeyvatGuide aliases `@req/` to `/src/request/`, and `@req/bbsReq.js`
-///     was drawing `npm install @req/bbsReq.js`.
+/// Returns `Some(alias_key)` when `spec` looks like a Vite alias or virtual
+/// module rather than an npm package:
+/// - `@/foo` → `@`
+/// - `~/foo` → `~`, `~prefix/...` → `~prefix` (npm names cannot start with `~`)
+/// - `#...` → whole specifier (Node subpath imports / framework virtual modules)
+/// - `@scope/file.<src-ext>` (two segments ending in a source extension) → `@scope`
 ///
-/// A plain two-segment `@scope/pkg` deliberately falls through to the generic
-/// "install it" hint. A real scope and an alias cannot be told apart from the
-/// string alone, and "install it" is right almost every time.
+/// Plain `@scope/pkg` falls through to the install hint.
 fn looks_like_alias(spec: &str) -> Option<&str> {
     if spec.starts_with("@/") {
         return Some("@");
     }
     if spec.starts_with('~') {
-        // `~/foo` is the classic alias; `~icons/ri/x` is unplugin-icons'
-        // virtual prefix (halo). npm package names may not begin with `~`
-        // at all, so the whole family is decidable: never installable.
-        // Key is `~` for the plain alias and the prefix segment otherwise,
-        // which is the shape `aliases:` wants either way.
         return Some(if spec.starts_with("~/") {
             "~"
         } else {
@@ -1208,46 +1031,26 @@ fn looks_like_alias(spec: &str) -> Option<&str> {
             && !scope.is_empty()
             && SOURCE_FILE_EXTENSIONS.iter().any(|ext| name.ends_with(ext))
         {
-            // `@req` — the alias key, without the filename behind it.
             return Some(&spec[..scope.len() + 1]);
         }
     }
     None
 }
 
-/// Extensions that mark a specifier's last segment as a file rather than a
-/// package name. Deliberately source formats only: a package may legally be
-/// named `lodash.merge`, but nobody imports one as `@scope/thing.vue`.
+/// Source-file extensions used to distinguish `@alias/file.js` from `@scope/pkg`.
 const SOURCE_FILE_EXTENSIONS: &[&str] = &[
     ".js", ".mjs", ".cjs", ".jsx", ".ts", ".mts", ".cts", ".tsx", ".vue", ".svelte", ".json",
     ".css", ".scss", ".sass", ".less", ".styl",
 ];
 
-/// Specifier is an unambiguous filesystem path rather than an npm package. npm
-/// packages never start with `./`, `../` or `/`, so those prefixes mean the
-/// bundler is looking for a file on disk that doesn't exist rather than a
-/// dependency that wasn't installed.
+/// True when `spec` is a relative or absolute filesystem path (never an npm package).
 fn looks_like_local_path(spec: &str) -> bool {
     spec.starts_with("./") || spec.starts_with("../") || spec.starts_with('/')
 }
 
-/// Pull the unresolved specifier and the file that imported it out of a
-/// build log. Rollup prints both halves on one line, in two spellings:
-///
-/// ```text
-/// Could not resolve "X" from "Y"
-/// [vite]: Rollup failed to resolve import "X" from "Y"
-/// ```
-///
-/// Until issue #263 only the specifier was read, and the resulting message
-/// ("it isn't in your project's dependencies") was true of every cause and
-/// distinguished none of them. The importer says where resolution was
-/// attempted from, which separates a package the scratch can supply from one
-/// it cannot.
-///
-/// Scanned per line rather than as two independent whole-log searches, so a
-/// log carrying several failures pairs each specifier with its own importer
-/// instead of gluing the first of one to the first of the other.
+/// Extract `(specifier, importer)` from Rollup's `Could not resolve "X" from "Y"`
+/// or `failed to resolve import "X" from "Y"` line. Scanned per line so multiple
+/// failures never pair a specifier with another line's importer.
 fn extract_unresolved_import(log: &str) -> Option<(&str, Option<&str>)> {
     for line in log.lines() {
         let spec = extract_between(line, "Could not resolve \"", "\"")
@@ -1276,9 +1079,6 @@ mod tests {
 
     #[test]
     fn a_postcss_config_vite_rejects_names_the_file_and_the_bypass() {
-        // The Vite message from a Next.js `postcss.config.mjs` whose plugins
-        // are plain package names. It previously fell through to the generic
-        // "Vite build failed" advice, which named none of this.
         let log = "error during build:\n[vite:css] Failed to load PostCSS config (searchPath: /repo): [TypeError] Invalid PostCSS Plugin found at: plugins[0]\n\n(@/repo/postcss.config.mjs)\nTypeError: Invalid PostCSS Plugin found at: plugins[0]\n";
         let err = classify(log, None, &BTreeSet::new()).expect("should classify");
         assert!(err.title.contains("PostCSS config"), "got {}", err.title);
@@ -1295,10 +1095,6 @@ mod tests {
 
     #[test]
     fn a_dropped_host_pin_says_what_moved() {
-        // Issue #280. These built green while the canvas supplied them, so the
-        // message has to name the change, not just the missing package —
-        // otherwise the reporter is looking at a package that worked last week
-        // with nothing to explain it.
         for spec in ["styled-components", "clsx", "@emotion/react"] {
             let log = format!(
                 "=== stderr ===\n[vite]: Rollup failed to resolve import \"{spec}\" from \"/repo/src/Button.tsx\".\n"
@@ -1310,7 +1106,6 @@ mod tests {
                 err.title,
             );
             let suggestion = err.suggestion.unwrap();
-            // Both ways out, in order: declare it, or pin it back.
             assert!(suggestion.contains("dependencies"), "{spec}: {suggestion}");
             assert!(suggestion.contains("peers:"), "{spec}: {suggestion}");
             assert!(suggestion.contains("esm.sh"), "{spec}: {suggestion}");
@@ -1319,8 +1114,6 @@ mod tests {
 
     #[test]
     fn a_dropped_host_pin_matches_on_the_package_root() {
-        // A subpath import of a dropped package is the same cause, and the
-        // generic advice below would be wrong for it too.
         let log = "=== stderr ===\n[vite]: Rollup failed to resolve import \"@emotion/react/jsx-runtime\" from \"/repo/src/a.tsx\".\n";
         let err = classify(log, None, &BTreeSet::new()).expect("should classify");
         assert!(err.title.contains("no longer supplied"), "got {}", err.title);
@@ -1328,8 +1121,6 @@ mod tests {
 
     #[test]
     fn an_identity_pin_is_not_reported_as_dropped() {
-        // `react` is still externalised, so an unresolved `react` is a
-        // different problem and must not get the #280 message.
         let log = "=== stderr ===\n[vite]: Rollup failed to resolve import \"react\" from \"/repo/src/a.tsx\".\n";
         let err = classify(log, None, &BTreeSet::new()).expect("should classify");
         assert!(!err.title.contains("no longer supplied"), "got {}", err.title);
@@ -1337,9 +1128,6 @@ mod tests {
 
     #[test]
     fn an_ordinary_missing_dependency_still_gets_the_generic_message() {
-        // The load-bearing negative. Without it the #280 arm could be a
-        // blanket rewrite of every unresolved-import error and the two
-        // positive tests above would still pass.
         let log = "=== stderr ===\n[vite]: Rollup failed to resolve import \"lodash-es\" from \"/repo/src/a.tsx\".\n";
         let err = classify(log, None, &BTreeSet::new()).expect("should classify");
         assert!(!err.title.contains("no longer supplied"), "got {}", err.title);
@@ -1347,8 +1135,6 @@ mod tests {
 
     #[test]
     fn extra_packages_still_wins_over_the_dropped_host_pin_arm() {
-        // If the author already declared it and it STILL failed, that arm's
-        // advice is the more specific one. Ordering pinned, not incidental.
         let log = "=== stderr ===\n[vite]: Rollup failed to resolve import \"clsx\" from \"/repo/src/a.tsx\".\n";
         let declared: BTreeSet<String> = ["clsx".to_string()].into_iter().collect();
         let err = classify(log, None, &declared).expect("should classify");
@@ -1357,9 +1143,6 @@ mod tests {
 
     #[test]
     fn a_hash_specifier_is_an_alias_not_a_package() {
-        // `#imports` / `#build/*` / `#q-app` are Node subpath imports or
-        // framework virtual modules. The generic arm told the author to
-        // `npm install #imports`, which is not a thing.
         for spec in ["#imports", "#build/nuxt-icon-client-bundle", "#q-app"] {
             let log = format!(
                 "=== stderr ===\n[vite]: Rollup failed to resolve import \"{spec}\" from \"/repo/src/a.vue\".\n"
@@ -1374,9 +1157,6 @@ mod tests {
 
     #[test]
     fn a_tilde_prefixed_virtual_module_is_an_alias() {
-        // `~icons/ri/account-circle-line` is unplugin-icons' virtual prefix
-        // (halo). npm names cannot start with `~`, so nothing here is ever
-        // installable.
         let log = "=== stderr ===\n[vite]: Rollup failed to resolve import \"~icons/ri/account-circle-line\" from \"/repo/a.vue\".\n";
         let err = classify(log, None, &BTreeSet::new()).expect("should classify");
         let suggestion = err.suggestion.unwrap();
@@ -1386,9 +1166,6 @@ mod tests {
 
     #[test]
     fn a_scoped_specifier_ending_in_a_source_file_is_an_alias() {
-        // TeyvatGuide aliases `@req/` to `/src/request/`. A package's own
-        // entry is `@scope/pkg`; a subpath is `@scope/pkg/file.js`. Two
-        // segments ending in `.js` is neither.
         let log = "=== stderr ===\n[vite]: Rollup failed to resolve import \"@req/bbsReq.js\" from \"/repo/src/a.vue\".\n";
         let err = classify(log, None, &BTreeSet::new()).expect("should classify");
         let suggestion = err.suggestion.unwrap();
@@ -1398,9 +1175,6 @@ mod tests {
 
     #[test]
     fn a_real_scoped_package_still_says_install_it() {
-        // The conservative half of the heuristic: we cannot tell a real
-        // scope from an alias by the string alone, and for a plain
-        // two-segment specifier "install it" is right almost every time.
         for spec in ["@vueuse/core", "@nuxt/ui", "@scope/pkg/deep/file.js"] {
             let log = format!(
                 "=== stderr ===\n[vite]: Rollup failed to resolve import \"{spec}\" from \"/repo/src/a.vue\".\n"
@@ -1414,14 +1188,12 @@ mod tests {
 
     #[test]
     fn classifies_modern_rollup_prefix() {
-        // The exact shape Vite 5 / Rollup 4 emit on a missing import.
         let log = r#"
 === stderr ===
 [vite]: Rollup failed to resolve import "@/i18n/lang/en.json" from "/repo/src/frame.vue".
 "#;
         let err = classify(log, None, &BTreeSet::new()).expect("should classify");
         assert!(err.title.contains("@/i18n/lang/en.json"), "got {}", err.title);
-        // Alias-shaped → suggestion mentions --alias.
         let suggestion = err.suggestion.unwrap();
         assert!(suggestion.contains("--alias"), "got {suggestion}");
         assert!(suggestion.contains("@="), "got {suggestion}");
@@ -1432,7 +1204,6 @@ mod tests {
         let log = r#"Could not resolve "lodash-es" from "src/utils.ts""#;
         let err = classify(log, None, &BTreeSet::new()).expect("should classify");
         assert!(err.title.contains("lodash-es"), "got {}", err.title);
-        // Non-alias-shaped → suggestion is "install it".
         let suggestion = err.suggestion.unwrap();
         assert!(
             suggestion.contains("install `lodash-es` with the repo's own package manager"),
@@ -1451,10 +1222,6 @@ mod tests {
 
     #[test]
     fn classifies_entry_for_package_resolution_failure() {
-        // #179 E1: a self-referential DS barrel whose entry re-exports the
-        // library's own package name. Distinct from the per-import unresolved
-        // shapes above; it has to point at --entry / --alias rather than at
-        // "npm install".
         let log = r#"
 error during build:
 Error: Failed to resolve entry for package "@strapi/design-system". The package may have incorrect main/module/exports specified in its package.json.
@@ -1464,17 +1231,11 @@ Error: Failed to resolve entry for package "@strapi/design-system". The package 
         let suggestion = err.suggestion.unwrap();
         assert!(suggestion.contains("--entry"), "got {suggestion}");
         assert!(suggestion.contains("--alias @strapi/design-system="), "got {suggestion}");
-        // Must not be misrouted to the generic "npm install" remedy.
         assert!(!suggestion.contains("npm install"), "got {suggestion}");
     }
 
     #[test]
     fn relative_path_imports_point_at_install_scripts_not_npm_install() {
-        // A dotted-relative specifier means a file on disk rather than an
-        // npm package, most often a build-time generated file the project's
-        // `postinstall` would have produced if install scripts were on.
-        // Real example: icones' `./collections-info.json` from
-        // `esno scripts/prepare.ts`.
         let log = r#"Could not resolve "./collections-info.json" from "src/store/loaded.ts""#;
         let err = classify(log, None, &BTreeSet::new()).expect("should classify");
         assert!(
@@ -1487,13 +1248,10 @@ Error: Failed to resolve entry for package "@strapi/design-system". The package 
             suggestion.contains("install.runInstallScripts"),
             "got {suggestion}"
         );
-        // The old "npm install ./collections-info.json" advice was
-        // misleading, since relative paths aren't npm-installable.
         assert!(
             !suggestion.contains("npm install ./"),
             "got {suggestion}"
         );
-        // And it's not an alias case either.
         assert!(!suggestion.contains("--alias"), "got {suggestion}");
     }
 
@@ -1512,8 +1270,6 @@ Error: Failed to resolve entry for package "@strapi/design-system". The package 
 
     #[test]
     fn npm_scoped_imports_get_install_hint_not_alias_hint() {
-        // `@vueuse/core` is a real scoped package and must not be
-        // mis-classified as an alias.
         let log = r#"Could not resolve "@vueuse/core" from "src/foo.ts""#;
         let err = classify(log, None, &BTreeSet::new()).expect("should classify");
         let suggestion = err.suggestion.unwrap();
@@ -1526,8 +1282,6 @@ Error: Failed to resolve entry for package "@strapi/design-system". The package 
 
     #[test]
     fn returns_none_for_unrecognised_log() {
-        // The fallback path (inline log excerpt) handles this; the
-        // classifier returning None is the contract.
         assert!(classify("some unrelated build noise", None, &BTreeSet::new()).is_none());
     }
 
@@ -1568,9 +1322,6 @@ Error: Failed to resolve entry for package "@strapi/design-system". The package 
 
     #[test]
     fn classifies_vanilla_extract_missing() {
-        // Affine's case (the Issue #29 motivator). With cssEngine unset
-        // the bundler doesn't install @vanilla-extract/vite-plugin, and
-        // Vite errors trying to resolve it.
         let log =
             r#"Cannot find package '@vanilla-extract/vite-plugin' imported from /scratch/vite.config.mjs"#;
         let err = classify(log, None, &BTreeSet::new()).expect("should classify");
@@ -1593,7 +1344,6 @@ Error: Failed to resolve entry for package "@strapi/design-system". The package 
 
     #[test]
     fn classifies_panda_codegen_failure() {
-        // Panda CLI prints its own error block on bad config.
         let log = "panda codegen\nError: Cannot find preset \"@pandacss/preset-base\"";
         let err = classify(log, None, &BTreeSet::new()).expect("should classify");
         assert!(err.title.contains("Panda codegen"), "got {}", err.title);
@@ -1605,9 +1355,7 @@ Error: Failed to resolve entry for package "@strapi/design-system". The package 
         let err = classify(log, None, &BTreeSet::new()).expect("should classify");
         assert!(err.title.to_lowercase().contains("scss"), "got {}", err.title);
         let suggestion = err.suggestion.unwrap();
-        // Points at the manifest field rather than the removed CLI flag.
         assert!(suggestion.contains("scssShared:"), "got {suggestion}");
-        // Hedged language: we don't assert the user has a shared file.
         let detail = err.detail;
         assert!(
             detail.contains("If you've configured") || detail.contains("won't pick that up"),
@@ -1615,10 +1363,6 @@ Error: Failed to resolve entry for package "@strapi/design-system". The package 
         );
     }
 
-    /// Issue #249: an incomplete `scssShared` list produces "Undefined mixin"
-    /// rather than "Undefined variable". The diagnosis is the same, and the
-    /// arm has to catch it or the agent gets the generic build-failure
-    /// fallback.
     #[test]
     fn classifies_undefined_scss_mixin_and_function() {
         for log in [
@@ -1633,28 +1377,16 @@ Error: Failed to resolve entry for package "@strapi/design-system". The package 
 
     #[test]
     fn scss_pattern_is_specific_enough_not_to_swallow_unrelated_logs() {
-        // A normal "Undefined" anywhere in the log shouldn't trigger the
-        // SCSS hint; only the precise sass error shape does. This guards
-        // against the pattern over-matching, e.g. a JS error message
-        // containing the word "Undefined".
         assert!(classify("Some unrelated message: Undefined behaviour reported.", None, &BTreeSet::new()).is_none());
     }
 
     #[test]
     fn ordering_oom_wins_over_unresolved_import() {
-        // If both patterns appear in the log (rare in practice but
-        // possible if the build prints multiple stages), the more
-        // specific OOM diagnosis must win.
         let log = "JavaScript heap out of memory\nLater on:\nCould not resolve \"foo\" from \"bar\"";
         let err = classify(log, None, &BTreeSet::new()).expect("should classify");
         assert!(err.title.to_lowercase().contains("memory"), "got {}", err.title);
     }
 
-    /// Build a minimal `WorkspaceRoot` fixture so the workspace-aware
-    /// branches in `unresolved_import_error` can be exercised without
-    /// touching the filesystem. `Plane` round-4 trial style: one
-    /// scoped sibling package with a `dist/` entry that doesn't
-    /// exist on disk.
     fn fake_workspace_with(name: &str, dir_relative: &str) -> WorkspaceRoot {
         use super::super::bundler::PackageManager;
         let root = PathBuf::from("/repo");
@@ -1676,9 +1408,6 @@ Error: Failed to resolve entry for package "@strapi/design-system". The package 
 
     #[test]
     fn workspace_subpath_hint_replaces_install_for_known_sibling() {
-        // Plane reproduction: `@plane/propel/tooltip` is unresolved.
-        // The repo declares `@plane/propel` as a workspace member.
-        // Hint should mention workspace-build-cmd, not npm install.
         let workspace = fake_workspace_with("@plane/propel", "packages/propel");
         let log = r#"Rollup failed to resolve import "@plane/propel/tooltip" from "src/avatar.tsx""#;
         let err = classify(log, Some(&workspace), &BTreeSet::new()).expect("should classify");
@@ -1700,7 +1429,6 @@ Error: Failed to resolve entry for package "@strapi/design-system". The package 
             suggestion.contains("packages/propel"),
             "missing dir path: {suggestion}"
         );
-        // The misleading `npm install @plane/propel/tooltip` has to be gone.
         assert!(
             !suggestion.contains("npm install @plane/propel/tooltip"),
             "regression: {suggestion}"
@@ -1709,7 +1437,6 @@ Error: Failed to resolve entry for package "@strapi/design-system". The package 
 
     #[test]
     fn workspace_match_handles_exact_package_name() {
-        // Bare `@plane/propel` (no subpath) is still a workspace hit.
         let workspace = fake_workspace_with("@plane/propel", "packages/propel");
         let log = r#"Could not resolve "@plane/propel" from "src/avatar.tsx""#;
         let err = classify(log, Some(&workspace), &BTreeSet::new()).expect("should classify");
@@ -1719,16 +1446,10 @@ Error: Failed to resolve entry for package "@strapi/design-system". The package 
 
     #[test]
     fn workspace_match_anchors_on_slash() {
-        // `@plane/propelfoo` must not match the `@plane/propel` member,
-        // which a naive starts_with check would let through.
         let workspace = fake_workspace_with("@plane/propel", "packages/propel");
         let log = r#"Could not resolve "@plane/propelfoo" from "src/avatar.tsx""#;
         let err = classify(log, Some(&workspace), &BTreeSet::new()).expect("should classify");
-        // Falls through to generic install hint.
         let suggestion = err.suggestion.unwrap();
-        // The workspace is pnpm, so the generic hint names pnpm — never
-        // `npm install`, which in a pnpm workspace writes a conflicting
-        // `package-lock.json` beside the `pnpm-lock.yaml`.
         assert!(suggestion.contains("pnpm add"), "got {suggestion}");
         assert!(suggestion.contains("@plane/propelfoo"), "got {suggestion}");
         assert!(!suggestion.contains("npm install"), "got {suggestion}");
@@ -1737,10 +1458,6 @@ Error: Failed to resolve entry for package "@strapi/design-system". The package 
 
     #[test]
     fn a_pnpm_workspace_gets_a_filtered_add_not_npm_install() {
-        // 4 July import feedback: `vue-i18n` was a dev/peer dep missing from
-        // `node_modules` in a pnpm workspace, and this hint said `npm install
-        // vue-i18n`. That installs into the wrong package and drops a
-        // `package-lock.json` beside the `pnpm-lock.yaml`.
         let workspace = fake_workspace_with("@acme/web", "packages/web");
         let log = r#"Could not resolve "vue-i18n" from "packages/web/src/main.ts""#;
         let err = classify(log, Some(&workspace), &BTreeSet::new()).expect("should classify");
@@ -1754,8 +1471,6 @@ Error: Failed to resolve entry for package "@strapi/design-system". The package 
 
     #[test]
     fn member_owning_path_anchors_on_a_segment_boundary() {
-        // `packages/ui` must not claim a file under `packages/ui-kit`, or the
-        // hint names the wrong package to install into.
         let ws = fake_workspace_with("@acme/ui", "packages/ui");
         assert_eq!(member_owning_path("packages/ui/src/a.ts", &ws), Some("@acme/ui"));
         assert_eq!(member_owning_path("/repo/packages/ui/src/a.ts", &ws), Some("@acme/ui"));
@@ -1765,12 +1480,9 @@ Error: Failed to resolve entry for package "@strapi/design-system". The package 
 
     #[test]
     fn workspace_none_falls_back_to_generic_install_hint() {
-        // No workspace info supplied → existing behaviour.
         let log = r#"Could not resolve "@plane/propel/tooltip" from "src/avatar.tsx""#;
         let err = classify(log, None, &BTreeSet::new()).expect("should classify");
         let suggestion = err.suggestion.unwrap();
-        // Names the package, not the subpath: `@plane/propel/tooltip` is not
-        // installable and 404s whether or not a workspace was detected.
         assert!(
             suggestion.contains("install `@plane/propel` with the repo's own package manager"),
             "got {suggestion}"
@@ -1800,25 +1512,16 @@ Error: Failed to resolve entry for package "@strapi/design-system". The package 
 
     #[test]
     fn classifies_an_invalid_define_value() {
-        // esbuild names the value but not the rule, and the value can come
-        // from the manifest's `defines:` or from a `define` injected by user
-        // plugin code in `pluginsSource`, which nothing can validate ahead of
-        // time. A real import burned four build attempts on this exact line.
         let log = "error during build:\n[vite:define] Transform failed with 1 error:\nerror: Invalid define value (must be an entity name or JS literal): 1.0.0\n";
         let err = classify(log, None, &BTreeSet::new()).expect("should classify");
         assert!(err.title.contains("1.0.0"), "{}", err.title);
         let s = err.suggestion.expect("needs a suggestion");
-        // Must show the fix...
         assert!(s.contains("\"1.0.0\""), "{s}");
-        // ...and name both places a define can come from, since the manifest
-        // check cannot see the plugin-injected one.
         assert!(s.contains("pluginsSource"), "{s}");
     }
 
     #[test]
     fn missing_exports_groups_by_exporter() {
-        // Rollup aborts on the first of these, so before the markers existed
-        // each of the three cost its own multi-minute build.
         let log = "\
 SC_MISSING_EXPORT\t/s/statecraft.alias.imports.0.ts\tonServerPrefetch
 SC_MISSING_EXPORT\t/s/statecraft.alias.imports.0.ts\tdefineComponent
@@ -1832,8 +1535,6 @@ SC_MISSING_EXPORT\t/repo/other.ts\tsomethingElse
 
     #[test]
     fn missing_exports_maps_scratch_file_back_to_alias_name() {
-        // `statecraft.alias.imports.0.ts` means nothing to the author; the
-        // alias they wrote does.
         let log = "SC_MISSING_EXPORT\t/s/statecraft.alias.imports.0.ts\tdefineComponent\n";
         let err = missing_exports(log, &[alias("#imports", 0)], Path::new("/s")).expect("classified");
         assert!(err.detail.contains("`#imports`"), "{}", err.detail);
@@ -1842,8 +1543,6 @@ SC_MISSING_EXPORT\t/repo/other.ts\tsomethingElse
 
     #[test]
     fn missing_exports_is_marker_driven_not_text_driven() {
-        // Rollup has two wordings for this condition, so matching prose would
-        // silently miss half the cases. No marker => fall through to classify.
         let log = "error during build:\n\"X\" is not exported by \"y\", imported by \"z\".\n";
         assert!(missing_exports(log, &[], Path::new("/s")).is_none());
     }
@@ -1855,25 +1554,18 @@ SC_MISSING_EXPORT\t/repo/other.ts\tsomethingElse
         assert!(err.title.starts_with("1 name "), "{}", err.title);
     }
 
-    /// Issue #260: `default` is decisive on its own. The old suggestion sent
-    /// the author of this exact log looking at `#imports` twice.
     #[test]
     fn a_missing_default_names_the_frame_contract_not_the_alias_shim() {
         let log = "SC_MISSING_EXPORT\t/s/import-frame-install.ts\tdefault\n";
         let err = missing_exports(log, &[], Path::new("/s")).expect("classified");
-        // The exporter is named as the key the author wrote, not our filename.
         assert!(err.detail.contains("`build.frameInstallSource`"), "{}", err.detail);
         let s = err.suggestion.unwrap();
         assert!(s.contains("DEFAULT-export"), "{s}");
         assert!(s.contains("export default (app)"), "{s}");
-        // ...and the shim advice, which is for a different cause, is gone.
         assert!(!s.contains("#imports"), "{s}");
         assert!(!s.contains("aliases[].source"), "{s}");
     }
 
-    /// The path forms (`frame:` / `frameInstall:`) point at a repo file we
-    /// cannot recognise by name. `default` is missing from it, and only three
-    /// barrel lines ever ask for a default, so the advice still lands.
     #[test]
     fn a_missing_default_from_a_repo_module_still_gets_the_frame_contract_advice() {
         let log = "SC_MISSING_EXPORT\t/repo/src/plugins/index.ts\tdefault\n";
@@ -1883,7 +1575,6 @@ SC_MISSING_EXPORT\t/repo/other.ts\tsomethingElse
         assert!(s.contains("frameInstall"), "{s}");
     }
 
-    /// Issue #261: rollup already knew, one line earlier in the same log.
     #[test]
     fn a_matching_namespace_conflict_wins_over_every_other_arm() {
         let log = "\
@@ -1893,10 +1584,8 @@ SC_MISSING_EXPORT\t/s/import-entry.ts\tuseModal
         let err = missing_exports(log, &[], Path::new("/s")).expect("classified");
         let s = err.suggestion.unwrap();
         assert!(s.contains("AMBIGUOUS STAR RE-EXPORT"), "{s}");
-        // Both source modules: the actionable fact the old message lost.
         assert!(s.contains("naive-ui/es/index.mjs"), "{s}");
         assert!(s.contains("src/components/Modal/index.ts"), "{s}");
-        // And it comes first, ahead of anything else.
         let conflict_at = s.find("AMBIGUOUS STAR RE-EXPORT").unwrap();
         assert!(
             s.find("aliases[].source").map(|i| i > conflict_at).unwrap_or(true),
@@ -1904,9 +1593,6 @@ SC_MISSING_EXPORT\t/s/import-entry.ts\tuseModal
         );
     }
 
-    /// A conflict about a different binding must not be attached to this
-    /// missing export. That would repeat the right-advice-wrong-cause problem
-    /// the issue is about, one level down.
     #[test]
     fn an_unrelated_namespace_conflict_is_not_reported_as_the_cause() {
         let log = "\
@@ -1918,8 +1604,6 @@ SC_MISSING_EXPORT\t/s/import-entry.ts\tuseModal
         assert!(!s.contains("AMBIGUOUS STAR RE-EXPORT"), "{s}");
     }
 
-    /// Regression: the shim text still prints for the cause it was written
-    /// for, and only then.
     #[test]
     fn the_alias_shim_text_still_prints_for_an_alias_shim() {
         let log = "SC_MISSING_EXPORT\t/s/statecraft.alias.imports.0.ts\tdefineComponent\n";
@@ -1929,9 +1613,6 @@ SC_MISSING_EXPORT\t/s/import-entry.ts\tuseModal
         assert!(s.contains("#imports"), "{s}");
     }
 
-    /// A scratch filename is only one of ours when it is actually in the
-    /// scratch dir. A repo that owns an `import-entry.ts` must not be told it
-    /// wrote an `entrySource`.
     #[test]
     fn a_same_named_repo_file_is_not_claimed_as_a_synthesised_module() {
         let log = "SC_MISSING_EXPORT\t/repo/src/import-entry.ts\tuseModal\n";
@@ -1940,8 +1621,6 @@ SC_MISSING_EXPORT\t/s/import-entry.ts\tuseModal
         assert!(!err.detail.contains("entrySource"), "{}", err.detail);
     }
 
-    /// The green-build half of #261: nothing failed, so nothing else in the
-    /// pipeline will ever mention the name that vanished.
     #[test]
     fn a_conflict_on_a_green_build_becomes_a_warning() {
         let log = "SC_NAMESPACE_CONFLICT\t/s/import-entry.ts\tuseModal\tnaive-ui | src/components/Modal\n";
@@ -1965,8 +1644,6 @@ SC_MISSING_EXPORT\t/s/import-entry.ts\tuseModal
         assert!(err.detail.contains("more were reported"), "{}", err.detail);
     }
 
-    // --- issue #263 ------------------------------------------------------
-
     fn extra(names: &[&str]) -> BTreeSet<String> {
         names.iter().map(|n| n.to_string()).collect()
     }
@@ -1977,12 +1654,9 @@ SC_MISSING_EXPORT\t/s/import-entry.ts\tuseModal
         assert_eq!(package_name_of("defu/dist/index.mjs"), "defu");
         assert_eq!(package_name_of("@tanstack/vue-table"), "@tanstack/vue-table");
         assert_eq!(package_name_of("@tanstack/vue-table/build/x"), "@tanstack/vue-table");
-        // A lone scope is not a package; don't slice past the end.
         assert_eq!(package_name_of("@tanstack"), "@tanstack");
     }
 
-    /// The half of rollup's line that says where resolution was attempted
-    /// from. Dropping it made the pre-#263 message useless.
     #[test]
     fn unresolved_extraction_pairs_a_specifier_with_its_importer() {
         let log = "=== stderr ===\n[vite]: Rollup failed to resolve import \"defu\" from \"/repo/.nuxt/app.config.mjs\".\n";
@@ -1994,8 +1668,6 @@ SC_MISSING_EXPORT\t/s/import-entry.ts\tuseModal
         assert_eq!(extract_unresolved_import(older), Some(("defu", Some("/repo/src/a.vue"))));
     }
 
-    /// Two failures in one log must not glue the first specifier to the
-    /// second importer, which is why the scan is per-line.
     #[test]
     fn unresolved_extraction_does_not_cross_lines() {
         let log = "Could not resolve \"alpha\"\nCould not resolve \"beta\" from \"/repo/b.vue\"\n";
@@ -2007,14 +1679,11 @@ SC_MISSING_EXPORT\t/s/import-entry.ts\tuseModal
         let log = "[vite]: Rollup failed to resolve import \"defu\" from \"/repo/.nuxt/app.config.mjs\".";
         let err = classify(log, None, &BTreeSet::new()).expect("classified");
         assert!(err.detail.contains("/repo/.nuxt/app.config.mjs"), "got {}", err.detail);
-        // And it must offer the key that actually fixes the transitive case.
         let suggestion = err.suggestion.unwrap();
         assert!(suggestion.contains("build.extraPackages"), "got {suggestion}");
         assert!(suggestion.contains("TRANSITIVELY"), "got {suggestion}");
     }
 
-    /// Once the package is declared, every other remediation is wrong: it is
-    /// installed, the fallback offered it, and it still didn't resolve.
     #[test]
     fn a_declared_extra_package_gets_a_different_message_entirely() {
         let log = "[vite]: Rollup failed to resolve import \"defu\" from \"/repo/.nuxt/app.config.mjs\".";
@@ -2022,19 +1691,12 @@ SC_MISSING_EXPORT\t/s/import-entry.ts\tuseModal
         assert!(err.title.contains("IS in `extraPackages`"), "got {}", err.title);
         assert!(err.detail.contains("/repo/.nuxt/app.config.mjs"), "got {}", err.detail);
         let suggestion = err.suggestion.unwrap();
-        // Neither "install it" nor "declare it": both are already done.
         assert!(!suggestion.contains("npm install"), "got {suggestion}");
         assert!(suggestion.contains("externals"), "got {suggestion}");
-        // A Rust string literal wrapped across lines needs a trailing `\`, and
-        // without one the source indentation lands in the message. This arm
-        // caught exactly that while it was being written.
         assert!(!err.detail.contains("  "), "collapsed continuation: {}", err.detail);
         assert!(!suggestion.contains("  "), "collapsed continuation: {suggestion}");
     }
 
-    /// A subpath import of a declared package is a distinct cause: the range
-    /// installed a version that doesn't ship that path. The message has to
-    /// name the subpath rather than the package.
     #[test]
     fn a_declared_extra_package_subpath_says_it_is_a_subpath() {
         let log = "[vite]: Rollup failed to resolve import \"@nuxt/ui/vite\" from \"/repo/x.ts\".";
@@ -2044,9 +1706,6 @@ SC_MISSING_EXPORT\t/s/import-entry.ts\tuseModal
         assert!(!err.detail.contains("  "), "collapsed continuation: {}", err.detail);
     }
 
-    /// The alias arm must still win for an alias-shaped specifier. A name that
-    /// happens to be listed should not stop `#imports` from suggesting
-    /// `aliases:`.
     #[test]
     fn an_alias_shaped_specifier_is_still_an_alias() {
         let log = "[vite]: Rollup failed to resolve import \"#imports\" from \"/repo/a.vue\".";

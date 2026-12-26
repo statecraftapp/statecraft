@@ -9,7 +9,7 @@
     "cssImports": 0,
     "className": 0,
     "style": 0,
-    "colour": 2
+    "colour": 1
   },
   "src/adapters/yamlSchema.ts": {
     "cssImports": 0,
@@ -103,7 +103,7 @@
   },
   "src/components/PropertiesPanel.tsx": {
     "cssImports": 0,
-    "className": 4,
+    "className": 3,
     "style": 2,
     "colour": 5
   },
@@ -199,8 +199,8 @@
   },
   "src/utils/astUtils.ts": {
     "cssImports": 0,
-    "className": 5,
-    "style": 7,
+    "className": 2,
+    "style": 6,
     "colour": 0
   },
   "src/utils/cssDeclarations.ts": {
@@ -230,7 +230,7 @@
   "src/utils/vueAstUtils.ts": {
     "cssImports": 0,
     "className": 1,
-    "style": 1,
+    "style": 0,
     "colour": 0
   }
 }

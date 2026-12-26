@@ -46,12 +46,8 @@ fn main() {
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| "info,statecraft_sync_core=info,statecraft_tray=info".into());
 
-    // Persistent rolling file log alongside the existing console layer. A tray
-    // launched from Finder has its stdout/stderr discarded, so without this a
-    // silent watcher stall (issue #178) leaves no trail to diagnose. The
-    // non-blocking writer's WorkerGuard must outlive the process, so we leak
-    // it (same rationale as the engine observer's mem::forget) and buffered
-    // lines aren't dropped on a long-lived daemon.
+    // Rolling file log alongside console output (Finder launches discard stdout/stderr).
+    // Leak WorkerGuard so buffered lines aren't dropped while the daemon runs.
     let file_layer = resolve_log_dir()
         .filter(|dir| std::fs::create_dir_all(dir).is_ok())
         .map(|dir| {
@@ -109,7 +105,7 @@ fn main() {
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_shell::init())
         // Keep the main window pinned to the editor (+ canvas) origin; route
-        // any other top-level/frame navigation to the system browser (#221).
+        // any other top-level/frame navigation to the system browser.
         .plugin(nav_guard::init())
         .manage(Arc::new(state::AppState::default()))
         .invoke_handler(tauri::generate_handler![
@@ -200,16 +196,8 @@ fn main() {
             // discovery and Cmd+Tab. The tray icon still works; it's
             // independent of activation policy.
 
-            // Intercept the main window's close button so closing the
-            // settings window only hides it. Otherwise macOS's "last window
-            // closed quits the app" rule would kill sync.
-            //
-            // Then make the window visible at launch. The Tauri config
-            // pins `visible: false` so the window doesn't flash before
-            // the close-button interceptor wires up; with the interceptor
-            // in place it's safe to surface it. Without this, users had
-            // to click the tray icon or Dock icon every launch just to
-            // see the panel.
+            // Intercept close to hide instead of quitting (macOS quits on last window closed,
+            // which would kill sync). Config keeps `visible: false` until this handler is wired.
             if let Some(window) = app.get_webview_window("main") {
                 let app_handle = app.handle().clone();
                 window.on_window_event(move |event| match event {
@@ -222,26 +210,11 @@ fn main() {
                     _ => {}
                 });
 
-                // At first paint the window shows the local splash bundle
-                // (frontendDist). Its JS calls the `load_editor` command, which
-                // probes the editor's reachability and navigates the
-                // window there once it's up, or leaves the offline shell
-                // showing with a Retry when it isn't (see commands::load_editor
-                // + daemon/tray/src/SplashOffline.tsx). Showing the window now
-                // paints the splash immediately instead of a blank WKWebView
-                // while the remote editor loads. The native shell stays thin:
-                // the editor auto-updates via normal web deploys, and at its
-                // real origin the CSP, the same-origin /api/ds-assets proxy, the
-                // cross-origin canvas iframe, OAuth redirects, and the
-                // isAppHost() host check all keep working unchanged. Runtime
-                // navigate rather than a static config `url` keeps the dev/prod
-                // build_info feature flag authoritative. (Issue #221.)
-                // Maximize before showing so the shell fills the available
-                // screen area on first paint. The window hosts the entire web
-                // editor, so a small fixed frame felt cramped. Maximize adapts
-                // to whatever display the user is on (a fixed larger size would
-                // overflow smaller laptop screens); the config width/height act
-                // as the restore size once the user un-maximizes. (Issue #221.)
+                // Show the local splash bundle first so WKWebView paints immediately while
+                // `load_editor` probes reachability and navigates to the editor origin (runtime
+                // navigation keeps the dev/prod `build_info` feature flag authoritative).
+                // Maximize before showing so the editor fills any display; config width/height
+                // remain the un-maximized restore size.
                 let _ = window.maximize();
                 let _ = window.show();
                 let _ = window.set_focus();
@@ -354,20 +327,10 @@ fn main() {
                         let _ = commands::show_main_window_inner(app.clone());
                     }
                 }
-                // Quit (Cmd+Q / Quit Statecraft menu item) gives in-flight
-                // live builds 3 seconds to wind down before letting the app
-                // exit. Without this, vite's sass-embedded / dart-sass
-                // grandchildren can survive as zombies reparented to launchd,
-                // holding open file handles on `node_modules/`, which is the
-                // trash-emptying bug that motivated this work.
-                // See `core/src/process_registry.rs`.
-                //
-                // The `shutdown_started` flag exists because
-                // `AppHandle::exit(0)` re-emits `RunEvent::ExitRequested`.
-                // Without it, the second pass through this branch would
-                // prevent_exit() again, spawn another wind-down task,
-                // exit() again, and recurse forever. The original symptom
-                // was "the Quit menu item does nothing."
+                // Give in-flight builds time to wind down before exiting so vite's
+                // sass-embedded grandchildren don't survive as zombies holding open
+                // `node_modules/` handles. `shutdown_started` guards against recursion
+                // because `AppHandle::exit(0)` re-emits `RunEvent::ExitRequested`.
                 if let RunEvent::ExitRequested { api, .. } = &event {
                     if !shutdown_started.swap(true, Ordering::SeqCst) {
                         api.prevent_exit();
@@ -451,16 +414,9 @@ fn handle_deep_link_url(app: &tauri::AppHandle, url: &url::Url) {
         // if already visible.
         let _ = commands::show_main_window_inner(handle.clone());
 
-        // Two possible initiators (issue #221):
-        //   - The native tray flow (`begin_browser_auth`) stashed the verifier
-        //     in Rust. `take_pending_handoff(state)` returns it, so we redeem
-        //     here exactly as before, minting the daemon session.
-        //   - The webview OAuth flow (`open_oauth_handoff`) generated `state` +
-        //     `codeVerifier` in JS and holds the verifier itself, so Rust has
-        //     no matching pending handoff → relay the ticket to the webview,
-        //     which redeems via `signIn('desktop-ticket')` to mint its own
-        //     session. The ticketId is useless without the verifier the webview
-        //     holds, so relaying is as safe as the old Rust-side redeem.
+        // Two initiators: native tray flow (`begin_browser_auth`) stashed its
+        // verifier in Rust and redeems here; webview OAuth flow (`open_oauth_handoff`)
+        // holds its own verifier in JS, so we relay the ticket to the webview.
         if let Some(verifier) = app_state.take_pending_handoff(&state).await {
             match commands::redeem_ticket_and_finish(&handle, &app_state, &ticket, &verifier).await
             {
@@ -481,9 +437,8 @@ fn handle_deep_link_url(app: &tauri::AppHandle, url: &url::Url) {
     });
 }
 
-/// Payload for the `oauth-ticket` event that relays a browser-minted ticket
-/// to the editor webview (issue #221). The webview verifies `state` matches
-/// the one it generated, then redeems the ticket with its held verifier.
+/// Payload for `oauth-ticket` relaying a browser-minted ticket to the editor
+/// webview, which verifies `state` and redeems it with its held verifier.
 #[derive(Clone, serde::Serialize)]
 struct OauthTicketRelay {
     ticket: String,

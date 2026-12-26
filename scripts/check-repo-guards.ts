@@ -1,19 +1,6 @@
-// Assertions for the two modules that stand between user-supplied repo
-// coordinates and something dangerous:
-//
-//   - `backend/lib/ssrfGuard.ts` — a host that becomes a `fetch` or a `git clone`
-//     on the Fly worker's network, where cloud metadata and internal `.flycast`
-//     services are reachable.
-//   - `backend/lib/repoPath.ts` — a path that becomes `git` argv and REST URL
-//     segments.
-//
-// Both are dependency-free so the worker can import them across the package
-// boundary; both are imported here from their real location, so these
-// assertions cover exactly the code that ships.
-//
-// There is no test framework in this repo, so this follows the
-// `scripts/check-*.ts` convention: `npm run check-repo-guards`, non-zero exit on
-// any failure.
+// Assertions for repo-coordinate guards (`ssrfGuard.ts`, `repoPath.ts`),
+// GitLab credential/ref-advertisement parsers, and repo-level source checks.
+// Run via `npm run check-repo-guards`; exits non-zero on any failure.
 
 import fs from 'node:fs';
 import path from 'node:path';
@@ -219,15 +206,9 @@ check('owner of a GitHub path', githubOwnerOf('acme/web'), 'acme');
 // installation and produced a CTA naming an account nobody typed.
 check('null for a nested path, not a wrong guess', githubOwnerOf('group/subgroup/project'), null);
 
-// -----------------------------------------------------------------------------
 // GitLab fine-grained permissions (GA in GitLab 19.2).
-//
-// These are the mapping the credential resolver refuses on, so a wrong entry is
-// either a run blocked on a permission it never needed or a mid-run 403 the
-// gate was supposed to catch. Every name below was read out of GitLab's
-// `config/authz/permissions/<resource>/<action>.yml`, and every mapping traced
-// to a call site in `outbound/gitlabApi.ts` or `prReview/prApi.ts`.
-// -----------------------------------------------------------------------------
+// Names match GitLab's `config/authz/permissions/<resource>/<action>.yml` and
+// call sites in `outbound/gitlabApi.ts` and `prReview/prApi.ts`.
 
 console.log('gitlabPermissionsFor — the maps each run family actually passes:');
 // journey import, DS import: clone and nothing else.
@@ -322,12 +303,9 @@ check(
   null,
 );
 
-// The shapes gitlab.com actually returns, captured 2026-07-22 while running
-// TEST_REGISTRY row N1b. The documented `granular_scopes` on
-// `GET /personal_access_tokens/self` does not appear there at all; it appears
-// on `/personal_access_tokens/:id` and on the list endpoint. Both are pinned
-// here because the difference between them silently inverted a write token
-// into a read-only one.
+// gitlab.com omits `granular_scopes` on `GET /personal_access_tokens/self`
+// (returning it only on `/:id` and the list endpoint). `/self` must return null
+// rather than misclassifying a write token as read-only.
 check(
   'REAL /self body for a fine-grained token — unknown, never read',
   parseGitlabTokenSelf({
@@ -459,22 +437,9 @@ check(
   'ssh://git@github.com/acme/ui.git',
 );
 
-// -----------------------------------------------------------------------------
-// The smart-HTTP ref advertisement (issue #207).
-//
-// The branch pickers list from this on every host, because it is the one "what
-// refs exist?" endpoint that works with only clone permission and with no
-// credential at all. A parse bug here does not error; it returns a short list,
-// which reads as "this repo has three branches". So the shapes are pinned
-// rather than smoke-tested.
-// -----------------------------------------------------------------------------
-
-// Verbatim from git's own `Documentation/gitprotocol-http.adoc`, with the pkt
-// lengths recomputed for the capability string we actually care about.
-// Length counts bytes, including its own four hex digits. `payload.length`
-// would count characters, which is the bug the UTF-8 block below pins. A
-// fixture builder that gets this wrong produces malformed packets and "proves"
-// a broken parser correct.
+// Smart-HTTP ref advertisement: used by branch pickers on every host because it
+// needs only clone permission (or no auth for public repos).
+// Pkt-line lengths count UTF-8 bytes including the 4 hex digits.
 function pkt(payload: string): string {
   return (new TextEncoder().encode(payload).length + 4).toString(16).padStart(4, '0') + payload;
 }
@@ -494,11 +459,9 @@ check('branches first, then tags', advert.refs, [
   { name: 'master', kind: 'branch' },
   { name: 'v1.0', kind: 'tag' },
 ]);
-// The only statement of the default branch this endpoint makes. Guessing `main`
-// instead would be wrong on every repo older than 2020.
+// The only statement of the default branch this endpoint makes.
 check('default branch from the symref capability', advert.defaultBranch, 'master');
-// A peeled tag is the commit an annotated tag points at, advertised next to the
-// tag itself. Keeping it lists every annotated tag twice.
+// Drop peeled tags (`^{}`) so annotated tags are not listed twice.
 check('peeled tag dropped', advert.refs.filter((r) => r.name.includes('^')), []);
 
 // An empty repository advertises no refs at all.
@@ -507,8 +470,7 @@ check(
   parseRefAdvertisement(pkt('# service=git-upload-pack\n') + '0000' + '0000'),
   { refs: [], defaultBranch: null, truncated: false },
 );
-// Truncated mid-packet: return what we read rather than throwing. The field this
-// feeds stays free-typeable, so a partial list is still usable.
+// Truncated mid-packet: return what parsed rather than throwing.
 check(
   'truncated body keeps what parsed',
   parseRefAdvertisement(
@@ -524,9 +486,7 @@ check('garbage in, empty out', parseRefAdvertisement('<!DOCTYPE html><html>404')
   defaultBranch: null,
   truncated: false,
 });
-// GitLab advertises one `refs/merge-requests/<iid>/head` per MR, thousands on a
-// busy project. None of them is importable, and left in they would crowd out
-// the branches inside the cap.
+// Drop non-branch/non-tag refs (e.g. GitLab's `refs/merge-requests/*`).
 check(
   'non-branch non-tag refs dropped',
   parseRefAdvertisement(
@@ -540,22 +500,12 @@ check(
   { refs: [{ name: 'main', kind: 'branch' }], defaultBranch: 'main', truncated: false },
 );
 
-// -----------------------------------------------------------------------------
-// Protocol v2, preferred because it can filter.
-//
-// v0 has no filter: the server streams every ref it holds. GitLab's stream
-// includes one ref per environment and one per merge request, sorted before
-// `refs/heads/`, and on `gitlab-org/gitlab-runner` that alone exceeds the 1 MB
-// read bound before the first branch. The v0 path parses that cleanly to zero
-// branches, so a 300-branch project reports as empty. v2's `ref-prefix` is the
-// fix, so anything that quietly sends us back to v0 is a real regression.
-// -----------------------------------------------------------------------------
+// Protocol v2 is required for `ref-prefix` filtering: v0 streams all refs
+// (including MR/environment refs sorted before `refs/heads/`), which overflows
+// the 1 MB read cap on large GitLab repos before reaching any branches.
 
 console.log('speaksV2 — the negotiation that decides which parser runs:');
-// Captured from github.com. The pkt length is four hex digits: `000e`, not
-// `0014`. A `\d{4}` here matches nothing, every host falls back to v0, and
-// because v0 is a legitimate path the whole thing still "works". It just
-// returns no branches on the hosts that needed v2 most.
+// Pkt-line length is 4 hex digits (`000e`), not decimal (`\d{4}`).
 check(
   'REAL github v2 head, banner and flush and all',
   speaksV2(
@@ -564,13 +514,10 @@ check(
   true,
 );
 check('bare v2 head, no banner', speaksV2('000eversion 2\n0013ls-refs=unborn\n'), true);
-// A v0 advertisement must not be mistaken for v2, or we would POST ls-refs at a
-// server that does not implement it.
 check('a v0 advertisement is not v2', speaksV2(ADVERT), false);
 check('empty body is not v2', speaksV2(''), false);
 
 console.log('parseLsRefs — the v2 response shape:');
-// Captured verbatim from github.com/statecraftapp/pr-review-action.
 const LS_REFS =
   pkt('e325b9a1449faac2810d2f4619f029db6b71d0c0 HEAD symref-target:refs/heads/main\n') +
   pkt('e325b9a1449faac2810d2f4619f029db6b71d0c0 refs/heads/main\n') +
@@ -586,14 +533,11 @@ check('branches and tags, in order', parseLsRefs(LS_REFS), {
   defaultBranch: 'main',
   truncated: false,
 });
-// HEAD is requested only for this attribute. It is the sole statement of the
-// default branch that either protocol version makes.
 check(
   'HEAD contributes its symref target and nothing else',
   parseLsRefs(LS_REFS).refs.some((r) => r.name === 'HEAD'),
   false,
 );
-// `peel` isn't requested, but a server may answer with peeled attributes anyway.
 check(
   'a peeled attribute is not mistaken for a ref',
   parseLsRefs(
@@ -601,9 +545,7 @@ check(
   ).refs,
   [{ name: 'v2', kind: 'tag' }],
 );
-// The delimiter packet (`0001`) is length 1, which is neither a flush nor a
-// readable payload. Treating it as a length would walk off into the middle of
-// the next packet.
+// Delimiter packet (`0001`) must be skipped, not treated as a 1-byte length.
 check(
   'delimiter packet is skipped, not parsed',
   parseLsRefs('0001' + pkt('aaa refs/heads/main\n') + '0000').refs,
@@ -611,13 +553,8 @@ check(
 );
 
 console.log('pkt-line lengths are BYTES, and ref names are UTF-8:');
-// The bug this pins: git counts a pkt-line's length in bytes, ref names carry
-// no ASCII restriction, and walking a decoded JS string makes every offset after
-// the first multi-byte character wrong. It does not error. The walk lands
-// mid-packet and stops, so the list ends early.
-//
-// Measured on gitlab-org/gitlab before the fix: 654 KB of a 2.9 MB response
-// parsed, 400 branches, and zero of its 2,606 tags.
+// Pkt-line lengths are byte offsets, so walking decoded JS string offsets
+// desyncs after the first multi-byte UTF-8 ref name and silently truncates.
 const UTF8_REFS =
   pkt('aaa refs/heads/feature/café\n') +
   pkt('bbb refs/heads/日本語ブランチ\n') +
@@ -630,7 +567,6 @@ check('every ref after a multi-byte name still parses', parseLsRefs(UTF8_REFS).r
   { name: 'after-the-multibyte', kind: 'branch' },
   { name: 'v1.0', kind: 'tag' },
 ]);
-// And the same on the v0 side, where the capability line is also byte-counted.
 check(
   'v0 advertisement too',
   parseRefAdvertisement(
@@ -651,8 +587,7 @@ check(
 );
 
 console.log('the two ref budgets are separate:');
-// One shared cap filled branches-first returned zero tags for any repo with
-// enough branches, measured on vercel/next.js, which has 500+.
+// Separate branch/tag caps prevent repos with many branches from crowding out tags.
 const many =
   Array.from({ length: 450 }, (_, i) => pkt(`aaa refs/heads/b${i}\n`)).join('') +
   Array.from({ length: 20 }, (_, i) => pkt(`bbb refs/tags/v${i}\n`)).join('') +
@@ -660,24 +595,14 @@ const many =
 const budgeted = parseLsRefs(many);
 check('branches capped at 400', budgeted.refs.filter((r) => r.kind === 'branch').length, 400);
 check('tags survive a branch flood', budgeted.refs.filter((r) => r.kind === 'tag').length, 20);
-// The caller filters client-side, so a ref cut here is unreachable by typing
-// part of its name. Reporting the truncation tells the user to type it in full
-// rather than that the branch does not exist.
 check('and it says it truncated', budgeted.truncated, true);
 
 console.log('pr-review upsert key — github is undefined, not "github":');
-// #207 put `provider` into `by_workspace_provider_repo_pr`. Every prReviewRuns
-// row written before that predates the column, so it stores no provider at all,
-// verified against prod 2026-07-22, where the live demo-northwind-pay rows
-// (PRs #6/#7/#8) have no `provider` field. If a GitHub run ever keys on the
-// string 'github', none of those rows match and every in-flight PR forks onto a
-// second row, losing its slug mapping and sticky-comment continuity.
+// Legacy GitHub rows omit `provider`, so GitHub must key as `undefined` to
+// match existing rows and preserve slug/comment continuity without colliding with GitLab.
 check('omitted provider (what the action sends) keys as undefined', prReviewProviderKey(undefined), undefined);
 check('explicit "github" keys the SAME as omitted', prReviewProviderKey('github'), undefined);
 check('gitlab keys as itself', prReviewProviderKey('gitlab'), 'gitlab');
-// Stated as a property: the two ways of saying "GitHub" are one key, and GitLab
-// is a different one. That is what stops a GitHub PR #42 and a GitLab MR !42
-// sharing a row.
 check(
   'both spellings of github agree',
   prReviewProviderKey(undefined) === prReviewProviderKey('github'),
@@ -689,19 +614,9 @@ check(
   false,
 );
 
-// ---------------------------------------------------------------------------
-// daemon: no `.lock().unwrap()` on a std::sync::Mutex
-//
-// A `std::sync::Mutex` poisons when a thread panics while holding it, and
-// `.lock().unwrap()` then panics for every later caller, forever. In a daemon
-// that runs for days that turns one transient panic into permanently dead file
-// sync: the "the tray is alive but its watcher died, relaunch it" bug. All 70
-// sites were swept onto `locks::lock_recover`, which recovers instead; this
-// keeps them swept.
-//
-// A source scan rather than an import-time assertion, because the property is
-// about code that must not exist. `daemon/core/src/locks.rs` is exempt, since
-// the raw lock is the subject under test there.
+// Forbid `.lock().unwrap()` on `std::sync::Mutex` in the daemon (outside
+// `locks.rs`): a poisoned mutex must recover via `locks::lock_recover` instead
+// of permanently killing file sync.
 {
   const roots = [
     'daemon/core/src',

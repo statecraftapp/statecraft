@@ -586,7 +586,7 @@ export const { seedYjsForRun, appendYjsUpdate, flushProjectBody } = makeRunYjsWr
 export const { listYjsIdsForRun, getYjsBytesForRun } = makeRunYjsReads(KIND);
 
 // -----------------------------------------------------------------------------
-// Dev helpers (bypass user auth for `npx backend run` smoke tests).
+// Internal test helpers (bypass user auth for smoke tests).
 // -----------------------------------------------------------------------------
 
 export const _devCreateRun = internalMutation({

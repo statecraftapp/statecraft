@@ -1,57 +1,14 @@
-//! Render every state of a project and report the ones that throw (issue #285).
+//! Headless Node render check for a project's states (`statecraft project check`).
 //!
-//! # Why this exists
+//! Spawns the embedded `render_check.mjs` bundle (wrapping
+//! `services/journey-worker/src/renderHarness.ts`) against a locally built
+//! design-system `dist/` directory (`kept_live_build_dir`), mounting each state
+//! through the bundle's `frameComponent` and router isolation to catch
+//! mount-time throws without a browser.
 //!
-//! A state that throws when it mounts was invisible to everything an agent can
-//! reach. The static check (`state_validator`) parses the source and looks the
-//! component names up in the design system's scope, so a component that exists,
-//! resolves, and then throws for want of a context provider passes it. The
-//! runtime check (`stateRenderStatus`) is fed by a browser, so it reports only
-//! while somebody has the canvas open — which for an agent or a CI job is
-//! never. `_status.md` said `Status: **OK**` for five states of which three
-//! rendered "This state can't render", and the only evidence anywhere was a
-//! line in a browser console:
-//!
-//! ```text
-//! Error: `FormField` must be used within `Form`
-//! ```
-//!
-//! # Why it is a command and not a loop
-//!
-//! The audience is agents. A person editing a state has the canvas open and can
-//! see the frame; an agent has no eyes. So this runs when asked, and the answer
-//! goes back on stdout — no scheduling, no cache invalidation, no question
-//! about when it last ran. It also has to answer in seconds, which is why it is
-//! a local `node` spawn against a bundle already on disk rather than a queued
-//! job on a machine that takes the better part of a minute to wake up.
-//!
-//! # What it can and cannot see
-//!
-//! The renderer is `services/journey-worker/src/renderHarness.ts`, unchanged —
-//! the same one the journey-import and DS-import agents have used since
-//! 2026-05, mounting each state through the bundle's own `frameComponent` and
-//! the canvas's router isolation. It catches anything that throws while
-//! rendering. It cannot catch effects, layout, or anything that needs a real
-//! laid-out page, because there is no browser here; nor a component that
-//! silently renders the wrong thing without throwing. `renderHarness.ts` states
-//! that boundary in full and this module does not restate it.
-//!
-//! # The bundle it needs
-//!
-//! Only a locally built one. `renderDsComponents` resolves a bundle's relative
-//! chunks against the directory it was read from, so a design system that
-//! code-splits is checkable from the build's kept `dist/` folder
-//! (`kept_live_build_dir`) and not
-//! over HTTP, where the chunks are separate URLs with no local tree to walk.
-//! That covers exactly the libraries most likely to need checking.
-//!
-//! Peers are compiled into the embedded bundle (`embeddedPeers.ts`) rather than
-//! resolved from disk, since there is no `node_modules` beside a `.mjs` inside
-//! a binary. That is only possible because issue #280 narrowed a `kind: live`
-//! build's externals to the identity set. A design system that repoints a
-//! specifier with `peers:`, or a `kind: npm` one that keeps the full set, can
-//! still emit a bare import we do not hold — reported as an unreadable bundle
-//! rather than as a broken state.
+//! Identity peers are compiled into the embedded bundle (`embeddedPeers.ts`);
+//! custom `peers:` overrides or `kind: npm` externals not present there are
+//! reported as an unreadable bundle rather than broken states.
 
 pub mod bundle_source;
 

@@ -71,12 +71,6 @@ export function errorCodeChain(err: unknown): string[] {
 }
 
 /**
- * One-line human-readable rendering of the whole chain, e.g.
- * `TypeError: fetch failed -> Error: getaddrinfo ENOTFOUND foo.backend.cloud [ENOTFOUND]`
- *
- * Safe on non-Error values (a thrown string, `undefined`, a plain object).
- */
-/**
  * The message for a run that ended on an error nothing else handled. A coding
  * agent that stopped already says what happened, such as "Claude Code
  * stopped: …", so its message is shown as it is, with no class name.

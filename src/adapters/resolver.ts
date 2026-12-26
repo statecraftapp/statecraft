@@ -37,8 +37,7 @@ function tokenMapToList<T extends { name: string; value: string }>(
   return entries.map(([name, value]) => ({ name, value }) as T);
 }
 
-// Prefix map + suffix sanitiser now live in `./tokenCssPrefixes` so the
-// journey-worker can import the same definitions (issue #164). See that file.
+// Prefix map + suffix sanitiser live in `./tokenCssPrefixes` (shared with journey-worker).
 
 // Every non-colorsDark token category that participates in the runtime
 // `DesignSystemTokens` list. `colorsDark` is a parallel override, not a
@@ -101,7 +100,7 @@ function shadcnThemeCssFromYaml(
         const name = rawName.startsWith('--') ? rawName : `--${rawName}`;
         return { name, value: rawValue };
       })
-      // Same drop as `tokensCssFromYaml`, for the same reason (issue #301).
+      // Drop self-referential entries for the same reason as `tokensCssFromYaml`.
       .filter((e) => !isSelfReferentialTokenValue(e.name, e.value))
       .map((e) => `  ${e.name}: ${cssVarValue(e.value)};`);
     if (lines.length === 0) return '';
@@ -113,22 +112,11 @@ function shadcnThemeCssFromYaml(
   return out || undefined;
 }
 
-// A self-referential entry is dropped rather than emitted (issue #301): it
-// resolves to nothing AND overrides the design system's own declaration at
-// `:root`, so emitting it deletes the value the author was trying to pass
-// through. Dropping leaves the DS's real value standing, which is what they
-// wanted. `validateForCli` reports the same entries so it is not silent.
-//
-// **Each entry is asked about itself.** The first version collected the
-// offending *property names* into a set and tested membership, which cannot
-// distinguish `colors` from `colorsDark`: they share the `--color-` prefix by
-// design, so one self-referential dark entry deleted the healthy light
-// declaration of the same name and the token vanished from `:root` entirely —
-// the failure this drop exists to prevent, caused by the drop. Per-entry is
-// also what `shadcnThemeCssFromYaml` does, so the two now read the same.
-// Exported for `scripts/check-token-self-reference.mjs`, which asserts the
-// light/dark half of the drop that a unit of `findSelfReferentialTokens` alone
-// cannot reach.
+// Drop self-referential entries rather than emitting them: they fail at
+// computed-value time and override the design system's `:root` value
+// (`validateForCli` warns on the same entries). Tested per-entry rather than by
+// property-name set so a self-referential `colorsDark` entry never drops a
+// healthy `colors` entry sharing `--color-`. Exported for `scripts/check-token-self-reference.mjs`.
 export function tokensCssFromYaml(
   overlay: DesignSystemYaml['tokens'],
 ): string | undefined {
@@ -380,13 +368,9 @@ function buildVueCssScope(
 }
 
 // --- Serialisable scope payload for the in-iframe React runtime ---
-//
-// Builds the `reactIframeLoad` data the React state frame uses to reconstruct
-// scope + providers inside its own realm (`buildReactFrameSrcdoc.ts`).
-// Everything here is plain JSON: URLs, names and YAML specs, with no live
-// module references, so a resolved `DesignSystemAdapter` can be structured-
-// cloned across `MessagePort` to `canvas.*` without evaluating a single DS
-// module on the editor origin (issue #311).
+// Plain JSON (URLs, names, YAML specs) with no live module references, so a
+// resolved `DesignSystemAdapter` can be structured-cloned across `MessagePort`
+// to `canvas.*` without evaluating DS modules on the editor origin.
 
 function buildReactCssWrapperSpecs(
   components: DesignSystemYaml['components'],
@@ -629,7 +613,7 @@ export async function resolveCustomAdapter(
   // Never import design-system bundles or `additionalModules` here. Every
   // module URL (`npm`, `live`, `host`, and `additionalModules`) is recorded as
   // plain data on `reactIframeLoad` / `vueIframeLoad` and imported only inside
-  // the isolated frame realm on `canvas.*` or `play.*` (issue #311).
+  // the isolated frame realm on `canvas.*` or `play.*`.
   const isLocalSource = yaml.source.kind === 'live';
   let resolvedBundleJs: string | null = null;
   let resolvedBundleCss: string | null = null;

@@ -1,43 +1,9 @@
-//! One-shot manifest-driven publish path for CI runners.
+//! One-shot manifest-driven publish path for CI (`statecraft publish`).
 //!
-//! v2 of the CI flow. Reads `statecraft.yaml` from the repo, builds the
-//! bundle declared by its `build:` block, and ships the YAML body + the
-//! bundle as a single atomic publish via `publishLiveManifestViaToken`.
-//! Mental model: `npm publish` for design systems. The manifest in the
-//! repo is the canonical config, the registry (Backend) stores a snapshot
-//! of what was pushed, and the web editor flips read-only.
-//!
-//! Caller is the CLI's `statecraft publish` verb, invoked once per CI run
-//! (GitHub Actions, Buildkite, etc.):
-//!
-//!   1. Parse `<manifest>` via [`crate::live_source::manifest::load_manifest`].
-//!      That extracts `build.entry` / `build.framework` / `build.frame`
-//!      and the optional `scope:` list while preserving the original YAML
-//!      bytes for upload.
-//!   2. Resolve `--slug` → `designSystemId` under the token's workspace via
-//!      [`BackendHttpClient::resolve_design_system_for_token`]. Returns the
-//!      current `publishedJsHash` (for dedup) and the registered framework
-//!      (verified against the manifest's `build.framework`).
-//!   3. Run [`build_live_bundle`] against a temp scratch dir under
-//!      `std::env::temp_dir()`. CI runners are ephemeral; no install cache
-//!      to preserve across runs.
-//!   4. Extract `bundleExports` from the bundle's named exports. Pure
-//!      metadata, surfaced in `_design-systems/<slug>.exports.txt` and
-//!      the editor's available-exports hint. Diff against the manifest's
-//!      `scope:` to surface a warning (or fail with `--strict-scope`)
-//!      when the bundle exports names not in scope.
-//!   5. SHA-256 the JS bytes. If it matches the row's `publishedJsHash`,
-//!      return [`PublishOutcome::NoChange`] without uploading, so a
-//!      rerun with no change uploads nothing.
-//!   6. Token-authed upload + manifest publish via
-//!      [`BackendHttpClient::generate_bundle_upload_urls_via_token`] +
-//!      [`BackendHttpClient::publish_live_manifest_via_token`]. The single
-//!      mutation atomically writes `yaml` + `bundleExports` + the bundle
-//!      pointer + stamps `manifestSource: 'ci'` so the web editor flips
-//!      read-only and rejects writes.
-//!
-//! Doesn't write to `~`, doesn't touch a sidecar, doesn't read or write
-//! the per-machine registry. The manifest path is the only file input.
+//! Stateless on disk: loads the manifest, resolves `--slug` → `designSystemId`,
+//! builds via [`build_live_bundle`], diffs `bundleExports` against `scope:`,
+//! skips upload when JS SHA-256 matches `publishedJsHash`, and otherwise
+//! uploads and stamps `manifestSource: 'ci'`.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -52,47 +18,23 @@ use crate::importer::ImportError;
 use crate::live_source::manifest::{load_manifest_with_root, ManifestError};
 use crate::live_source::scope_detect;
 
-/// Which slice of the publish pipeline to run. Three modes, three cost
-/// tiers: the design-system-import worker (and any human CI user) picks
-/// the cheapest one that answers the question being asked.
+/// Which slice of the publish pipeline to run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PublishMode {
-    /// Load + schema-validate the manifest, exit. No install, no build,
-    /// no Backend roundtrip. Milliseconds. Used by `statecraft publish
-    /// --dry-run` to confirm "is this manifest at all sane" without
-    /// burning any compute.
+    /// Load and schema-validate the manifest only (`--dry-run`). No install,
+    /// build, or Backend roundtrip.
     Validate,
-    /// Full install + bundle build, with no upload and no Backend writes.
-    /// Minutes per call. Used by `statecraft publish --build-only` (and
-    /// the DS-import worker's `try_build` tool) to verify that the
-    /// proposed config actually produces a working bundle. Surfaces the
-    /// same classified errors a real publish would, stopping short of
-    /// touching Backend storage. This is what `--dry-run` did before
-    /// 2026-05; the two were split so the agent has a cheap shape check
-    /// separate from the expensive build verifier.
+    /// Full install and bundle build with no upload or Backend writes
+    /// (`--build-only`), surfacing the same classified errors as a real publish.
     BuildOnly,
-    /// Full pipeline: validate, slug-resolve via the bearer token,
-    /// install, build, upload bundle to Backend storage, rotate the
-    /// `kind: live` pointer. The real publish.
+    /// Full pipeline: validate, resolve slug, install, build, upload, and
+    /// rotate the `kind: live` pointer.
     Real,
 }
 
-/// Everything the CI publisher needs to build + publish one bundle. As of
-/// issue #49 the manifest at `manifest_path` is the single source of
-/// truth for the build: install config, aliases, resolve-conditions,
-/// scssShared, defines, cssEngine and pandaConfig all live in it (read
-/// identically by the desktop daemon). The only publish-time override left
-/// is `--skip-install`, since CI commonly installs in a prior step.
-/// The manifest's path as the repo sees it, for the `manifestPath` column
-/// (issue #164, decision 8).
-///
-/// CI runs from the checkout root (every runner does `actions/checkout` and
-/// then invokes the CLI from the workspace directory), so "relative to the
-/// current directory" is the repo-relative path in practice. When the manifest
-/// is somewhere else entirely (an absolute path outside the cwd, a local
-/// experiment), we send nothing rather than a path that would be wrong on the
-/// clone. The Backend side treats absent as "keep what you have", so a stale
-/// value is preferable to a confident but wrong manifest location.
+/// Repo-relative manifest path for the `manifestPath` column, assuming CI
+/// runs from the checkout root. Returns `None` if the manifest lies outside
+/// cwd so Backend keeps its existing value rather than storing a wrong path.
 fn manifest_rel_path(manifest_path: &Path) -> Option<String> {
     let cwd = std::env::current_dir().ok()?;
     let abs = if manifest_path.is_absolute() {
@@ -113,17 +55,9 @@ pub struct CiPublishSpec {
     pub manifest_path: PathBuf,
     /// Which slice of the pipeline to run. See [`PublishMode`].
     pub mode: PublishMode,
-    /// Optional alternative yaml file for the row's `yaml` field. When set,
-    /// `run_ci_publish` reads this file and uploads its contents as the
-    /// row's authoritative yaml, bypassing `strip_ci_only_blocks(manifest.yaml)`
-    /// which would otherwise carry CI-only blocks onto the row's yaml.
-    ///
-    /// Used by the DS-import worker flow: the worker writes both a
-    /// `statecraft.yaml` (CI-format, fed via `--manifest`) and a
-    /// `dsyaml.yaml` (editor-format with tokens / components /
-    /// fallbackProps) and passes the latter here so the row stays
-    /// parseable by the editor's `DesignSystemYamlZ` schema. Human CI
-    /// users leave this `None` and stay on the legacy behaviour.
+    /// Optional editor-format YAML file (with tokens / components / fallbackProps)
+    /// uploaded as the row's `yaml` field, bypassing `strip_ci_only_blocks`. Used
+    /// by the DS-import worker so the row stays parseable by `DesignSystemYamlZ`.
     pub yaml_for_row: Option<PathBuf>,
     /// CI-only install override: when `true`, skip dependency install (the
     /// CI workflow ran `pnpm install` / `npm ci` in a prior step). Layered
@@ -218,9 +152,7 @@ pub enum PublishOutcome {
     /// cheapest possible "is this manifest valid?" answer.
     Validated {
         duration_ms: u128,
-        /// Manifest warnings (issue #256's unknown keys). `--dry-run` is the
-        /// cheap authoring check and the first place an author looks, and it
-        /// was the one place these never surfaced.
+        /// Non-fatal manifest warnings (e.g. unknown keys) surfaced on `--dry-run`.
         warnings: Vec<PublishWarning>,
     },
     /// `--build-only` (PublishMode::BuildOnly): manifest parsed and the
@@ -253,11 +185,8 @@ pub enum CiPublishError {
         registered: String,
         requested: String,
     },
-    /// The manifest does not parse under the schema the canvas enforces
-    /// (`src/adapters/yamlSchema.ts`), so publishing it would leave every
-    /// frame in the workspace blank. Issue #283: the daemon's own structs are
-    /// a partial view of this document and said nothing, while the editor's
-    /// Zod schema is what gates rendering.
+    /// The row YAML fails the canvas Zod schema (`src/adapters/yamlSchema.ts`),
+    /// which would blank every frame in the workspace if published.
     #[error("The manifest does not match the design-system schema the canvas enforces, so publishing it would blank every frame in this workspace.\n\n{summary}")]
     RowSchemaInvalid { summary: String },
     /// `--strict-scope` was passed and the bundle exports names not in the
@@ -324,20 +253,9 @@ pub async fn run_ci_publish(
 
     let manifest = load_manifest_with_root(&spec.manifest_path, spec.repo_root.as_deref())?;
 
-    // The yaml that gets uploaded onto the row. `--yaml-for-row` (DS-import
-    // worker flow) overrides; otherwise strip every CI-only block from the
-    // manifest so the row YAML stays focused on editor-side concerns (no
-    // machine-local paths leaking into Backend). Sub-key strip drops
-    // `tailwind.build:` but preserves `tailwind.render:`, the editor's
-    // runtime Tailwind Play CDN config.
-    //
-    // Computed here — ahead of the schema check and the `Validate` return —
-    // for two reasons. The bootstrap branch below needs to seed the new row
-    // with the same body the subsequent publish patches over. And the schema
-    // check has to see *these* bytes: `--yaml-for-row` is the DS-import
-    // worker's finalize path, i.e. the one path that actually authors
-    // `components[].props`, so validating the manifest instead would leave
-    // issue #283 open on the only flow that hits it.
+    // Compute the row YAML ahead of schema validation and `Validate` return so
+    // both bootstrap and the canvas schema check see the exact uploaded bytes
+    // (stripping CI-only blocks like `tailwind.build:` while preserving `tailwind.render:`).
     let row_yaml: String = if let Some(path) = spec.yaml_for_row.as_ref() {
         std::fs::read_to_string(path).map_err(|e| {
             CiPublishError::Publish(anyhow::anyhow!(
@@ -352,10 +270,8 @@ pub async fn run_ci_publish(
         )
     };
 
-    // Issue #283. Ahead of the `Validate` return on purpose: unlike the
-    // bundle-load check, this one needs no bundle, so `--dry-run` — the
-    // cheapest authoring check there is — can run it. Issue #258 made the same
-    // point about warnings, and dry-run was the one place they never surfaced.
+    // Run ahead of the `Validate` return so `--dry-run` checks the canvas schema
+    // without needing a bundle.
     let mut schema_warnings: Vec<crate::importer::BuildWarning> = Vec::new();
     match crate::live_source::row_schema_check::check_row_yaml(&row_yaml).await {
         crate::live_source::row_schema_check::RowSchemaVerdict::Ok { warnings } => {
@@ -404,25 +320,12 @@ pub async fn run_ci_publish(
             .unwrap_or_else(|| PathBuf::from(".")),
     };
 
-    // Scratch dir lives inside the user's repo (mirroring the daemon's
-    // `<repo>/.statecraft-live-build/<slug>/` layout) so that
-    // `bundle-entry.tsx` sits under the vite `root` we set in the
-    // synthesised config (= repo_root). Putting source files under
-    // root sidesteps `@vanilla-extract/compiler`'s outside-root
-    // `/@fs/<abs>` URL handling, which mishandles the join with
-    // viteRoot and produces malformed module IDs (issue #43; pre-2026-05
-    // the scratch lived in `/tmp/statecraft-ci-X/`, which is disjoint
-    // from `/home/runner/work/<repo>/` on Linux CI runners).
-    // No `{pid}` disambiguation needed: each CI workflow run gets its
-    // own fresh checkout (one repo, one slug, one job at a time).
-    // Repo is ephemeral on CI so writing into it has no lifecycle
-    // cost; the daemon path already writes a sibling
-    // `.statecraft-live-build/` here.
-    // Nested under `install.installCwd` when the app lives in a subdirectory,
-    // matching the daemon exactly. See `scratch_dir_for`.
-    // `--scratch-dir` replaces all of this. Local mode passes a scratch inside
-    // the folder's `.statecraft-live-build/`, because a scratch outside the
-    // repo cannot resolve the repo's packages from its generated modules.
+    // Scratch dir lives inside the repo (`<repo>/.statecraft-live-build/<slug>/`,
+    // nested under `install.installCwd` via `scratch_dir_for`) so generated
+    // modules sit under Vite's `root` (`repo_root`). This avoids
+    // `@vanilla-extract/compiler`'s broken `/@fs/<abs>` handling for outside-root
+    // paths and lets generated modules resolve repo packages. `--scratch-dir`
+    // overrides this.
     let scratch = match spec.scratch_dir.clone() {
         Some(dir) => dir,
         None => crate::importer::bundler::scratch_dir_for(
@@ -510,9 +413,8 @@ pub async fn run_ci_publish(
     };
 
 
-    // All build inputs come from the manifest via the shared mapping
-    // (`bundle_inputs`), identical to the desktop daemon's `build_loop`
-    // (issue #49). The only CI-specific override is `--skip-install`.
+    // Build inputs come from the manifest via `bundle_inputs`, matching the
+    // desktop daemon's `build_loop`, with `--skip-install` as the CI override.
     let mut inputs = manifest.bundle_inputs();
     if spec.skip_install_override {
         inputs.install.skip_install = true;
@@ -572,16 +474,9 @@ pub async fn run_ci_publish(
         Err(_) => Vec::new(),
     };
 
-    // First diff: scope entries the bundle does not export.
-    // Always a hard error, because the canvas resolver throws
-    // "Named export not found in bundle: <name>" at bind time, breaking
-    // every state JSX that referenced the missing name. Common cause:
-    // the agent inferred a name from a compound-component access pattern
-    // (`CardList.Card` → `CardListCard`) or from an internal export the
-    // barrel doesn't re-export. Skipped when bundle_exports is empty
-    // (non-UTF8 bundle) since we can't differentiate "missing" from
-    // "couldn't read"; the scope warning below catches that case
-    // generously.
+    // First diff: scope entries not exported by the bundle. Always a hard error
+    // since the canvas resolver throws at bind time. Skipped when `bundle_exports`
+    // is empty (non-UTF8 bundle), where we cannot distinguish missing from unreadable.
     if !bundle_exports.is_empty() {
         let exports_set: HashSet<&str> =
             bundle_exports.iter().map(String::as_str).collect();
@@ -599,17 +494,9 @@ pub async fn run_ci_publish(
         }
     }
 
-    // Second diff: bundle exports not in scope. Soft (warning by default,
-    // error under `--strict-scope`), since these are candidates the engineer
-    // might want to expose rather than a correctness issue on their own.
-    // Issue #256: two upstream sources of non-fatal findings, both of which
-    // reach the user only if this function forwards them. `manifest.warnings`
-    // names keys the build did not read, such as a flat `tailwindMode:` where
-    // the real spelling is `tailwind: build: mode:`. Five of 22 manifests in
-    // one Vue batch had that, every one building green with Tailwind absent.
-    // `artifacts.warnings` names what the artifact itself is missing. Both are
-    // emitted in this command's status JSON, which is also how the DS-import
-    // agent's `try_build` sees them.
+    // Second diff: bundle exports not in scope (warning by default, error under
+    // `--strict-scope`). Forward non-fatal findings from manifest loading, schema
+    // checks, and the built artifact into the status JSON.
     let mut warnings: Vec<PublishWarning> = manifest
         .warnings
         .iter()
@@ -618,8 +505,7 @@ pub async fn run_ci_publish(
         .chain(artifacts.warnings.iter().cloned())
         .map(PublishWarning::from)
         .collect();
-    // #267. The checks that need the manifest as well as the bytes, so they
-    // can't live inside `build_live_bundle` with the rest.
+    // Checks that need both the manifest and the built bytes.
     warnings.extend(
         crate::importer::bundler::scan_manifest_aware_warnings(
             &artifacts.js_bytes,

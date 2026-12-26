@@ -1,36 +1,12 @@
 #!/usr/bin/env node
-// Screenshot one page to PNG, for the Vue manifest fidelity sweep.
-//
-// Two verbs, one for each half of the comparison:
-//
-//   node scripts/shoot.mjs app   <url> <out.png>            the repo's own dev server
+// Screenshot a page or element to PNG for visual comparison:
+//   node scripts/shoot.mjs app   <url> <out.png>
 //   node scripts/shoot.mjs frame <shareSlug> <stateId> <out.png>
-//                                                           the Statecraft frame,
-//                                                           via the play viewer
-//
-// Both accept `--click <selector>` (repeatable) and `--settle <ms>`. A library
-// whose whole UI is behind a click — a datepicker, a menu, a dialog — shows
-// nothing worth comparing until it is opened, and the component IS the screen.
-//
-// Both also accept `--clip <selector>`, which shoots that ELEMENT rather than the
-// viewport. That is what makes a per-component comparison possible: the two halves
-// of a pair are the same snippet rendered by two toolchains, and a full-viewport
-// shot buries it in whatever page happens to be around it. The selector is
-// resolved through every frame, exactly as `--click` is, because on the play side
-// the state renders inside the frame-host iframe. A selector that matches nothing
-// is a reported problem and falls back to the viewport shot rather than exiting
-// empty-handed — a picture of the wrong thing is still evidence; no picture is not.
-//
-// The frame verb targets `play.localhost:4200/p/<shareSlug>/s/<stateId>` — the
-// public play bundle is unauthenticated (`BackendProvider`, not
-// `BackendAuthProvider`), so there is no login to script, and it is the real
-// frame host rather than a harness of our own. `.localhost` is already covered
-// by the wildcard in `vite.config.ts`.
-//
-// Playwright is a dependency of `services/journey-worker`, not of the root, so
-// it is imported by path exactly as `scripts/check-external-link-guard.mjs`
-// does. Viewport and wait strategy match `trace/capture.ts` so the two halves of
-// a comparison are shot the same way.
+// Options: `--click <sel>` (repeatable), `--settle <ms>`, `--clip <sel>`.
+// `--click` and `--clip` search all frames (play renders states inside an
+// iframe); an unmatched `--clip` logs a problem and falls back to the viewport.
+// `frame` hits unauthenticated `play.localhost:4200/p/<shareSlug>/s/<stateId>`.
+// Imports Playwright from `services/journey-worker`.
 
 import { fileURLToPath } from 'node:url'
 import path from 'node:path'

@@ -1,23 +1,9 @@
-// The preview build's vocabulary: how a run in flight is described, how a
-// failed one is described, and what the design system's Preview row says.
-//
-// Split by SURFACE, deliberately:
-//
-//   the card (`describePreviewState`)   the artifact — what exists, how current
-//                                       it is, what isn't in it yet
-//   the run page (`describePreviewFailure`)  what happened to one run
-//
-// A failed build says nothing about the artifact, so it does not appear on the
-// card at all; the run page and the Activity feed report runs. The failure copy
-// must stay specific: `verify_failed` and `preview_build_failed` are advice to
-// the designer rather than a colour.
-//
-//   verify_failed        the change couldn't be written cleanly at all
-//   preview_build_*      it passed the repo's OWN typecheck and lint, then
-//                        wouldn't compile — `verify` never builds, deliberately
-//
-// `PHASE_LABEL` is the one thing both surfaces read, so it lives here rather
-// than in two copies plus a drift check.
+// Preview build copy, split by surface:
+// - `describePreviewState` (card): describes the preview artifact itself;
+//   failed builds belong to the run page / Activity feed, not the card.
+// - `describePreviewFailure` (run page): explains which stage failed
+//   (`verify_failed` = repo typecheck/lint; `preview_build_*` = bundle compile).
+// `PHASE_LABEL` is shared by both surfaces.
 
 /** Phase → one plain sentence. The row's own phase strings are worker-internal. */
 export const PHASE_LABEL: Record<string, string> = {
@@ -100,26 +86,12 @@ export type PreviewCardState = {
 };
 
 /**
- * The whole footer row, as one derived object.
+ * Derives the Preview card's footer state across five cases: building, ready,
+ * ready with edits waiting, nothing to apply, or never built.
  *
- * A state machine rather than ternaries in JSX: five situations (never built,
- * building, ready, ready with something waiting, nothing to apply). The previous
- * two-branch version made the row read identically whether or not a preview
- * existed.
- *
- * A failed build is deliberately not one of them. This row describes the
- * preview: what exists, how current it is, and what is not in it. A build that
- * failed produced no preview, so it has nothing to say here. It is a run, and
- * runs are reported by the Activity feed and their own run page, where the
- * transcript and the reason live. The card used to carry "Last build failed" as a
- * permanent red line, which made it read as a status board for builds rather than
- * a description of the artifact.
- *
- * `no changes` is the one non-preview outcome that stays, because it is the only
- * case where a successful run leaves the card looking untouched. Without a word
- * here, pressing Build and waiting two minutes appears to have done nothing.
- *
- * Pure: the caller formats `builtAgo`, so there is no clock in here.
+ * Failed builds are excluded (they produce no preview artifact and are shown in
+ * the Activity feed / run page); `no changes` stays so a completed no-op run is
+ * visible. Pure: caller formats `builtAgo`.
  */
 export function describePreviewState(input: {
   activeRun: { runId: string; currentPhase: string | null } | null;

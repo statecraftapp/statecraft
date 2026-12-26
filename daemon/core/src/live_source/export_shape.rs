@@ -1,44 +1,19 @@
-//! Does an inline manifest source block export a `default`?
+//! Lexical check for whether an inline `statecraft.yaml` source block has a `default` export.
 //!
-//! Three of the modules we synthesise from `statecraft.yaml` are consumed by
-//! the generated bundle barrel through their default export
-//! (`synthesise_local_entry` in `importer/bundler.rs`):
+//! The generated bundle barrel (`synthesise_local_entry` in `importer/bundler.rs`)
+//! imports `installFrame`, `frameComponent`, and `statecraftExtraPlugins` as default
+//! exports, so `load_manifest` validates this up front before starting a build.
 //!
-//! ```text
-//! export { default as installFrame } from './import-frame-install.ts';
-//! export { default as frameComponent } from './import-frame.tsx';
-//! import statecraftExtraPlugins from './statecraft.plugins.mjs';
-//! ```
-//!
-//! Writing the obvious `export function installFrame(app)` instead fails with
-//! `1 name imported but not exported: default`, several minutes into a build,
-//! naming a scratch file the author never wrote (issue #260). The manifest
-//! already carries the source, so the shape is decidable before the build
-//! starts, and `load_manifest` refuses it there.
-//!
-//! The scan is lexical rather than a parser. Comments and string/template
-//! literals are skipped so `// export default …` and `"export default"` do not
-//! count; past that it is a token scan. The walk that finds them lives in
-//! [`crate::live_source::js_lex`], shared with `rewrite_relative_specifiers`,
-//! which makes the same trade on the same blobs and used to make it wrongly
-//! (issue #293). It is calibrated the safe way round: this
-//! answers "did we see a default export", and only a no refuses the manifest.
-//! A form exotic enough to escape the scan would be a false refusal, so the
-//! scan is deliberately generous, covering all four spellings below plus a bare
-//! `export` followed by `default` on a later line.
+//! Uses [`crate::live_source::js_lex`] to strip comments and string/template literals
+//! before scanning tokens. Deliberately generous to avoid false refusals.
 
 use crate::live_source::js_lex;
 
-/// True when `src` exports something as `default`, in any of the four
-/// spellings ESM allows:
+/// True when `src` exports `default` in any ESM spelling:
+/// `export default ...`, `export { x as default }`, `export { default } from '...'`,
+/// or `export * as default from '...'`.
 ///
-///   - `export default <expr>` / `export default function …`
-///   - `export { foo as default }` (and `export { foo as default } from '…'`)
-///   - `export { default } from '…'` — a straight re-export
-///   - `export * as default from '…'`
-///
-/// A `.vue` SFC is never passed here: its default export is implicit and a
-/// bare `<template>` block with no `<script>` is a legitimate frame wrapper.
+/// `.vue` SFCs are never passed here: their default export is implicit.
 pub fn has_default_export(src: &str) -> bool {
     let code = js_lex::strip_comments_and_literals(src);
     let bytes = code.as_bytes();

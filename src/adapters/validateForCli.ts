@@ -1,28 +1,9 @@
-// Canonical entry point for the daemon-side design-system validator.
-//
-// Shared by three call sites: the `statecraft live register` CLI (pre-upload),
-// the tray watcher (after a local YAML edit lands in Backend), and the
-// periodic daemon health check. The same function also underpins the
-// frontend's own resolver flow, so what the daemon validates and what the
-// canvas validates at render time stay aligned; a regression in one shows up
-// in the other.
-//
-// Layered as:
-//   - **Phase 1** (always): Zod schema validation via `parseDesignSystemYaml`.
-//     Catches invalid YAML, missing/misshaped fields, locked-peer overrides
-//     and bad URLs, i.e. the whole structural envelope.
-//   - **Phase 2** (post-parse, unless `skipBundleFetch`): test-load the
-//     referenced npm / url / host modules through a Node ESM loader hook
-//     that translates `https://esm.sh/…` into a fetch+compile. Verifies
-//     the declared `scope:` exports exist, `providers[].import` names
-//     exist, and `styleCache` runtime packages can be loaded: everything
-//     the frontend's `resolveCustomAdapter` would catch at editor open
-//     time, without rendering anything.
-//
-// Runtime requirement: when Phase 2 is active, Node must have been launched
-// with `--experimental-loader=<validate-ds-loader.mjs>`. The daemon writes
-// the loader next to the validator bundle on first use; see `daemon/core/
-// src/validator.rs`.
+// Canonical daemon-side design-system validator shared by CLI register, the
+// tray watcher, and daemon health checks (mirroring the frontend resolver).
+// Runs Zod YAML validation, then (unless `skipBundleFetch`) test-loads
+// referenced ESM modules, scope exports, and provider imports.
+// Requires Node launched with `--experimental-loader=<validate-ds-loader.mjs>`
+// (written by `daemon/core/src/validator.rs`) when test-loading is active.
 
 import type { DesignSystemYaml } from './yamlSchema';
 import { parseDesignSystemYaml } from './yamlSchema';
@@ -59,11 +40,8 @@ export interface ValidationResult {
 
 export interface ValidationOptions {
   /**
-   * Skip the resolver test-load phase entirely. The CLI import flow sets
-   * this while the YAML still carries `bundle:<placeholder>`. The real
-   * storage URL only exists after upload, so there is nothing for the
-   * resolver to fetch yet. Phase 2 validation picks up again via the
-   * watcher path once Backend has rewritten the placeholder.
+   * Skip the resolver test-load step. Used during CLI import while the YAML
+   * still carries `bundle:<placeholder>`; the watcher validates post-upload.
    */
   skipBundleFetch?: boolean;
 }
@@ -93,18 +71,12 @@ export async function validateDesignSystem(
     };
   }
 
-  // Warnings survive every later branch, so compute them once here. A
-  // self-referential token is not an error on purpose (issue #301): refusing
-  // the document would drop the canvas to the placeholder adapter and blank
-  // every frame in the workspace, which is strictly worse than the bug. The
-  // resolver drops the entry so the design system's own value stands; this is
-  // what stops that being silent.
+  // Warnings survive every later branch. A self-referential token is a warning
+  // rather than an error so the workspace doesn't fall back to the placeholder
+  // adapter; the resolver drops the entry so the design system's value stands.
   const warnings = selfReferentialTokenWarnings(parsed.data);
 
-  // Phase 2 — test-load. For CLI import with `skipBundleFetch`, the YAML
-  // still has `bundle:<placeholder>`, so there's nothing to fetch. Skip
-  // the resolver entirely in that case; the watcher path (post-upload)
-  // will cover it.
+  // Skip test-load when the YAML still has `bundle:<placeholder>` (pre-upload).
   if (options.skipBundleFetch) {
     return {
       ok: true,
@@ -137,14 +109,9 @@ export async function validateDesignSystem(
 }
 
 /**
- * Token entries that declare a custom property and then read it back
- * (issue #301).
- *
- * These are dropped by the resolver rather than emitted, because emitting one
- * both fails to resolve AND overrides the design system's own declaration at
- * `:root` — so "pass this token through" became "delete this token", with every
- * signal green. On `mondaycom/vibe` that killed three tokens at once and showed
- * up as white-on-white cells and missing flex gaps.
+ * Warn on token entries that declare a custom property and read it back.
+ * The resolver drops these because emitting them fails at computed-value time
+ * and overrides the design system's own `:root` declaration.
  */
 function selfReferentialTokenWarnings(yaml: DesignSystemYaml): ValidationError[] {
   return findSelfReferentialTokens(
@@ -193,18 +160,13 @@ function resolverErrorToValidationError(err: unknown): ValidationError {
 }
 
 // -----------------------------------------------------------------------
-// Phase 2 — test-load
+// Resolver test-load
 // -----------------------------------------------------------------------
 
 /**
- * Port of the validation-relevant subset of
- * `resolveCustomAdapter` in `resolver.ts`, minus every React-dependent
- * path (cache wrapper construction, provider wrapping, theme-mode
- * resolution). Exercises the same esm.sh fetches, the same `buildScope`
- * checks and the same provider-import lookups, so the daemon catches the same
- * "missing export / 404 / bad peer" failures the editor would show.
- *
- * Throws on failure. Callers should catch and classify.
+ * Validation-relevant subset of `resolveCustomAdapter` in `resolver.ts` without
+ * React dependencies. Exercises esm.sh fetches, `buildScope`, and provider
+ * lookups so the daemon catches the same load failures as the editor.
  */
 async function validateResolver(yaml: DesignSystemYaml): Promise<void> {
   const baseExternals = computeBaseExternals(yaml.peers);

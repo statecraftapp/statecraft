@@ -1,47 +1,15 @@
-//! A coding-agent handoff to a local folder works on a copy of the folder.
+//! Local coding-agent handoff runs in an isolated temp copy of the user's folder.
 //!
-//! Claude Code and Codex write files directly. Without an Anthropic key they
-//! are the only route for a handoff to a local folder, so they must not
-//! write into the user's folder before the user approves. Statecraft:
-//!
-//! 1. copies the files the serve walk shows an agent
-//!    ([`crate::folder_serve::visible_files`]) into a new folder in the
-//!    system temp folder, and records each file's sha256 ([`HandoffCopy::create`]);
-//! 2. runs the agent in the copy, with its file tools and shell confined to
-//!    it (`configure_claude_args` and `configure_codex_args` in
-//!    [`crate::local_agent_run`]);
-//!    The sandboxes refuse `ln` of a file the agent cannot write, so the
-//!    agent cannot give a file in the user's folder a second name in the
-//!    copy and change it there. After the agent exits, Statecraft still
-//!    looks for such hard links ([`HandoffCopy::hard_links`]), and stops the
-//!    run and names the file if it finds one;
-//! 3. lists the files the agent changed or added ([`HandoffCopy::plan`]) and
-//!    vets them with [`crate::folder_apply::vet_handoff_plan`];
-//! 4. marks a file as a conflict when the user changed it in their folder
-//!    after the copy was made;
-//! 5. writes the approved files back ([`HandoffCopy::write_back`]), leaving
-//!    conflicts alone unless the user chose to overwrite them;
-//! 6. deletes the copy in every outcome. Dropping a [`HandoffCopy`] deletes it.
-//!
-//! The copy has no `.git`, so nothing is written into the user's repository
-//! metadata, as `git worktree` would. Each `node_modules` folder beside a
-//! copied `package.json` is linked into the copy, so the agent can run the
-//! repository's checks. The agent's sandbox refuses writes through those
-//! links, because they lead outside the copy.
-//!
-//! After the agent finishes, Statecraft runs the check command in the copy
-//! ([`run_build_check`]). It is the verify command passed with the handoff,
-//! or `install.verifyCommand` from `statecraft.yaml`, run in the folder that
-//! holds `statecraft.yaml`. `install.workspaceBuildCommand` is never the
-//! check. When `install.installCwd` names a parent folder, the copy includes
-//! it as links, so the check finds the installed packages. On macOS it
-//! runs under `sandbox-exec`, which refuses writes outside the copy and the
-//! check's own temporary folder, including writes through the
-//! `node_modules` links. The sandbox also refuses network access and the
-//! tools that start processes outside it, and the command gets no
-//! credentials from Statecraft's environment ([`BUILD_CHECK_PROFILE`]).
-//! Where no such sandbox is available, the command
-//! does not run and the user is shown it to run after approval.
+//! 1. Copies visible files ([`crate::folder_serve::visible_files`]) without `.git`,
+//!    recording sha256 + file identity ([`HandoffCopy::create`]); symlinks
+//!    `node_modules` (and parent `install.installCwd` inside the same git repo)
+//!    for package resolution while sandboxes block writes outside the copy.
+//! 2. Confines the agent to the copy, then checks for hard links outside it
+//!    ([`HandoffCopy::hard_links`]).
+//! 3. Runs `verify_command` / `install.verifyCommand` (never `workspaceBuildCommand`)
+//!    under macOS `sandbox-exec` ([`run_build_check`], [`BUILD_CHECK_PROFILE`]); skips if unconfined.
+//! 4. Diffs/vets changes ([`HandoffCopy::plan`]), flags source conflicts, writes
+//!    approved files back ([`HandoffCopy::write_back`]), and deletes the copy on drop.
 
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
@@ -583,22 +551,13 @@ pub enum BuildCheckOutcome {
 #[cfg(target_os = "macos")]
 const SANDBOX_EXEC: &str = "/usr/bin/sandbox-exec";
 
-/// The sandbox profile for the build check. The command runs code the agent
-/// may have changed, such as `package.json` scripts and bundler configs, so
-/// the profile refuses each way it could reach outside the copy:
-///
-/// - file writes, except inside the copy, the check's own temporary folder
-///   and `/dev`. Seatbelt matches a write against the real path of the file,
-///   so a write through a `node_modules` link in the copy is matched against
-///   the user's folder and refused. It also refuses `ln` of a file outside
-///   those folders;
-/// - starting `launchctl`, `open`, `osascript` and the other tools that ask
-///   macOS to start a process outside the sandbox;
-/// - Apple Events, and the Launch Services and Apple Events services that
-///   `open` and `osascript` use;
-/// - all network access, including connections to localhost. This covers
-///   the local editor server and the local API. A Vite or `tsc` build does
-///   not need the network.
+/// Seatbelt sandbox profile for the build check (which runs agent-modified
+/// scripts/configs):
+/// - Denies file writes (and `ln`) outside `COPY`, `CHECK_TMP`, and `/dev`;
+///   Seatbelt matches real paths, so writes through `node_modules` symlinks fail.
+/// - Denies `launchctl`, `open`, `osascript`, and Apple Events / Launch Services
+///   to prevent escaping the sandbox.
+/// - Denies all network access, including localhost.
 #[cfg(target_os = "macos")]
 const BUILD_CHECK_PROFILE: &str = r#"(version 1)
 (allow default)

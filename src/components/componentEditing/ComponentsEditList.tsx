@@ -1,18 +1,7 @@
-// The Components list's editing affordances (issue #164, decision 4 + #244).
-//
-// Overlaid onto the design system's declared catalog rather than replacing it:
-// `componentEdits.listForDesignSystem` returns only the components with PENDING
-// edits, because the catalog itself comes from the YAML the caller already has,
-// and joining them server-side would mean parsing YAML in a Backend query.
-//
-// So a component's state here is exactly "is it in that list":
-//
-//   not in it → **Edit**  (mints a project; runs an agent; confirm first)
-//   in it     → **Open**  (someone is already editing; costs nothing)
-//
-// That is the whole status model. Decision 10's four-state version collapsed to
-// two because `stale` and `handed off` each needed a mechanism that could not be
-// kept accurate, and people act on a status.
+// Editing affordances overlaid onto the design system's declared catalog.
+// `componentEdits.listForDesignSystem` returns only components with pending
+// edits (avoiding YAML parsing in a Backend query), giving a two-state model:
+// absent → Edit (spawns project/agent, confirm first), present → Open.
 
 import { useState } from 'react'
 import { useMutation, useQuery } from '../../../server/runtime/react'
@@ -74,12 +63,6 @@ export function ComponentEditControl({
 
   const pending = edits?.find((e) => e.componentName === componentName)
   const busy = busyComponent === componentName
-
-  // No framework branch here any more. Vue used to render a "React only"
-  // sentence, because the render harness that catches "passes validation,
-  // throws when rendered" noop'd Vue and on this half that harness IS the
-  // verification. Issue #245 gave it a real Vue path, so both frameworks now
-  // reach the same Edit button.
 
   // A folder-served system on a team server, where no local stack or desktop
   // app is serving files. Say which thing is missing rather than offering an
@@ -146,13 +129,9 @@ export function ComponentEditControl({
 }
 
 /**
- * Decision 4: pressing Edit opens a confirmation, not a spinner.
- *
- * It states what is about to happen and what it costs, and for a folder-served
- * system (#244) what cannot happen, since that differs from the GitHub
- * experience and should not be discovered at the end. A designer who learns at
- * handoff time that there is nowhere to send the change has paid for an edit they
- * cannot use.
+ * Pressing Edit opens a confirmation stating what will happen and its cost
+ * (and for folder-served systems, the local-folder constraint) before starting
+ * an agent run.
  */
 function ComponentEditConfirm({
   componentName,
@@ -211,12 +190,9 @@ function ComponentEditConfirm({
 }
 
 /**
- * Revert one component to Live — drop its pending edits and return it to what
- * everyone else sees.
- *
- * Deliberately prominent: edits are per-workspace (decision 9), so this is a
- * shared destructive action rather than a personal undo. `describeRevertImpact`
- * supplies the numbers so the confirmation can state what is lost.
+ * Drop pending edits for one component and return it to Live. Edits are
+ * workspace-shared, so `describeRevertImpact` supplies impact counts for
+ * confirmation.
  */
 export function RevertToLiveButton({
   designSystemId,
@@ -277,11 +253,8 @@ export function RevertToLiveButton({
                 ? null
                 : ' Pending edits are shared, so everyone in this workspace sees the change.'}
             </Text>
-            {/* Comments are named but never counted: they live inside the
-                project's yjs document, which a Backend query must not
-                materialize (issue #196). Naming them matters more than
-                numbering them — they're review feedback from other people, and
-                destroying those silently is the part anyone would remember. */}
+            {/* Comments live in the Yjs doc (which Backend queries must not
+                materialize), so mention them without counting. */}
             {target && (
               <Text as="p" size="sm" tone="secondary">
                 {target.frameCount} frame{target.frameCount === 1 ? '' : 's'},{' '}

@@ -1,14 +1,6 @@
-// Anthropic tools the agent uses to explore a repo and emit structured
-// journey output. All tool definitions are constructed against the worker's
-// `backend` + `runId` so their side-effects (turn appends, project mutations
-// in Phase 1b-3) reach the right run.
-//
-// Phase 1b-2 scope: the commit_* tools persist their args to runTurns
-// as `tool_use` entries. They do not yet mutate the project; that lands in
-// 1b-3 once ProjectMutator is wired in.
-//
-// Tool inputs use zod/v4 to match the Anthropic SDK's betaZodTool helper. The
-// v3 vs v4 mismatch was the spike's main gotcha; see Phase 0 findings.
+// Anthropic tools for exploring a repo and emitting structured journey output.
+// Tool definitions bind to `backend` + `runId` so turn appends and Y.Doc
+// mutations reach the right run. Uses `zod/v4` for `z.toJSONSchema`.
 
 import { z } from 'zod/v4';
 import type { BackendClientWrapper } from './backendClient.js';
@@ -19,15 +11,8 @@ import { validate as validateStateCode, fragmentWrapIfMultiRoot, type ValidateEr
 import type { FileSource } from './fileSource.js';
 import { log } from './log.js';
 
-// Custom tool helper. Phase 1b used `@anthropic-ai/sdk/helpers/beta/zod`'s
-// `betaZodTool`, which the SDK's `client.beta.messages.toolRunner` consumes
-// directly. Phase 4 moved to a manual streaming loop that calls
-// `client.beta.messages.create({ stream: true })` itself; that path needs a
-// pre-computed JSON Schema rather than a zod schema on each tool's
-// `input_schema`. We use `z.toJSONSchema` once at tool-definition time and
-// stash both the zod schema (for input validation in run()) and the JSON
-// Schema (for the API tool definition). The function shape matches the
-// previous helper so the rest of this file is unchanged.
+// Pre-computes JSON Schema via `z.toJSONSchema` for the streaming Anthropic
+// API while keeping the Zod schema for runtime input validation in `run()`.
 interface JourneyTool {
   name: string;
   description: string;
@@ -80,24 +65,20 @@ export interface ToolContext {
   client: BackendClientWrapper;
   serviceToken: string;
   runId: Id<'runs'>;
-  // Where the agent's file reads are served from. `LocalFsSource` for
-  // github/local runs (identical to the old inline `fs` path); a remote
-  // socket source for folder-import runs (issue #223). The three read tools
-  // below are thin dispatchers over this.
+  // File source for the three read tools (`LocalFsSource` for cloned/local
+  // repos, remote socket source for folder imports).
   source: FileSource;
   // Mutable counter. Tools increment it before appending a turn so turn
   // indices are dense and ordered.
   turnIndex: { next: number };
   // Optional Y.Doc mutator. When present, commit_state / commit_transition
-  // additionally mutate the live project so the frontend canvas re-renders
-  // in real time. Phase 1b-2 ran without this; 1b-3 wires it through.
+  // mutate the live project so the frontend canvas re-renders in real time.
   mutator?: ProjectMutator;
   // Cumulative count of states committed in this run, used to assign
   // stable lowercase-alphanumeric ids for the y.js maps.
   stateCount: { current: number };
   // Separate counter for transition ids so transition ordinals don't drift
-  // with state-count changes. Pre-Phase-4 both shared `stateCount`, which
-  // could collide on same-label transitions at coincident counter values.
+  // or collide with state-count changes.
   transitionCount: { current: number };
   // Survey-mode only: tools push proposed journeys here. The worker drains
   // the collector after the agent finishes and writes the final array to
@@ -121,24 +102,9 @@ export interface ToolContext {
 }
 
 /**
- * Record an exploration tool call in the run transcript.
- *
- * `list_files` / `read_file` / `grep` recorded nothing until 2026-09-01, since
- * only the commit/propose/delete tools appended turns. "Did the agent read the
- * repo?" was therefore unanswerable from a run, and every attempt to answer it
- * by counting `tool_use` turns returned zero no matter what the agent did. That
- * false zero matters historically: it is the stated reason `chromePreread.ts`
- * exists ("the trace showed zero read_file calls"), and `git log -S` shows no
- * commit ever wrote such a turn, so that observation was made the same way.
- *
- * Only the call is recorded, never the response. The response is untrusted repo
- * source, often 12 KB of it, and the transcript is rendered in the run page.
- * `chars` is enough to tell a real hit from `No matches.` without re-deriving
- * anything the FileSource already formatted.
- *
- * Best-effort on purpose. A read must not fail because a transcript write did.
- * `commit_state` differs, because there the append is the record of a persisted
- * change.
+ * Record an exploration tool call in the run transcript (best-effort; a
+ * transcript write failure must not fail a read). Only the call inputs and
+ * response `chars` length are recorded—never the untrusted repo response body.
  */
 async function recordRead(
   ctx: ToolContext,
@@ -336,10 +302,9 @@ export function makeTools(ctx: ToolContext) {
       if (ctx.mutator) {
         const stateId = mintStateId(input.name, ctx.stateCount.current);
         ctx.stateCount.current += 1;
-        // React forces a single root; let the agent author N top-level elements
-        // and persist them wrapped in a Fragment so stored source is single-root
-        // like in-app-authored states (issue #91). Vue templates are natively
-        // multi-root, so never wrap them.
+        // React forces a single root; wrap multi-root agent JSX in a Fragment
+        // so stored source matches in-app-authored states. Vue templates are
+        // natively multi-root, so never wrap them.
         const jsxToStore =
           ds?.framework === 'react' ? fragmentWrapIfMultiRoot(input.jsx).code : input.jsx;
         // PR-review mode: the worker decides whether this frame changed, not
@@ -768,10 +733,6 @@ function mintTransitionId(label: string, ordinal: number): string {
 }
 
 // ---- helpers ----
-//
-// The file-walking + glob helpers (safeResolve / walkAndGlob / globToRegex)
-// moved to `fileSource.ts` alongside `LocalFsSource` when the read tools were
-// hoisted behind the `FileSource` seam (issue #223).
 
 // Builds a one-line "attention" string the agent will see attached to a
 // successful commit_state response when the validator produced warnings.

@@ -1,44 +1,20 @@
-// Node CLI entry the daemon shells out to after a successful live build.
-// Bundled by `vite.bundle-load-check.config.ts` into a single `.mjs` that the
-// Rust crate includes via `include_str!` and drops into `$TMPDIR` at runtime.
+// Node CLI entry run by the daemon after a live build. Bundled by
+// `vite.bundle-load-check.config.ts` into a `.mjs` embedded via `include_str!`
+// and dropped into `$TMPDIR` at runtime. Lives under `services/journey-worker`
+// because `@babel/parser`, `@babel/traverse`, and `globals` are installed here
+// rather than at the repo root.
 //
-// Issue #275. Two independent causes produce the same symptom — a green build
-// whose bundle is dead the moment the canvas loads it, with the only signal in
-// a browser console nobody is watching:
-//
-//   __VUETIFY_VERSION__ is not defined
-//   'vue' does not provide an export named 'useState'
-//
-// The parser that answers the first has existed since the DS-import agent
-// needed it (`src/dsImport/freeIdentifiers.ts`), and it ran ONLY under that
-// agent. The plain path — `statecraft live register`, the tray, `statecraft
-// publish` — got an eight-name lexical scan instead, which a 41k-star library
-// walked straight through. This adapter is how the same parser reaches the
-// path with no agent on it.
-//
-// It lives in the worker package rather than the repo's `scripts/` because a
-// bare import resolves by walking up from the importing file: `@babel/parser`,
-// `@babel/traverse` and `globals` are dependencies of
-// `services/journey-worker/package.json` and are not installed at the root.
-// The same reason `check-realm-globals.ts` gives for living here.
-//
-// Contract with the Rust caller (see `daemon/core/src/bundle_load_check.rs`):
-// - Input: JSON envelope on stdin via `--stdin-json`. Shape:
-//     { entryJs: string, defineKeys?: string[], overriddenSpecifiers?: string[],
-//       framework?: 'react' | 'vue', vueVersion?: string }
-//   `entryJs` is the absolute path to the emitted `dist/bundle.js`; the scan
-//   follows the chunk graph out from it. `defineKeys` are the manifest's
-//   `defines:` keys, which the build has already substituted and which must
-//   therefore be forgiven. `overriddenSpecifiers` are the manifest's `peers:`
-//   specifiers, whose exports we cannot know — see `missingExports`.
-//   `framework` chooses the frame's import map, for `unprovidedImports`.
-//   Without it, the React and Vue import maps are both allowed. `vueVersion`
-//   is the manifest's `vueVersion:`. The Vue frame has no runtime for a
-//   version Statecraft does not ship, unless the bundle brings its own `vue`.
-// - Output: a single JSON object on stdout (shape below).
-// - Exit codes: 0 = nothing load-fatal, 1 = load-fatal findings (the JSON is
-//   still on stdout), 2 = infra failure (couldn't read input).
-// - Stderr: human-readable context. Free-form.
+// Contract with `daemon/core/src/bundle_load_check.rs`:
+// - Input (`--stdin-json`): `{ entryJs: string, defineKeys?: string[],
+//   overriddenSpecifiers?: string[], framework?: 'react'|'vue', vueVersion?: string }`
+//   (`entryJs` is the emitted `dist/bundle.js`; `defineKeys` are substituted
+//   manifest defines; `overriddenSpecifiers` are manifest `peers:` keys;
+//   `framework` selects the frame import map; `vueVersion` disables host Vue
+//   keys when Statecraft ships no runtime for that version unless bundled).
+// - Output (stdout): one JSON `Result` object.
+// - Exit codes: 0 = no load-fatal findings, 1 = load-fatal findings (JSON still
+//   on stdout), 2 = infra failure.
+// - Stderr: free-form diagnostic context.
 
 import { readdirSync } from 'node:fs';
 import path from 'node:path';
@@ -125,16 +101,8 @@ function missingExports(
   const out: MissingExport[] = [];
   for (const ext of externals) {
     if (ext.loadFatal !== fatalOnly) continue;
-    // A specifier the design system re-pinned via `peers:` is skipped for the
-    // same reason an unrecorded one is: PEER_EXPORTS describes the URL the
-    // HOST pins, and a `peers:` entry is the author saying not to use it. The
-    // table would be answering a question about a module we are no longer
-    // loading, which is worse than not answering — it refused a correct
-    // styled-components v6 bundle for lacking a `styled` export that only the
-    // v5 pin lacks (issue #276).
-    //
-    // The free-identifier half of the check still runs over these chunks. Only
-    // the export claim is withheld, because only it is URL-specific.
+    // Skip specifiers re-pinned via `peers:`: PEER_EXPORTS only describes the
+    // host-pinned URL. Free-identifier scanning still covers these chunks.
     if (overridden.has(ext.module)) continue;
     const known = PEER_EXPORTS[ext.module];
     if (!known) continue;

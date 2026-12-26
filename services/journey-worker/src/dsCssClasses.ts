@@ -1,27 +1,9 @@
-// The set of class names a design system's own emitted CSS defines: the
-// authority for `commit_state`'s unknown-class check.
+// Extracts class names from a design system's emitted CSS as the authority for
+// `commit_state`'s unknown-class check (no hardcoded allow-list).
 //
-// Why this exists: a journey run on primefaces/sakai-vue committed
-// `class="layout-main"`. That string appears zero times in the design system's
-// 2 MB of emitted CSS; the rule that actually clears the fixed sidebar is
-// `.layout-static .layout-main-container`. Content rendered underneath the
-// sidebar, and every signal in the pipeline stayed green, since class names
-// are invisible to `renderToString`, so the SSR render check reported ok / 0
-// failures on all three states.
-//
-// There is no list of "valid class names" here and there must never be one:
-// the only thing that can be right about a design system's classes is the CSS
-// that design system's build emitted. Same rule the Tailwind inspector runs on
-// (`ARCHITECTURE.md`).
-//
-// Two cases return null, meaning the check is disabled rather than "no classes":
-//   - The DS loads Tailwind into the canvas frame (`tailwind.render.enabled`).
-//     The play CDN generates utilities on demand, so the emitted CSS is not the
-//     authority and every utility would false-flag.
-//   - There is no published CSS, or it couldn't be fetched. A DS with a runtime
-//     CSS-in-JS engine legitimately publishes 0 KB of CSS
-//     (`reference_css_in_js_ds_zero_css_bundle`); flagging every class on one
-//     would be the false-failure trap `VUE_SUPPORT.md` warns about.
+// Returns `null` (disabling the check) when:
+// - `tailwind.render.enabled` loads Tailwind CDN in-frame (utilities are on-demand).
+// - No CSS is published or fetchable (e.g., runtime CSS-in-JS systems).
 
 import { readFileSync } from 'node:fs';
 import { log } from './log.js';
@@ -165,28 +147,11 @@ function unescapeCssIdent(raw: string): string {
   return out;
 }
 
-// ---- Do utility classes actually resolve in this design system? -----------
-//
-// `ParsedDs.tailwindInFrame` answers "is the Tailwind play CDN injected into
-// the canvas frame" (`tailwind.render.enabled` in the YAML). That is not the
-// same question as "will a utility class the agent writes have any CSS behind
-// it", and treating them as one told the journey agent the opposite of the
-// truth on every `kind: live` design system built from a Tailwind repo: those
-// ship the compiled utilities inside their own stylesheet, so the CDN would be
-// redundant and the flag is correctly false, while `flex`, `grid-cols-12` and
-// `col-span-3` all resolve.
-//
-// The cost of getting it wrong is not a missing class. Told its classes were
-// dead, the agent rewrites the page in inline styles and compensates for the
-// DS components' own utility-based layout: on primefaces/sakai-vue it wrapped
-// `<StatsWidget />` (four `col-span-12 lg:col-span-6 xl:col-span-3` roots meant
-// for a 12-column parent) in a 4-column grid, so `span 3 of 4` put one card per
-// row where the real dashboard has four across.
-//
-// So measure it. The probe set is `literals` from the editor's
-// `utilitySurface.json`, the file the daemon already `include_str!`s for its
-// safelist and the inspector already imports for its candidate list. A third
-// consumer reads the same file; it does not get a copy.
+// ---- Utility-class resolution ---------------------------------------------
+// `ParsedDs.tailwindInFrame` only reflects whether the Tailwind CDN is injected.
+// A `kind: live` DS built from a Tailwind repo compiles utilities into its own
+// stylesheet (`tailwindInFrame: false`), so we measure coverage against the
+// shared `utilitySurface.json` literals (also used by the daemon and inspector).
 
 interface UtilitySurface {
   literals: string[];

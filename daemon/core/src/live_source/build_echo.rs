@@ -1,104 +1,20 @@
-//! Suppression for file events our own build caused.
+//! Suppresses file-watcher events caused by our own builds (lockfile restores,
+//! generated `.d.ts` files, bundler plugins) so a build cannot trigger an
+//! infinite rebuild loop.
 //!
-//! Statecraft must not modify the repo it builds. `LockfileGuard` in the
-//! bundler keeps that promise about content; this module is the other half. A
-//! build touches files inside the watched tree even when it changes nothing.
-//! The package manager rewrites a lockfile and the guard rewrites it back;
-//! `unplugin-vue-components` regenerates `components.d.ts` from the author's
-//! own `build.pluginsSource:` plugins; an install creates a
-//! `package-lock.json` the guard then deletes. The watcher reads each of those
-//! as an engineer's save and schedules another build, which touches them again.
-//!
-//! Measured on `daemon.log.2026-09-05`: `baserow`, `v3-admin-vite` and
-//! `vueform-multiselect` ran 3,018 / 3,236 / 3,484 `local build no-op` builds
-//! in 8.5 hours while every other registered slug ran none, holding both of
-//! the daemon's two build permits throughout. One non-ignored file at each
-//! repo's watched root was being rewritten seconds before every rebuild.
-//!
-//! # The rule asks three questions
-//!
-//! Which path, with what contents, and when.
-//!
-//! Which: a path is a candidate echo only if our own build touched it during
-//! the previous build for this slug. The set is learned from the watcher's own
-//! events, so there is no filename list. An ignore-list entry per generated
-//! file cannot work, because `components.d.ts` is a real source file an
-//! engineer edits in other repos and the set is whatever the author's plugins
-//! happen to emit. It also costs no tree walk: contents are
-//! read only for a path that had an event.
-//!
-//! What contents: the path must hold the same bytes, or still be missing, as
-//! when the previous build touched it. A build that rewrites a lockfile and
-//! puts it back leaves the same bytes. A person's save changes them. Without
-//! this, the save that started a build put its own file in the set, and saving
-//! that file again during the build, or just after it, was dropped.
-//!
-//! When: only while a build for that slug is running, plus [`ECHO_GRACE`]
-//! after it finishes. The debouncer flushes a build's last writes shortly
-//! after the build itself returns.
-//!
-//! Both halves are needed. `when` alone drops an engineer's save that lands
-//! mid-build, silently losing a real edit; `which` alone would suppress a
-//! genuine edit to a generated file forever.
-//!
-//! # Why the first version of this never fired
-//!
-//! It recorded each build's finish time and dropped events for files modified
-//! at or before it. A build's own writes are dispatched while that build is
-//! still running, so they compared against the previous build's finish and
-//! were always newer: the window was measured from the wrong end. It also
-//! could not see the `vueform-multiselect` case at all, because that file is
-//! deleted, so `fs::metadata` fails and any mtime rule answers "not an echo".
-//! Here a missing file is a state of its own, so a removal is suppressible.
-//!
-//! # Known cost
-//!
-//! The first build after a daemon start suppresses nothing, because no previous
-//! build has been observed, so a self-writing repo rebuilds exactly once more
-//! and then settles. And an engineer who hand-edits a file their own build also
-//! generates, during a build, waits for their next save. Both costs are
-//! acceptable against a loop that never ends. A tool that writes different
-//! bytes on every build, such as a timestamp, is not suppressed: each build
-//! then triggers one more.
-//!
-//! There is a third cost, and it is a class rather than a case: **a tool that
-//! mints a fresh filename on every run defeats path identity outright.** The
-//! `which` half above is exact-path membership, so a build whose writes are
-//! never twice at the same path can never be in `touched_last_build`, and no
-//! amount of window tuning changes that — the events land squarely inside the
-//! window. nx is the worked example (#277): every invocation writes
-//! `.nx/workspace-data/project-graph.json~<8-hex>` with a new hash, and
-//! dialpad/dialtone rebuilt 29 times in 11m47s on an identical bundle hash with
-//! this module live and doing exactly what it says.
-//!
-//! Do not teach this module to strip such a suffix. The set being *learned*
-//! rather than listed is the whole design, and a `~<hex>` rule would smuggle
-//! per-tool knowledge into the one mechanism that has none — while still not
-//! closing that loop, since nx also writes un-suffixed files (`lockfile.hash`,
-//! `nx_files.nxt`, `<uuid>.db-wal`) on some cycles. A generated directory whose
-//! names rotate belongs in
-//! [`crate::workspace_watcher::IGNORED_DIR_NAMES`], which is the only layer
-//! that can see it.
-//!
-//! # Paths the build reports writing
-//!
-//! The build driver records every file its own process writes into the repo,
-//! and the build passes that list to [`record_build_writes`]. During a build
-//! and for [`ECHO_GRACE`] after it, an event for one of those paths is an echo
-//! whatever the file now holds. This covers a plugin that writes new bytes on
-//! every build, such as Vben's `vite:archiver`, which zips the output into
-//! `dist.zip`. A follow-up build asked for only by such paths is not run
-//! ([`followup_needed`]).
-//!
-//! # Stopping a loop that still happens
-//!
-//! A write made by a child process of the build is not in that list. So the
-//! rebuilds are counted: a build asked for only by changes that arrived during
-//! the previous build (or its grace period), and whose bundle came out the
-//! same, is one more turn of a loop. After [`LOOP_LIMIT`] turns in a row,
-//! changes that arrive during a build no longer start another one, and
-//! [`finish_build`] returns the paths so the user can be told. A change made
-//! while no build runs starts a build as usual and resets the count.
+//! Three layers work together:
+//! 1. **Learned echoes:** tracks paths modified during the previous build for a
+//!    slug (plus their content hash, or missing-file sentinel). While a build is
+//!    running—or within [`ECHO_GRACE`] after it—an event matching the same path
+//!    and content state is dropped. Tools that rotate filenames per run (e.g.
+//!    `.nx/workspace-data/*`) belong in
+//!    [`crate::workspace_watcher::IGNORED_DIR_NAMES`], not path-pattern hacks here.
+//! 2. **Reported build writes:** paths reported by the build driver via
+//!    [`record_build_writes`] are suppressed during the build and [`ECHO_GRACE`]
+//!    regardless of content changes (covers plugins that rewrite archives/timestamps).
+//! 3. **Loop breaker:** if [`LOOP_LIMIT`] consecutive builds are triggered solely
+//!    by in-build events and produce the same bundle hash, in-build follow-ups
+//!    stop until an external edit arrives outside a build.
 
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};

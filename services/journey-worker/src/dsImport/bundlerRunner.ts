@@ -1,18 +1,7 @@
-// Phase 3: invoke the `statecraft` daemon binary in build-only publish mode
-// to verify the agent's proposedConfig actually builds against the cloned
-// repo (full install + Vite bundle, no upload).
-//
-// The binary is supplied via STATECRAFT_BIN (set in the worker's Dockerfile)
-// or falls back to `statecraft` on PATH (works for local `npm run dev` since
-// the engineer has the daemon installed). All install / build hygiene lives
-// in the Rust binary. We write the manifest, spawn, capture the structured
-// JSON on stdout, and translate it into the agent's BuildAttempt shape.
-//
-// Tailwind config (`tailwindMode` / `tailwindGlobalsCss` / `tailwindConfig` /
-// `tailwindContent`) is plumbed through: the manifest carries a
-// `tailwind.build:` block (emitted by the shared `renderCiBuildBlocks`, nested
-// to match what the Rust daemon parses) and the daemon wires it into the
-// bundle build.
+// Invokes the `statecraft` daemon binary (`STATECRAFT_BIN` or `statecraft` on
+// PATH) in build-only publish mode to verify `proposedConfig` against a cloned
+// repo, translating its structured stdout JSON into `BuildAttemptInput`.
+// Tailwind build settings are emitted via shared `renderCiBuildBlocks`.
 
 import { createHash } from 'node:crypto';
 import { promises as fs } from 'node:fs';
@@ -35,26 +24,10 @@ import type {
 
 const BIN = process.env.STATECRAFT_BIN ?? 'statecraft';
 
-// Manifest keys a CLI older than `since` silently ignores.
-//
-// `daemon/core/src/live_source/manifest.rs` has no `deny_unknown_fields`, so an
-// older binary handed a key it does not know silently drops it: the install
-// succeeds, the build succeeds, and the failure appears as a runtime
-// `X is not defined` with nothing pointing at the cause. That is how
-// `frameInstall` shipped unnoticed against a 3.6.1 binary, with every plugin
-// library rendering unstyled and no error anywhere. Bump this whenever a new key
-// is added, in the same commit.
-//
-// Gated per key rather than per run. A blanket `version < X ⇒ refuse` turns a
-// release-ordering slip into a total outage, because the worker image pulls the
-// latest published Linux CLI, so deploying the worker before the CLI release
-// lands would fail every import, including the majority that use none of these
-// keys. Refusing only the runs whose config depends on a key the binary cannot
-// read limits the effect to the affected repos.
-//
-// `frameInstall` / `frameInstallSource` landed in an unreleased 3.6.2, which by
-// version alone is indistinguishable from a released `tray-v3.6.2` without them.
-// The 3.6.3 bump makes them gateable.
+// Manifest keys that a CLI older than `since` silently ignores
+// (`daemon/core/src/live_source/manifest.rs` has no `deny_unknown_fields`).
+// Gated per-key rather than globally so deploying the worker ahead of a CLI
+// release only blocks runs that actually need the new key. Bump when adding keys.
 const VERSION_GATED_KEYS: Array<{ key: string; since: string; needs: (c: ProposedConfigPatch) => boolean }> = [
   {
     // A 3.7.0 or older binary has no `install.registry`. It is not in that
@@ -698,30 +671,10 @@ export async function runDryBuild(opts: {
       suggestion?: string;
     };
     const baseHint = [err.detail, err.suggestion].filter(Boolean).join('\n\n');
-    // Agent-actionable nudge for the styleCache mismatch case. The daemon's
-    // format_failure_detail is written for human CI users ("Edit the design
-    // system's YAML"), which does not map directly to the agent's
-    // propose_config tool. Detect that specific classified error and append an
-    // explicit instruction so Sonnet does not have to infer the tool-call
-    // mapping from prose. Mirrors the prompt's "Reacting to a styleCache
-    // failure" section.
-    // Statecraft-side toolchain failure: the daemon could not install its own
-    // Vite toolchain because of the npm rollup-native `Invalid Version`
-    // arborist bug, and its pnpm auto-retry also failed. No proposed_config
-    // change fixes this.
-    //
-    // The `extraPackages` ERESOLVE arm below is the exception, and has to be
-    // matched before the `startsWith('Build toolchain install')` catch-all
-    // (the same reason the transient-ETARGET arm is). Those entries are merged
-    // into the scratch `package.json`, so that failure is a config problem, and
-    // the catch-all's "do not change proposed_config" made the agent abandon a
-    // one-line manifest fix (issue #263).
-    //
-    // Everything else that starts with "Build toolchain install" is ours: the
-    // scratch install is hardcoded to npm and `install.packageManager` only
-    // governs the repo install. Without that nudge the agent retries try_build
-    // until the same-cause streak short-circuits, then mislabels it "transient
-    // infrastructure". Tell it to stop and report instead.
+    // Append agent-actionable guidance for specific daemon errors.
+    // Order matters: transient-ETARGET and `extraPackages` ERESOLVE (which is a
+    // user-fixable config issue merged into scratch package.json) must match
+    // before the `startsWith('Build toolchain install')` catch-all.
     const hint =
       err.title === 'Design system style runtime not configured'
         ? `${baseHint}\n\nAGENT ACTION: extract the \`kind\` value from the styleCache snippet above (e.g. \`styled-components\`, \`emotion\`, \`antd-cssinjs\`, \`griffel\`, \`styletron\`) and call \`propose_config({ styleCache: '<kind>' })\`, then call try_build again. Do NOT finalize until this classifiedError clears — the publish will fail at the same gate.`
@@ -1035,20 +988,10 @@ function withSourcePaths(result: BuildResult, toSourceText: (text: string) => st
 const CI_SCRATCH_DIR = '.statecraft-ci-build';
 
 /**
- * Where the daemon's build logs can be. `readBuildLogs` looks in each folder and
- * one level down, because the daemon puts them in either place depending on
- * whether the manifest named a slug: the scratch
- * is `<repo>/.statecraft-ci-build/<slug>/`, and `renderMinimalManifest` emits
- * no `slug:`, so it collapses to the base directory. Reading only the
- * `<slug>/` level (as this did until 2026-09-01) meant the DS-import path
- * never surfaced `install.log` at all, so an install that crashed inside pnpm
- * left the agent with only the classifier's summary and the wrong cause.
- *
- * `installCwd` is the second base for the same reason. The daemon nests the
- * scratch under it when the app lives in a subdirectory (`scratch_dir_for` in
- * `bundler.rs`), so anchoring only on the repo root would return `''` for the
- * repos this branch set out to support: the same invisible-log failure, one
- * config field along.
+ * Candidate daemon build-log directories (`<repo>/.statecraft-ci-build`, plus
+ * `<installCwd>/.statecraft-ci-build` when the app lives in a subdirectory).
+ * `readBuildLogs` inspects each dir and one level down because minimal
+ * manifests omit `slug:`, collapsing `<slug>/` to the base directory.
  */
 function scratchDirs(repoRoot: string, installCwd?: string): string[] {
   const bases = [path.join(repoRoot, CI_SCRATCH_DIR)];

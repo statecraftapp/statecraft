@@ -29,8 +29,6 @@ export class AppErrorBoundary extends Component<
 
   componentDidCatch(error: unknown, info: ErrorInfo) {
     console.error('[boundary]', error, info.componentStack);
-    // The boundary swallows the error so it never reaches Sentry's global
-    // handlers — report it explicitly (filtered to real bugs by beforeSend).
   }
 
   reset = () => this.setState({ error: null, stack: null });

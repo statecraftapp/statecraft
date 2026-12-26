@@ -64,9 +64,6 @@ import { fetchRunKey } from './runKey.js';
 const CLAIM_ESCALATE_AFTER_MS = 5 * 60_000;
 
 const config = loadConfig();
-// Error tracking is already wired: `src/boot.ts` initialises it before
-// importing this module, so a failure resolving the import block above is
-// reported too. Don't re-init here; Sentry would swap out the live client.
 log.info('boot', {
   workerName: config.workerName,
   backendUrl: config.backendUrl,
@@ -175,12 +172,8 @@ async function main() {
           isShuttingDown: () => shutdown,
         });
 
-  // Tracks the last time anything happened (a run or a git host request
-  // started or finished). Idle-exit checks `Date.now() - lastNonIdleAt`
-  // against `exitAfterIdleMs`. Initialised to "now" so a freshly-booted
-  // worker with nothing queued still has to wait the full idle window before
-  // exiting, giving `backend run` callers time to seed a run after starting
-  // the worker.
+  // Initialised to "now" so a freshly-booted worker with nothing queued still
+  // waits the full `exitAfterIdleMs` window before exiting.
   let lastNonIdleAt = Date.now();
   // Git host probes now execute directly in-process on the Node backend
   // (`server/runtime/guardedGitFetch.ts`) without queuing for the worker.
@@ -203,10 +196,8 @@ async function main() {
       : config.claimFallbackMs;
 
 
-  // A failing claim is usually transient: Backend has a blip and the next tick
-  // succeeds. Escalating on the first failure filed STATECRAFT-56 and -57 for
-  // two 60-second hiccups, so track how long the failure has been going on and
-  // alert on the streak.
+  // A failing claim is usually transient; track failure duration and alert only
+  // on a sustained streak.
   // Finding old build folders means looking up other runs, which a run token
   // cannot do.
   const readRunStatus = runStatusReader(backend, config.serviceToken);
@@ -321,8 +312,7 @@ async function main() {
             );
             break;
           case 'proposal':
-            // Outbound: read a project OUT + publish a plan as a GitHub issue
-            // (issue #208). See proposal/processRun.ts.
+            // Outbound: read a project and publish a plan. See proposal/processRun.ts.
             track('proposal', () =>
               processProposalRun(
                 backend,
@@ -333,8 +323,7 @@ async function main() {
             );
             break;
           case 'export':
-            // Outbound: read a project OUT + open a GitHub PR of production
-            // code (issue #186). See export/processRun.ts.
+            // Outbound: read a project and open a PR of production code. See export/processRun.ts.
             track('export', () =>
               processExportRun(
                 backend,
@@ -346,8 +335,7 @@ async function main() {
             );
             break;
           case 'trace':
-            // Inbound: capture a live web page + rebuild it as a frame in the
-            // user's design system (issue #225). See trace/processRun.ts.
+            // Inbound: capture a live web page and rebuild it as a frame. See trace/processRun.ts.
             track('trace', () =>
               processTraceRun(
                 backend,
@@ -359,8 +347,7 @@ async function main() {
             break;
           case 'componentImport':
             // Inbound: open one design-system component as editable frames
-            // (issue #164). Reads its source from a clone, or, for a
-            // folder-imported system (issue #244), over the #223 relay.
+            // (reads from a clone or over the folder relay).
             track('componentImport', () =>
               processComponentImportRun(
                 backend,
@@ -372,10 +359,8 @@ async function main() {
             );
             break;
           case 'previewBuild':
-            // Outbound: apply every pending component edit to a real tree,
-            // verify it with the repo's own toolchain, and build the preview
-            // bundle (issue #164, decision 6). Folder-served design systems
-            // materialize instead of cloning (issue #244).
+            // Outbound: apply pending component edits to one tree, verify with
+            // the repo's toolchain, and build the preview bundle.
             track('previewBuild', () =>
               processPreviewRun(
                 backend,
@@ -553,7 +538,7 @@ async function processRun(client: BackendClientWrapper, serviceToken: string, ru
   // -- Resolve repo source ---------------------------------------------------
   //
   // The agent loop reads files through a `FileSource` and never branches on
-  // source kind past this boundary (issue #223). Resolve one here:
+  // source kind past this boundary:
   //   - github → shallow-clone with the user's OAuth token, LocalFsSource.
   //   - folder → open a run-scoped relay socket to the user's daemon and back
   //     it with a RemoteSocketSource; the files stay on their machine.
@@ -581,10 +566,9 @@ async function processRun(client: BackendClientWrapper, serviceToken: string, ru
       return;
     }
   } else if (run.repoSource.kind === 'folder') {
-    // Issue #223 — folder import. No clone, no server-side path. The user's
-    // daemon streams a filtered manifest and answers reads over the relay; the
-    // agent loop is otherwise identical. The socket is fenced to this claim's
-    // attemptId so a stale worker can't keep reading a user's files.
+    // Folder import: no clone or server-side path. The user's daemon streams a
+    // filtered manifest and answers reads over the relay; the socket is fenced
+    // to this claim's attemptId so a stale worker can't keep reading.
     repoRoot = run.repoSource.label?.trim() || 'your local folder';
     // Local mode reads folders directly, and this run has no recorded path.
     if (folderPathNotRecorded(run)) {
@@ -645,9 +629,8 @@ async function processRun(client: BackendClientWrapper, serviceToken: string, ru
       await source.close();
     };
   } else {
-    // A clonable remote: GitHub App or any other HTTPS host (issue #207). One
-    // branch for both, since the difference lives entirely in the credential
-    // Backend hands back, so nothing here asks which host it is.
+    // Clonable remote (GitHub App or any other HTTPS host); the credential
+    // returned by Backend encapsulates host differences.
     const target = cloneTargetFor(toRepoRef(run.repoSource));
     if (!target) {
       await fail(

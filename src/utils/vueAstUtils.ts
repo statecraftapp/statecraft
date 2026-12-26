@@ -32,7 +32,7 @@ import {
 } from './textRoles';
 
 // Banned globals + member patterns for Vue templates. Mirrors
-// `src/utils/astUtils.ts` and `scripts/validate-state.ts`. Templates can
+// `src/utils/astUtils.ts` and `scripts/stateValidatorCore.ts`. Templates can
 // reference these via mustache interpolations (`{{ window.localStorage }}`)
 // or directive expressions (`:title="document.cookie"`,
 // `@click="eval('alert(1)')"`), so we parse each embedded expression with
@@ -608,16 +608,10 @@ export const removeMarker = (code: string, markerName: string): string => {
 };
 
 /**
- * Mirrors `astUtils.moveElements`. Multi-element reorder via the marker
- * pattern: stamp every source + the target, then iteratively call moveElement
- * re-resolving ids from markers each pass (element-indexes shift after every
- * move). Iteration order matches the React side:
- *  - 'before' / 'inside': forward (top-down) so earliest source ends up first
- *  - 'after': reverse (bottom-up) so sources stack after target in original order
- *
- * Filters: dedupes; drops descendants of other selected sources; drops the
- * target if present in sources; returns null if the target is itself a
- * descendant of any source (would orphan the target).
+ * Mirrors `astUtils.moveElements`: stamps sources and target with markers, then
+ * iteratively calls `moveElement` (forward for `before`/`inside`, reverse for
+ * `after` so sources keep relative order). Dedupes, drops descendants of other
+ * sources and the target itself, and returns null if target is inside a source.
  */
 export const moveElements = (
     code: string,
@@ -877,13 +871,9 @@ const classifyVueProp = (p: AttributeNode | DirectiveNode, src: string): Snippet
 const vueSnippetOpeningCache = new Map<string, SnippetOpening | null>();
 
 /**
- * Parses a text-style snippet's root opening element. The Vue half of
- * `textRoles.SnippetParser`; `astUtils.parseSnippetOpening` is the other.
- *
- * `name` is the key the panel looks a prop up by, so `:size` and `size` both
- * read as `size` and `:class` reads as `class`. Keying by the raw spelling is
- * what made a declared style's `:size` invisible to every name-based consumer
- * while `applyTextStyle` wrote a second one beside it (issue #306).
+ * Parse a text-style snippet's root opening element (Vue counterpart to
+ * `astUtils.parseSnippetOpening`). Keys `name` by normalised prop name so
+ * `:size`/`size` both read `size` and `:class` reads `class`.
  */
 export const parseVueSnippetOpening = (snippet: string): SnippetOpening | null => {
     const cached = vueSnippetOpeningCache.get(snippet);
@@ -1795,20 +1785,11 @@ function boundLiteralValue(
     return null;
 }
 
-// Display name for a prop: the key the Properties panel looks a prop up by.
-//
-// A `v-bind` with a static argument is Vue's spelling of a component prop, so
-// it keys by the camelCased argument: `:size` and `size` both land on `size`,
-// which is the name the design system's schema declares and the name the panel
-// searches for. `:my-prop` keys as `myProp`, matching how Vue itself resolves a
-// kebab-cased binding against a camelCased prop declaration. Which syntax the
-// author used is still recorded: `getElementInfo` reports it as `bound`, and
-// `updateElementProp` writes back into the same slot.
-//
-// Everything else keeps its raw name. `@click`, `v-if`, `v-for`, `v-model` and
-// `v-bind="attrs"` are not design-system props, and the raw spelling is the
-// only meaningful label for them. Plain HTML attributes use their attribute
-// name verbatim.
+// Display name for a prop (the key the Properties panel looks up).
+// Static `v-bind` arguments key by camelCased name (`:size` and `size` → `size`,
+// `:my-prop` → `myProp`); `getElementInfo` still records `bound` so writes
+// target the original syntax. Directives (`@click`, `v-if`, `v-bind="attrs"`)
+// and plain HTML attributes keep their raw names.
 function propDisplayName(p: AttributeNode | { type: number; name: string; rawName?: string }): string {
     const arg = bindArgName(p);
     if (arg !== null) return kebabToCamel(arg);
@@ -2118,22 +2099,10 @@ export const updateElementProp = (
 };
 
 // --- Inline-style read / write -----------------------------------------
-//
-// Vue idiom for editable inline styles is the `:style="{ ... }"` directive
-// whose body is a JS object literal. Same shape as React's `style={{...}}`,
-// so the Properties panel's CSS editors can be reused unchanged once these
-// two functions plug in.
-//
-// Static `style="color: red"` (a CSS string) is edited in place, through
-// `cssDeclarations.ts`. A template routinely carries one, since it is the
-// shortest thing to write and what most agents emit, and treating it as
-// unreadable greyed the whole CSS panel out on the most ordinary element
-// there is. Declarations are keyed camelCase on the way out so the panel's
-// rows, which are keyed off `cssProperties.ts`, consume both forms unchanged.
-//
-// An element carrying both forms stays unreadable: Vue merges them at
-// runtime, so editing one while the other silently overrides it would be
-// misleading.
+// Supports both `:style="{ ... }"` object literals and static `style="..."`
+// CSS strings (via `cssDeclarations.ts`), emitting camelCase keys so the
+// Properties panel consumes both identically. Elements carrying both forms
+// stay unreadable since Vue merges them at runtime.
 
 function findStyleDirective(el: ElementNode): DirectiveNode | null {
     for (const p of el.props) {
@@ -2154,18 +2123,10 @@ function findStaticStyleAttr(el: ElementNode): AttributeNode | null {
 }
 
 /**
- * Mirrors `astUtils.getStyleObjectEntries`. Returns an element's declared
- * inline styles as `{styleKey: rawValueSource}`, from either a
- * `:style="{ ... }"` directive or a static `style="..."` string.
- *
- * Returns `null` when there is nothing safely editable: a `:style` body that
- * isn't a literal object (Identifier, ArrayExpression, spread, computed key),
- * or both a `:style` and a `style` on the same element. Returns `{}` when the
- * element has neither (the panel creates one on first edit).
- *
- * Values are raw source either way: `'red'` from an object body, bare `red`
- * from a CSS string. Both flow through `unquoteStyleValueSource`, which leaves
- * unquoted input alone, so the panel's rows read them identically.
+ * Mirrors `astUtils.getStyleObjectEntries`: returns inline styles as
+ * `{styleKey: rawValueSource}` from `:style="{ ... }"` or static `style="..."`.
+ * Returns `null` when non-literal or when both forms coexist on the element;
+ * returns `{}` when neither is present.
  */
 export const getStyleObjectEntries = (
     code: string,
@@ -2755,17 +2716,9 @@ export const validateVueTemplate = (stateId: string, source: string): boolean =>
 
 
 /**
- * Replace an element's static `class` attribute — the Vue counterpart of
- * `updateElementClassName` in astUtils.
- *
- * Refuses (returns null) when the element's class is a binding (`:class` or
- * `v-bind:class`) whose value is computed at runtime: there is nothing static
- * to rewrite, and overwriting it with a literal would drop the logic. Mirrors
- * how `getStyleObjectEntries` already treats a non-literal `:style`.
- *
- * The refusal reads the `bound` flag rather than probing for particular
- * spellings, so `v-bind:class` and any other form that resolves to the same
- * prop are covered by one check.
+ * Replace an element's static `class` attribute (Vue counterpart to
+ * `astUtils.updateElementClassName`). Returns null when `bound` is set
+ * (`:class` / `v-bind:class`) so runtime-computed class logic isn't overwritten.
  */
 export const updateElementClassName = (
     code: string,

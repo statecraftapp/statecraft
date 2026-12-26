@@ -1,20 +1,13 @@
 /**
  * Typed message protocol for the editor ↔ canvas bridge.
  *
- * This module is imported by both bundles (editor and canvas, on separate
- * origins) and must therefore stay free of any
- * Babel / Backend / React imports. Pure types and small primitives only.
+ * Imported by both editor and canvas bundles (separate origins), so this module
+ * must stay free of Babel / Backend / React runtime imports.
  *
- * Lifecycle:
- *   1. Editor renders the cross-origin canvas iframe (`<CanvasIframe />`).
- *   2. Canvas boots, posts `sc:canvas-ready` to its parent window.
- *   3. Editor receives the ready signal, creates five MessageChannels, and
- *      transfers one half of each to the canvas via `sc:init`, including the
- *      project id. From that point on, all communication flows through the
- *      five ports, and `window.postMessage` is no longer used.
- *
- * Naming: `Inbound` / `Outbound` is relative to the canvas side
- * (canvas-inbound = parent-outbound, canvas-outbound = parent-inbound).
+ * Handshake: canvas posts `sc:canvas-ready` to `window.parent`; editor replies
+ * with `sc:init` carrying five transferred MessagePorts and `projectId`, after
+ * which `window.postMessage` is no longer used. `Inbound`/`Outbound` are
+ * relative to the canvas side.
  */
 
 // Type-only imports, erased at compile time, so this module stays free of any
@@ -128,14 +121,10 @@ export interface SelectionChangedMessage {
    */
   activeSnapshotId: string | null
   /**
-   * True while the editor is viewing against a design-system preview (issue
-   * #164, decision 6). The canvas cannot derive this the way it derives snapshot
-   * read-only from `activeSnapshotId`, because the preview override is
-   * editor-side session state that reaches the canvas no other way.
-   *
-   * Without it the canvas would still show the palette, action bar and code
-   * editor while the editor's `ProjectContext.isReadOnly` silently refused
-   * every write, leaving a surface that looks editable but is not.
+   * True while the editor is viewing a design-system preview. Carried here
+   * because the preview override is editor-side session state, so the canvas
+   * can hide editing chrome that `ProjectContext.isReadOnly` would otherwise
+   * silently reject.
    */
   isPreviewing?: boolean
 }
@@ -160,19 +149,9 @@ export type SelectionPortMessage =
 
 // ---------------------------------------------------------------------------
 // presencePort — bidirectional.
-//
-// parent → canvas: peer roster + per-peer presence data (cursor positions,
-// selection, etc.), sourced from the editor's Backend presence subscription.
-// Canvas renders CanvasCursorsOverlay + PeerSelectionOverlay from this.
-//
-// canvas → parent: cursor-update messages, so the parent's `usePresence`
-// heartbeat (which lives in the editor for auth reasons) can include the
-// canvas-tracked cursor position. The canvas owns pointermove because the
-// iframe is where pointer events actually fire.
-//
-// Schema mirrors the editor's `Peer` / `PresenceData` interfaces verbatim;
-// the canvas reconstructs `Peer[]` from the message and feeds the same
-// overlay components without any shape adapter.
+// parent → canvas: peer roster + presence data (mirrors `Peer` / `PresenceData`).
+// canvas → parent: cursor updates for the editor's authenticated `usePresence`
+// heartbeat (pointer events fire inside the canvas iframe).
 // ---------------------------------------------------------------------------
 
 export interface PresenceDataPayload {
@@ -464,25 +443,12 @@ export interface RequestImageUploadCommand {
 }
 
 /**
- * Parent → canvas. Read style facts out of a state frame's own document.
- *
- * The Properties inspector runs editor-side, but every rendered element lives
- * inside a state frame's cross-origin iframe, so the editor cannot call
- * `getComputedStyle` on the selected element, and the frame's stylesheet is
- * opaque to it (`sheet.cssRules` throws `SecurityError` on a cross-origin
- * `<link>`). Both questions have to be asked inside the frame.
- *
- * Two questions ride one message because they are answered from the same place
- * in the same style flush:
- *
- * - `properties`: computed values for the selected element, so the inspector
- *   can show what the element really looks like (a design-system component's
- *   internal padding, or a value that came from a stylesheet rather than an
- *   inline style) instead of an empty field.
- * - `probeClasses`: what a class resolves to in this frame, measured by mounting
- *   a throwaway element and reading it back. The measurement is independent of
- *   where the CSS came from, so it works the same whether the CSS was built by
- *   Tailwind v3, v4, or a runtime JIT.
+ * Parent → canvas. Queries style facts inside a state frame's cross-origin
+ * document (where `getComputedStyle` and `sheet.cssRules` are inaccessible to
+ * the editor):
+ * - `properties`: computed values for `elementId`.
+ * - `probeClasses`: computed values resolved by mounting throwaway elements
+ *   with those classes inside the frame (works for Tailwind v3/v4/JIT).
  */
 export interface RequestFrameStyleCommand {
   kind: 'request-frame-style'
@@ -541,21 +507,10 @@ export interface ImageUploadResultCommand {
 }
 
 /**
- * Canvas → parent. The user wrote a comment on an element in a frame.
- *
- * Every other canvas write goes straight into the bridged Y.Doc, but a comment
- * carries an identity: an author name and a `createdBy` user id. The canvas
- * iframe is cross-origin with no Backend auth, so it has neither. It used to
- * write the comment itself and stamp `author: 'Anonymous'`, so every comment
- * made on the canvas (i.e. every comment) was unattributed and fired no
- * notification.
- *
- * So identity-bearing writes cross the boundary instead. The canvas ships the
- * comment's content up, and the editor, where `currentUser` and the Backend
- * mutation live, runs its own `addComment`, which stamps the author, resolves
- * the snapshot scope, writes the Y.Doc and fires `comments.notifyComment`. The
- * write flows back down the doc port like any other, so the canvas needs no
- * reply. Same shape as `request-image-upload`, and for the same reason.
+ * Canvas → parent. Comments require author identity and Backend notifications,
+ * which the unauthenticated cross-origin canvas lacks, so the canvas forwards
+ * the content here. The editor stamps the author, writes the Y.Doc (which
+ * replicates back down `docPort`), and triggers notifications.
  */
 export interface RequestAddCommentCommand {
   kind: 'request-add-comment'
@@ -592,8 +547,8 @@ export interface BootCompleteCommand {
   kind: 'boot-complete'
 }
 
-// Undo/redo is unified on the editor's authoritative UndoManager (issue #93).
-// The canvas has no undo stack of its own; its controls proxy to the parent.
+// Undo/redo is unified on the editor's authoritative UndoManager; the canvas
+// has no undo stack of its own and proxies controls to the parent.
 
 /** Canvas → parent: drive the editor's UndoManager. */
 export interface UndoCommand {

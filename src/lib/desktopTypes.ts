@@ -1,7 +1,6 @@
-// Wire types for the native daemon commands the editor calls through
-// `desktopBridge.ts` (issue #221 Phase 2). These mirror the tray app's
-// `daemon/tray/src/api.ts`, which in turn mirror the Rust
-// `#[serde(rename_all = "camelCase")]` structs. Keep the three in sync.
+// Wire types for the native daemon commands called through `desktopBridge.ts`.
+// Keep these in sync with the Rust `#[serde(rename_all = "camelCase")]`
+// structs in `daemon/tray/src-tauri/src/`.
 
 import type { LastBuildLike } from '../../backend/lib/buildFailure'
 

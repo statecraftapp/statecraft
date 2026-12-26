@@ -7,11 +7,10 @@ export interface ParseError {
     at: number;
     /**
      * `parse` = Babel / @vue/compiler-dom syntax failure. `banned-identifier`
-     * = the AST walker found a security-policy violation (`window`,
-     * `fetch`, `document.cookie`, and so on; see `BANNED_GLOBALS` in
-     * `scripts/validate-state.ts`). The canvas's IframeStateFrame
-     * gates rendering on the latter so banned code never reaches
-     * react-live / vue eval.
+     * = the AST walker found a disallowed browser global (`window`, `fetch`,
+     * `document.cookie`, and so on; see `BANNED_GLOBALS` in
+     * `scripts/stateValidatorCore.ts`). `IframeStateFrame` gates rendering on
+     * the latter so disallowed code is replaced with a placeholder.
      */
     kind: ParseErrorKind;
     /** For `banned-identifier`: the identifier or member-access pattern. */
@@ -68,8 +67,8 @@ export const setBannedIdentifierError = (
 ): void => {
     errors.set(stateId, {
         message:
-            `\`${identifier}\` is not allowed in state code (security policy — it can read auth tokens or exfiltrate via the network). ` +
-            `Use component props / local state instead.`,
+            `\`${identifier}\` is not allowed in state code (states must be pure views without browser globals or network access). ` +
+            `Use component props or local state instead.`,
         line,
         column,
         at: Date.now(),

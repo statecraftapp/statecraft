@@ -1,20 +1,7 @@
-// Shared substance of the outbound run lifecycle (issue #219). `proposalRuns.ts`
-// and `exportRuns.ts` are two copies of the same state machine (two kinds of
-// `runs` row) that differ only by status union and a handful of output fields.
-// Backend codegen requires each query/mutation/action to stay its own registered
-// export with a static `args` validator, and Backend's typed DB ops (`db.get`/`insert`/`patch`/
-// `query(table).withIndex`) do not survive being made generic over the run-table
-// literal without `as any`, so the thin registration, arg-validator and
-// DB-access shells stay per-module. The security-critical logic riding on top of
-// those shells does not have to be duplicated: the attempt-fencing throw, the
-// terminal + `cancel_requested` transition guard, the GitHub-install gate, the
-// project→DS resolution, and the prompt-drain computation. Those live here,
-// concrete-typed with no generics and no casts, and both modules call in.
-//
-// The least-privilege token mint used to live here too; issue #207 moved it to
-// `lib/gitCredential.ts`, where it became one arm of a two-provider resolver.
-//
-// See `ARCHITECTURE.md` + export.md + agent-security.md.
+// Shared lifecycle helpers for `proposalRuns.ts` and `exportRuns.ts` (attempt
+// fencing, status transition guards, GitHub install gate, project→DS
+// resolution, and prompt drain). Endpoint registration, arg validators, and
+// typed DB writes stay per-module for codegen. See `ARCHITECTURE.md`.
 
 import type { MutationCtx, QueryCtx } from '../_generated/server';
 import type { Doc, Id } from '../_generated/dataModel';
@@ -25,16 +12,12 @@ import { parseOwnerRepo } from './repoPath';
 import { bundleUrlsForWorker } from './bundlePeers';
 import { assertGitRepoSource, findGithubTokenConnection, findServerInstallationForOwner } from './gitCredential';
 
-// `owner/name`, GitHub's strict two-segment form. The implementation moved to
-// the dependency-free `lib/repoPath.ts` (issue #207) so the journey-worker can
-// import the same parser instead of keeping its own copy; re-exported here
-// because half the codebase already imports it from this module.
+// Re-exported from `lib/repoPath.ts` for existing callers.
 export { parseOwnerRepo, parseRepoPath, githubOwnerOf } from './repoPath';
 
-// Attempt fencing for the outbound families. A refinement re-dispatch bumps the
-// attemptId, so a stale worker still mid-generation on the prior attempt is
-// rejected on its next fenced write and bows out. Preserves the exact
-// `[stale_attempt] …` message the worker's `isStaleAttemptError` matches.
+// Attempt fencing for outbound runs. A refinement re-dispatch bumps attemptId
+// so a stale worker bows out on its next fenced write. Preserves the
+// `[stale_attempt] …` message matched by `isStaleAttemptError`.
 export function ensureOutboundAttemptId(
   row: { attemptId?: string },
   expectedAttemptId: string,
@@ -49,12 +32,9 @@ export function ensureOutboundAttemptId(
   );
 }
 
-// The terminal + `cancel_requested` transition guard, extracted verbatim from
-// both `update` handlers (issue #219 explicitly calls this out). No-op when the
-// patch does not move status. A cancel that lands mid-run flips the row to
-// `cancel_requested`; the next bare phase update trips the second branch, which
-// the worker classifies via `isCancelStateError` (hint `cancel-state-transition`)
-// to finalize a clean cancelled state, so do not reword that hint.
+// Terminal and `cancel_requested` transition guard. A mid-run cancel flips the
+// row to `cancel_requested`; the next phase update trips the second branch,
+// which the worker matches via `cancel-state-transition` (`isCancelStateError`).
 export function assertStatusTransition(
   currentStatus: string,
   nextStatus: string | undefined,
@@ -154,14 +134,9 @@ export async function assertGithubInstall(
 
 /**
  * Validate a caller-supplied outbound `repoSource` and return the normalized
- * object to store (issue #207). The one create-time gate for both outbound
- * families and both arms.
- *
- * A GitHub run that writes needs GitHub access before it is queued: publishing
- * an issue or opening a PR needs a token. A GitHub run that only reads the repo
- * does not, because a public repository clones with no token. The `git` arm's
- * gate lives in `assertGitRepoSource`, which checks the host is safe and the
- * credential exists.
+ * object to store. Writing GitHub runs require access at create time; read-only
+ * GitHub runs can clone public repos without a token. Generic `git` runs are
+ * validated by `assertGitRepoSource`.
  */
 export async function resolveOutboundRepoSource(
   ctx: MutationCtx,
@@ -192,11 +167,8 @@ export async function resolveOutboundRepoSource(
   const ref = input.ref?.trim() || undefined;
   if (input.kind === 'git') {
     const resolved = await assertGitRepoSource(ctx, userId, input, opts.resource);
-    // We can clone from any host over plain git, but writing back needs that
-    // host's REST API, and there is no generic one. GitLab has an
-    // implementation; Gitea and Bitbucket do not yet. Refuse at create time
-    // rather than letting a run clone, read the design, spend an agent loop and
-    // only then discover it has nowhere to put the result.
+    // Only GitHub and GitLab have REST write integrations (opening MRs/PRs);
+    // refuse unsupported hosts at create time instead of failing after generation.
     if (opts.writes && resolved.gitProvider !== 'gitlab') {
       throwAppError('PRECONDITION', {
         resource: opts.resource,

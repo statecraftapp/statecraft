@@ -13,66 +13,13 @@
 // layout. Bump it when you add such a dependency; leave it alone for
 // prose-only edits.
 
-// Keep this bump-checked against `daemon/Cargo.toml`'s `workspace.package.version`.
-// Only bump this when the prompt starts describing binary behavior not
-// available in older versions (e.g. a new CLI subcommand).
+// Keep this <= `daemon/Cargo.toml`'s `workspace.package.version`. Bump only
+// when the docs below require CLI commands or file-layout behaviour absent in
+// older binaries.
 //
-// 1.13.2: `statecraft live build` subcommand (the manual-rebuild trigger
-// described in the CLI section below).
-// 2.2.2: the canvas-drafts recipe now says "just drop a canvas/<name>.jsx"
-//   and the daemon mints the _order.json entry. That bare-.jsx-mint behavior
-//   (serializer apply_canvas_element_code_from_disk None-branch) first shipped
-//   in 2.2.2; older binaries would silently ignore a draft that isn't already
-//   listed in _order.json, so gate the new prose to 2.2.2+.
-// 2.2.5: the daemon now auto-positions a freshly-minted draft (clear of the
-//   frames + existing drafts) instead of dropping it at (0,0), and a draft with
-//   no width/height renders at the project frame size rather than a tiny
-//   default (serializer next_canvas_draft_position). Binaries ≤2.2.4 still drop
-//   at (0,0), so the "you don't need to set x/y" prose is gated to 2.2.5+.
-//   This ships in the next tray release, so keep it equal to that release's
-//   version (2.2.4 is already tagged; the auto-placement code is not in it).
-// 2.2.13: frame unification removed the separate `canvas/` folder. Drafts are
-//   now just unwired states in `states/`; the daemon no longer writes or reads
-//   `canvas/` / `canvas/_order.json` (serializer canvas machinery removed). The
-//   new prose describes this one-folder layout, so gate it to the release that
-//   ships the removal. It has to equal the tray release tag; if you cut a
-//   different version, set this to match it.
-// 3.4.0: component editing (issue #164). The prose below now describes
-//   `statecraft component list|edit|revert`, `design-system preview status`,
-//   `publish --clear-pending-edits`, and the `_component.json` file inside a
-//   component project's folder, none of which exist in a 3.3.0 binary. It also
-//   retires the claim that reworking a component "can't be satisfied", so the
-//   gate matters more than usual here: an older binary told the agent the
-//   feature is impossible, and serving it the new text would have it reach for
-//   verbs its own binary doesn't have. Older binaries keep the embedded
-//   fallback, which still says "can't". This has to equal the tray release tag
-//   that ships those verbs.
-// 3.6.0: issue #247 renamed the top-level `import` verb to `live register` and
-//   added `design-system import` (the brownfield DS-import agent, previously
-//   editor-only). The prose below teaches both names, and an older binary has
-//   neither: `live register` isn't a verb it knows, and `design-system import`
-//   would send it looking for a subcommand that doesn't exist. The old spelling
-//   survives as a hidden alias forever, so nothing an agent already learned
-//   stops working; this gate only decides who is taught the new names. Older
-//   binaries keep the embedded fallback, which still says `statecraft import`.
-//   This has to equal the tray release tag that ships the rename. The workspace
-//   version is still 3.5.0 as of this commit, so cut the next release as 3.6.0
-//   (or change this line to match whatever it is cut as).
-// 3.7.1: the CLI section below teaches `statecraft project check`, which does
-//   not exist before 3.7.1. An older binary that took this doc would hand a
-//   coding agent a subcommand it cannot run, and the embedded fallback it
-//   keeps instead simply doesn't mention the verb — the same trade as above.
-// 3.7.2: the state-source rules promise that `_status.md` reports a
-//   `<script setup>` / `<style>` block in a Vue state, the design-systems
-//   section promises the `scope_empty` warning, and the CLI section teaches
-//   `journey import --folder`. All three first shipped in tray 3.7.2.
-// 3.0.0: the CLI section teaches the reworked commands: `design-system add`,
-//   `rebuild`, `status`, `stop-building`, `list --this-computer`,
-//   `import accept`, `project errors`, `--state` by name,
-//   `journey survey --pick` and `--folder`, `--agent`, and `export` of a
-//   component project. Older binaries know some of these by their old names
-//   (`live register`, `live build`, `project status` and others), which
-//   still work.
+// 3.0.0: requires the v3 CLI command set (`design-system add|rebuild|status|
+// stop-building`, `import accept`, `project errors`, `journey survey --pick`,
+// `--agent`, component-project `export`).
 export const MIN_BINARY_VERSION = "3.0.0";
 
 export const GENERATED_HEADER =

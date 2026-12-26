@@ -1,45 +1,12 @@
-// The git smart-HTTP ref advertisement, parsed (issue #207).
+// Dependency-free git smart-HTTP ref advertisement parser and fetcher
+// (kept free of backend/ and Node builtins so guard scripts can import it directly).
 //
-// Deliberately dependency-free: no backend/, no node builtins, and its one import
-// (`repoCredential.ts`) is dependency-free too. That matches `repoPath.ts` and
-// `ssrfGuard.ts`, so it stays assertable from `scripts/check-repo-guards.ts` and
-// importable from anywhere.
-//
-// Why the git protocol rather than each host's REST API. Listing a repo's branches
-// has three requirements at once: it has to work on GitHub, GitLab and
-// Gitea/Bitbucket/self-hosted; it has to work for a credential narrow enough to only
-// clone; and it has to work with no credential at all, because both import forms
-// accept a public repo with nothing connected.
-//
-// `GET /{repoPath}.git/info/refs?service=git-upload-pack` satisfies all three. It is
-// the endpoint `git clone` itself opens with, so anything that can be cloned can be
-// listed. A fine-grained GitLab PAT scoped `Code: Download`, the narrowest credential
-// we recommend, cannot call `/api/v4` at all, so a REST-backed picker would fail for
-// the best-scoped token.
-//
-// Two protocol versions, and v2 is the one that matters. `fetchRefs` negotiates: v2
-// if the host speaks it, the v0 advertisement otherwise. v0 cannot filter, so asking a
-// GitLab project for its branches streams one ref per environment and one per merge
-// request first, and on a busy project those alone exceed any sane read bound before
-// the first `refs/heads/` arrives. v2's `ls-refs` takes `ref-prefix`. See
-// `fetchRefs`.
-//
-// Both wire formats are `gitprotocol-common` pkt-lines: four hex digits of
-// length, counting the four themselves and counting bytes (see `pktLength`),
-// then that many bytes of payload. `0000` flushes, `0001` delimits.
-//
-//   001e# service=git-upload-pack\n
-//   0000
-//   004895dcfa…31 refs/heads/maint\0multi_ack symref=HEAD:refs/heads/main\n
-//   003fd049f6…55 refs/heads/master\n
-//   003c2cb58b…15 refs/tags/v1.0\n
-//   003fa3c2e2…4c refs/tags/v1.0^{}\n
-//   0000
-//
-// On v0 the capabilities appear on the first ref line only, after a NUL; on v2 they
-// are a `symref-target:` attribute on the HEAD line. Either way that is the protocol's
-// only statement of the default branch, which is why HEAD is asked for at all:
-// guessing `main` is wrong on every repo predating it.
+// Uses `GET /{repoPath}.git/info/refs?service=git-upload-pack` rather than host REST APIs
+// so branch listing works across GitHub, GitLab, and self-hosted hosts, anonymously on
+// public repos, and with clone-only credentials (e.g. GitLab `Code: Download` PATs).
+// Negotiates git protocol v2 (`ls-refs` with `ref-prefix` filtering) and falls back to v0.
+// Both wire formats use 4-hex-digit byte-length pkt-lines (`0000` flush, `0001` delim);
+// HEAD's symref capability/attribute is the only reliable source of the default branch.
 
 import { userinfoUserFor, type CredentialScheme } from './repoCredential';
 import { gitHostBaseUrl } from './ssrfGuard';
@@ -92,21 +59,9 @@ function capped(
   };
 }
 
-// -----------------------------------------------------------------------------
-// Everything below walks bytes rather than a decoded string, and it has to.
-//
-// A pkt-line's length header counts bytes. Ref names are UTF-8 and git does not
-// require them to be ASCII; gitlab-org/gitlab has branch names that are not. Walking a
-// JS string means UTF-16 code units, so the first multi-byte character makes the
-// declared length longer than the number of characters it spans, every subsequent
-// packet offset is off by the difference, and the walk lands mid-packet and stops.
-//
-// Measured before this was fixed: that repo's 2.9 MB response parsed 654 KB of it and
-// returned 400 branches and zero tags, having died on a branch called
-// `.../docs-sast-rules-to-cwe` whose neighbours contained non-ASCII. Nothing errored.
-//
-// So read `arrayBuffer()`, index bytes, and decode each payload individually.
-// -----------------------------------------------------------------------------
+// Walk raw UTF-8 bytes (`Uint8Array`) rather than decoded JS strings: pkt-line length
+// headers count bytes, so multi-byte UTF-8 ref names desync UTF-16 string offsets.
+// Decode each packet payload individually after slicing by byte offset.
 
 const decoder = new TextDecoder();
 
@@ -218,15 +173,9 @@ export type RefFetchResult =
   | { ok: false; error: RefFetchError; status?: number };
 
 /**
- * A ref advertisement is text and should be small. This bound exists so a
- * pathological repo cannot make an action hold tens of megabytes.
- *
- * On protocol v0 this bound can cost every branch with no error, which is why
- * `fetchRefs` prefers v2. Refs are advertised in sorted order, and GitLab puts
- * `refs/environments/*` and `refs/merge-requests/*` in that stream: measured on
- * `gitlab-org/gitlab-runner`, the advertisement blows past 1 MB of environment
- * refs before reaching the first `refs/heads/`. Truncating there parses cleanly
- * to zero branches, reporting a busy project as an empty one.
+ * Upper bound on ref advertisement response size. On protocol v0, busy repos with
+ * many non-branch refs (`refs/environments/*`, `refs/merge-requests/*`) can hit this
+ * cap before `refs/heads/` arrives, which is why `fetchRefs` prefers v2 `ls-refs`.
  */
 const MAX_BODY_BYTES = 4 * 1024 * 1024;
 
@@ -315,24 +264,10 @@ export async function fetchRefAdvertisement(
   return { ok: true, body };
 }
 
-// -----------------------------------------------------------------------------
-// Protocol v2, and why the extra round trip is worth it.
-//
-// Under v2 the same GET returns capabilities and no refs; the refs move to an
-// `ls-refs` command POSTed to `<repo>.git/git-upload-pack`. That reads like a
-// reason to avoid v2, and the first version of this file did avoid it.
-//
-// It is in fact the reason to prefer it, because `ls-refs` takes `ref-prefix`
-// arguments. v0 has no filter at all: the server streams every ref it has and
-// the client sorts it out, so asking a GitLab project for its branches means
-// being sent one ref per environment and one per merge request first. v2 asks
-// for `refs/heads/` and `refs/tags/` and is sent exactly those.
-//
-// The negotiation is one GET with the header. A v2 server answers "version 2"
-// and gets a filtered POST; anything else has already handed us the v0
-// advertisement in that same response, and we parse it. No wasted round trip on
-// either path.
-// -----------------------------------------------------------------------------
+// Protocol v2: the initial GET with `git-protocol: version=2` returns capabilities
+// (or a full v0 advertisement if the server does not speak v2). When v2 is supported,
+// a follow-up `ls-refs` POST filters by `ref-prefix` (`refs/heads/`, `refs/tags/`),
+// avoiding streaming thousands of environment/MR refs on busy hosts.
 
 /** Encode one pkt-line. Length counts its own four hex digits. */
 function pkt(payload: string): string {
@@ -347,15 +282,9 @@ export function speaksV2(input: string | Uint8Array): boolean {
   // The head of a v2 response is pure ASCII, so decoding a prefix is safe here
   // in a way that decoding the whole body would not be.
   const body = typeof input === 'string' ? input : decoder.decode(toBytes(input).subarray(0, 256));
-  // `version 2` arrives as its own pkt-line before the capability list, and
-  // GitHub/GitLab both still emit the `# service=` banner and a flush ahead of
-  // it, so the real head of a v2 response is
-  // `001e# service=git-upload-pack\n0000000eversion 2\n`. Hence looking at the
-  // head of the body rather than at byte 4.
-  //
-  // The pkt length is four hex digits rather than four decimal ones. Matching
-  // `\d{4}` here failed on `000e` and sent every host down the v0 path. That is
-  // the fallback, so it looked like it worked and simply returned no branches.
+  // `version 2\n` follows an optional `# service=` banner and flush pkt
+  // (e.g. `001e# service=git-upload-pack\n0000000eversion 2\n`); pkt-line lengths
+  // are 4 hex digits (`[0-9a-f]{4}`), not decimal.
   return /(?:^|\n|[0-9a-f]{4})version 2\n/.test(body.slice(0, 256));
 }
 

@@ -1,21 +1,7 @@
-// The collaborative-doc update log: `yjsUpdates` (metadata) + `yjsUpdateBodies`
-// (the bytes). Every insert, byte-read and delete goes through this module.
-//
-// Why the split (issue #266): `listIdsForProject` returns metadata but its
-// handler `.collect()`s whole documents, and Backend charges bytes read rather
-// than bytes returned. With the blob inline, listing a project's update ids read
-// its entire history, so a heavily-edited project crossed the 16 MB
-// per-execution cap and became unopenable in the editor, unsyncable by the
-// daemon, and undeletable. Ten separate call sites did that same unbounded
-// `.collect()`; moving the bytes off the row fixes all of them at once, and
-// fixes already-installed daemon binaries the moment it deploys.
-//
-// Why one module: the previous side-table split (`designSystemBodies`) drifted
-// because a second hand-rolled copy of the write path forgot a table. A site
-// that writes the metadata row but not the body would serve empty updates with
-// no error, far from the cause. `scripts/check-yjs-log-guard.ts` enforces that
-// nothing outside this file touches either table
-// directly, which is the only defence that catches a site added later.
+// Collaborative-doc update log: `yjsUpdates` (metadata) + `yjsUpdateBodies`
+// (update blobs). Storing bytes in a separate table keeps metadata scans fast
+// without loading blobs. All reads, writes, and deletes go through this module
+// (enforced by `scripts/check-yjs-log-guard.ts`).
 
 import * as Y from 'yjs';
 import type { MutationCtx, QueryCtx } from '../_generated/server';
@@ -291,29 +277,15 @@ export async function deleteYjsRow(
 }
 
 /**
- * Bodies read per sweep pass. A body is <= ~1 MB and must be read to be
- * deleted (Backend has no id-only scan), so a pass reads at most ~8 MB, well
- * under the 16 MB cap this whole change exists to respect. Matches the chunk
- * size every other yjs byte path already uses (`src/collab/chunk.ts`,
- * `daemon/core/src/backend_client.rs`).
+ * Bodies deleted per background sweep pass. Matches the chunk size used by
+ * `src/collab/chunk.ts` and `daemon/core/src/backend_client.rs`.
  */
 export const YJS_SWEEP_BATCH = 8;
 
 /**
- * Drop a project's whole log as clients see it, immediately.
- *
- * Only the metadata rows are deleted here. That is enough to make the log gone
- * for every reader, since `listIdsForProject`, the run wrappers and Play all
- * list metadata and fetch bytes by id, and it is affordable inline because
- * metadata rows are ~150 bytes. The bodies are left behind as orphans for
- * `sweepOrphanBodies` to collect in the background.
- *
- * Splitting it this way lets a large log be reset at all. Deleting the bodies
- * inline would need to read every one of them, which is the 16 MB failure that
- * made a too-big-to-open project also too big to delete or rebase. It also keeps
- * `rebaseFramework`'s semantics intact: the old log is invisible the instant the
- * mutation commits, so a client reloading afterwards applies the fresh seed
- * alone rather than merging the content the rebase was undoing.
+ * Drop a project's update metadata immediately so the log is empty to all
+ * readers (`listIdsForProject`, run wrappers, Play, and `rebaseFramework`).
+ * The orphaned body blobs are reclaimed asynchronously by `sweepOrphanBodies`.
  */
 export async function deleteYjsMetasForProject(
   ctx: MutationCtx,

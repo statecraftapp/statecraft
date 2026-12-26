@@ -1,31 +1,9 @@
-//! Monorepo workspace-graph parsing, used only for preflight diagnostics.
+//! Monorepo workspace-graph parsing for preflight diagnostics.
 //!
-//! When a user points `statecraft live register` at a package that lives inside a
-//! pnpm/yarn/npm monorepo, the Vite build frequently fails because a sibling
-//! workspace package hasn't been built rather than because the importer is
-//! wrong. For example, `@plane/ui` re-exports from `@plane/propel`, whose
-//! `packages/propel/dist/` is empty until someone runs the workspace's
-//! build script. Rollup's resulting "failed to resolve" is opaque.
-//!
-//! This module answers one focused question before we spawn Vite: given the
-//! component files we're about to bundle, which workspace siblings do they
-//! import from, and which of those aren't built yet?
-//!
-//! The helpers are intentionally shallow:
-//!   - `find_workspace_root` walks up from the scan path, reading
-//!     `pnpm-workspace.yaml` or `package.json#workspaces`.
-//!   - We expand the declared workspace globs against the filesystem and
-//!     materialise each member's name + declared entry (`main` /
-//!     `module` / `exports["."].import`).
-//!   - `missing_sibling_builds` scans each component file's top-of-file
-//!     imports for `@scope/name` references that match a member, and
-//!     checks that member's entry file exists on disk.
-//!
-//! Scope: direct imports only. Transitive graphs aren't walked. If a
-//! first-order sibling is built, we assume its own transitive setup is
-//! the maintainer's problem. Regex-free import scanning keeps the
-//! runtime cost proportional to component count, which is fine for the
-//! few-hundred-file case.
+//! Walks up to `pnpm-workspace.yaml` or `package.json#workspaces`, expands
+//! member globs, and resolves each member's entry (`exports` / `module` / `main`)
+//! so preflight checks can detect unbuilt sibling packages before invoking Vite.
+//! Scope is direct imports only (transitive graphs are not walked).
 
 use std::collections::BTreeMap;
 use std::fs;

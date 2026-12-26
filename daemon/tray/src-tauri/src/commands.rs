@@ -40,21 +40,13 @@ pub async fn get_status(state: State<'_, Arc<AppState>>) -> Result<StatusSnapsho
     Ok(state.snapshot().await)
 }
 
-/// Probe the editor's reachability and, if it's up, return its URL for
-/// the splash bundle to navigate to. Invoked by the local splash on first paint
-/// (issue #221): the window starts on the bundled splash, calls this, and
-/// either navigates itself to the returned URL (the splash bundle unloads) or
-/// gets `Err("offline")` back so it can show the offline shell + a Retry
-/// button. The daemon keeps syncing regardless; this only governs what the
-/// `main` window renders.
+/// Probe the editor's reachability and return its URL for the splash page to
+/// navigate via `window.location`, or `Err("offline")` to show the offline
+/// shell.
 ///
-/// We hand the URL back for the frontend to navigate via `window.location`
-/// rather than driving `WebviewWindow::navigate()` from inside this invoke
-/// handler: navigating the same webview that is mid-IPC-call, on a cold first
-/// launch, was leaving the window blank until a relaunch. A plain top-level
-/// navigation from the splash page is the ordinary browser path, and the nav
-/// guard already allows the editor origin. The dev/prod `DEFAULT_SITE_URL`
-/// feature flag stays authoritative (the frontend never hardcodes the origin).
+/// Returning the URL rather than calling `WebviewWindow::navigate()` from
+/// inside this invoke handler avoids leaving the window blank on a cold launch
+/// while keeping `DEFAULT_SITE_URL` authoritative in Rust.
 #[tauri::command]
 pub async fn load_editor(state: State<'_, Arc<AppState>>) -> Result<String, String> {
     // A team server's editor opens in the browser (see `open_editor_in_browser`).
@@ -392,11 +384,8 @@ pub async fn begin_browser_auth(
 }
 
 /// Redeem a `desktop-ticket` for a fresh daemon session and start engines.
-/// Shared by the native browser-handoff return leg (`handle_deep_link_url`,
-/// which supplies the verifier it stashed in `begin_browser_auth`) and the
-/// webview-driven daemon provisioning flow (`complete_daemon_provision`,
-/// issue #221). Exchanges `(ticket, verifier)` for tokens via the
-/// `desktop-ticket` BackendCredentials provider, saves auth, starts engines.
+/// Shared by `handle_deep_link_url` (native browser handoff) and
+/// `complete_daemon_provision` (webview-driven daemon provisioning).
 pub async fn redeem_ticket_and_finish(
     app: &AppHandle,
     state: &Arc<AppState>,
@@ -417,19 +406,12 @@ pub async fn redeem_ticket_and_finish(
     finish_sign_in(app, state, &client, tokens, "").await
 }
 
-// --- Desktop-editor auth glue (issue #221) ------------------------------
-//
-// When the editor runs inside the desktop shell there are two Backend
-// sessions: (A) the editor webview's own `server/auth` session in
-// WKWebView localStorage, and (B) the daemon's session in `auth.json`. The
-// webview is the primary/verifier-holder and provisions the daemon locally.
-//
-// OAuth (Google/GitHub) can't run inside an embedded WKWebView (Google
-// blocks it), so the webview hands off to the system browser and does the
-// redeeming: it generates `state` + `codeVerifier`, opens the browser here,
-// and `handle_deep_link_url` relays the returned ticket back to it (session
-// A). Daemon provisioning (session B) is a separate, browser-free ticket
-// exchange the webview drives against its authed client.
+// --- Desktop-editor auth glue -------------------------------------------
+// Desktop shell maintains two sessions: the editor webview's `server/auth`
+// session (WKWebView localStorage) and the daemon's `auth.json`. OAuth runs in
+// the system browser (Google blocks embedded WKWebViews), returning a ticket
+// relayed to the webview; daemon provisioning is a separate browser-free ticket
+// exchange driven by the authed webview.
 
 /// Open the system browser to the editor's `/auth/desktop` handoff for a
 /// webview-initiated OAuth sign-in. Unlike `begin_browser_auth` (which mints
@@ -818,16 +800,10 @@ pub fn open_folder(app: AppHandle, path: String) -> Result<(), String> {
         .map_err(|e| format!("{e:#}"))
 }
 
-/// Folder import (issue #223): open a native folder picker owned by the daemon
-/// and record the canonical choice as an authorized import root. Returns the
-/// chosen path (or `None` if the user cancelled).
-///
-/// The pick lives here rather than in editor JS via the dialog plugin, so the
-/// daemon is the authority on which folder may be served.
-/// `start_folder_import_serve` then only serves a root this recorded. Without
-/// this, remote editor content (which is granted this command) could hand the
-/// daemon an arbitrary path it never chose. The native dialog also means a
-/// hostile origin can't auto-select a folder, since a real user has to click.
+/// Open a native folder picker owned by the daemon and record the canonical
+/// choice as an authorized import root (or `None` if cancelled). Keeping the
+/// pick daemon-owned ensures remote editor content cannot request arbitrary
+/// paths or auto-select a folder without user interaction.
 #[tauri::command]
 pub async fn pick_import_folder(
     app: AppHandle,
@@ -898,25 +874,14 @@ pub async fn project_folder_imported(path: String) -> Result<(), String> {
     }
 }
 
-/// Folder import (issue #223): begin serving a locally-picked folder's files to
-/// the import worker for `run_id`. The editor creates the `kind:'folder'` run via
-/// Backend (it holds the user JWT), then hands us the run id + the local path over
-/// this IPC, so the path never leaves the machine. We authorize a rendezvous
-/// secret, dial the relay, and answer the worker's file reads under the
-/// daemon-side deny-list/confinement guard until the run finishes.
+/// Begin serving a locally-picked folder to the import worker for `run_id`.
 ///
-/// `run_kind` is `"journey"` (journey import) or `"designSystem"` (DS import);
-/// it only steers which `authorizeFolderServe` mutation we call. Defaults to
-/// `"journey"` when omitted.
-///
-/// The `path` must be one the user chose via `pick_import_folder` this session.
-/// We canonicalize and check it against the authorized set, so a hostile editor
-/// origin can't ask us to serve `/` or `$HOME`. We also remember runId → path so
-/// a later `resume_folder_import_serve` (the DS publish step) can re-serve
-/// without a re-pick.
-///
-/// Returns as soon as the serve loop is spawned; the editor watches progress on
-/// the run route. The folder must stay reachable (app open) for the import.
+/// `run_kind` is `"journey"` (default) or `"designSystem"` and selects the
+/// `authorizeFolderServe` mutation. `path` must be in the session's authorized
+/// set from `pick_import_folder` (canonicalized) so a hostile editor origin
+/// cannot request arbitrary paths like `/` or `$HOME`. Records `runId → path`
+/// so `resume_folder_import_serve` can re-serve without re-picking. Returns as
+/// soon as the serve loop is spawned.
 #[tauri::command]
 pub async fn start_folder_import_serve(
     state: State<'_, Arc<AppState>>,
@@ -985,18 +950,10 @@ async fn spawn_folder_serve_authorized(
     Ok(())
 }
 
-/// Folder import (issue #223): re-serve a folder for a run we already served this
-/// session, without a re-pick. Used by the DS-import publish step, where the
-/// real `statecraft publish` runs in a separate, later worker invocation
-/// (`processPublishRun`), by which time the analyze socket has closed, so the
-/// worker re-materializes the tree and the daemon must serve it again. The run is
-/// `idle`/non-terminal at publish time, so `authorizeFolderServe` re-mints a
-/// fresh grant.
-///
-/// Returns the string error `"NEEDS_REPICK"` when this session has no remembered
-/// path for the run (e.g. the app was restarted) or the folder is gone. The
-/// editor catches that and falls back to `pick_import_folder` +
-/// `start_folder_import_serve`.
+/// Re-serve a folder for a run already served this session without re-picking
+/// (used by DS-import publish, which runs in a later worker invocation after
+/// the analyze socket closes). Returns `"NEEDS_REPICK"` if the session forgot
+/// the path or the folder no longer exists.
 #[tauri::command]
 pub async fn resume_folder_import_serve(
     state: State<'_, Arc<AppState>>,
@@ -1030,9 +987,7 @@ pub async fn resume_folder_import_serve(
     let Some(folder) = state.folder_import_path(&run_id).await else {
         return Err("NEEDS_REPICK".to_string());
     };
-    // Belt-and-suspenders: the remembered path must still be a directory and an
-    // authorized root (both true when it was recorded, but the folder could have
-    // been moved/deleted since).
+    // Re-check that the remembered path still exists and remains an authorized root.
     if !folder.is_dir() || !state.is_authorized_import_root(&folder).await {
         return Err("NEEDS_REPICK".to_string());
     }
@@ -1065,33 +1020,10 @@ pub struct FolderBinding {
     pub manifest_path: String,
 }
 
-/// Component editing on a folder-imported design system (issue #244): record
-/// that `design_system_id` lives in the local folder `path`, durably, so a run
-/// created days later under a different id can serve it without a re-pick.
-///
-/// Called by the editor immediately after a folder DS-import publish succeeds,
-/// the only moment both halves are known on this machine. The run predates
-/// the design-system row (there is no `designSystemId` until publish returns),
-/// and the session-scoped `runId → path` map is still warm because the user
-/// picked that folder minutes ago. Binding later needs a fresh gesture, and
-/// binding earlier has nothing to key on.
-///
-/// The folder is resolved one of two ways, in order:
-///
-/// 1. **From `run_id`**: the session map the DS-import run already populated.
-///    This is the normal path, so the editor never has to hold or pass a
-///    filesystem path. It knows the run, and we know the folder.
-/// 2. **From `path`**: the explicit "Locate folder…" fallback, for a design
-///    system imported on another machine or before this feature existed. The
-///    path must be an authorized import root (i.e. it came from
-///    `pick_import_folder` this session), for exactly the reason
-///    `start_folder_import_serve` requires it: remote editor content must not
-///    be able to name a directory the user never chose.
-///
-/// Returns the `"NEEDS_REPICK"` sentinel when neither resolves, so the caller
-/// can prompt a pick and retry with `path`.
-///
-/// `manifest_path` may be empty; see the note on `FolderSourceEntry`.
+/// Durably bind `design_system_id` to a local folder so future runs can serve
+/// it without re-picking. Resolves from `run_id` in session memory first, then
+/// falls back to `path` (which must be an authorized import root from
+/// `pick_import_folder`). Returns `"NEEDS_REPICK"` if neither resolves.
 #[tauri::command]
 pub async fn bind_design_system_folder(
     state: State<'_, Arc<AppState>>,
@@ -1160,17 +1092,9 @@ pub async fn resolve_design_system_folder(
     }))
 }
 
-/// Serve the folder bound to `design_system_id` for a new run (issue #244).
-///
-/// This is `resume_folder_import_serve`'s durable sibling: that one re-serves a
-/// run this session already served, resolving `runId → path` from memory; this
-/// one serves a run that has never been served at all, resolving
-/// `designSystemId → path` from `folder-sources.json`. Component-edit and
-/// preview runs are always the latter case.
-///
-/// Returns the `"NEEDS_REPICK"` sentinel when no usable binding exists, so the
-/// editor can fall back to `pick_import_folder` + `bind_design_system_folder`
-/// with the same handling it already has for the import path.
+/// Serve the folder bound to `design_system_id` (from `folder-sources.json`)
+/// for a new run such as component edit or preview. Returns `"NEEDS_REPICK"`
+/// when no usable binding exists.
 #[tauri::command]
 pub async fn serve_folder_for_design_system(
     state: State<'_, Arc<AppState>>,
@@ -1219,21 +1143,14 @@ pub async fn serve_folder_for_design_system(
     Ok(())
 }
 
-/// Component handoff for a folder-imported design system (issue #244): serve
-/// the bound folder in **apply** mode so a verified change can be written back
-/// into the user's real working tree.
+/// Serve the bound folder in apply mode so verified changes can be written
+/// back to the user's working tree.
 ///
-/// This is the only constructor of `ServeMode::Apply` anywhere. Every import
-/// path calls `serve_folder_run`, which passes `ServeMode::ReadOnly` as a
-/// literal, so on those sockets the apply frames are unreachable code rather
-/// than a check a later edit could invert.
-///
-/// Before a single byte moves, the daemon shows the user a native list of the
-/// files about to change and waits for an explicit yes. That dialog is
-/// deliberately non-suppressible: there is no "don't ask again", because each
-/// apply is a separate decision about their own disk. The decision lives here
-/// rather than in editor JS for the same reason `pick_import_folder` does: a
-/// hostile origin must not be able to drive it.
+/// This is the sole constructor of `ServeMode::Apply`; all import paths pass
+/// `ServeMode::ReadOnly`, making apply frames unreachable on import sockets.
+/// Before writing, the daemon displays a non-suppressible native confirmation
+/// listing the files to change (owned in Rust so a hostile editor origin
+/// cannot drive it).
 #[tauri::command]
 pub async fn start_component_apply(
     app: AppHandle,
@@ -1375,11 +1292,8 @@ pub async fn start_component_apply(
     Ok(())
 }
 
-/// Show + focus the main window (which now hosts the editor). Called from the
-/// tray "Show Statecraft" item, the Dock-icon Reopen gesture, the auth-expiry
-/// bootstrap branch, and the deep-link return leg so the user always lands back
-/// on a visible editor. (Renamed from `show_settings_window_inner` when the
-/// window stopped being the native settings panel, issue #221.)
+/// Show and focus the main editor window (called from tray menu, Dock Reopen,
+/// auth-expiry bootstrap, and deep-link return).
 pub fn show_main_window_inner(app: AppHandle) -> anyhow::Result<()> {
     if let Some(window) = app.get_webview_window("main") {
         window.show()?;
@@ -1498,11 +1412,8 @@ pub async fn init_live(
         .build_client()
         .await
         .ok_or_else(|| "Not signed in".to_string())?;
-    // The wizard collects the build shape; init_live generates a
-    // `statecraft.yaml` from it and records it in the registry
-    // (issue #49). The manifest is the build source of truth thereafter:
-    // the daemon reads it on every rebuild, and it's the same file CI
-    // publish reads.
+    // Generate `statecraft.yaml` from the wizard's build shape and record it
+    // in the registry; both the daemon rebuild loop and CI publish read it.
     let outcome = core_init_live(CoreInitLiveArgs {
         client: &client,
         workspace_id,
@@ -1567,14 +1478,10 @@ pub async fn init_live(
     Ok(outcome.into())
 }
 
-/// Register an existing `statecraft.yaml` as a `kind: live` design system
-/// (issue #221 Phase 2). Unlike [`init_live`], this collects no build shape:
-/// the manifest at `manifest_path` is the single source of truth (#49), so the
-/// editor only supplies where it lives, which workspace, and the slug. The
-/// core validates that the manifest resolves inside `repo_root` and reads
-/// framework/entry/install/tailwind straight out of it. Nothing is written to
-/// the repo (`generated_manifest: false`). The daemon's reconcile loop picks
-/// the new registry entry up within ~5s and starts watching/building.
+/// Register an existing `statecraft.yaml` as a `kind: live` design system.
+/// Unlike [`init_live`], collects no build shape — core validates that
+/// `manifest_path` resolves inside `repo_root` and reads build config from it
+/// without writing to the repo (`generated_manifest: false`).
 #[tauri::command]
 pub async fn register_live_manifest(
     state: State<'_, Arc<AppState>>,
@@ -1625,22 +1532,12 @@ pub fn read_manifest_slug(manifest_path: String) -> Result<Option<String>, Strin
 
 // --- CLI install --------------------------------------------------------
 
-/// Where we install the CLI symlink on macOS. `/usr/local/bin` is the
-/// convention Homebrew and Rustup both use; every user's shell already
-/// has it on PATH. Writing there typically requires admin, so the
-/// install flow goes through osascript's privilege-escalation prompt.
+/// Target path for the macOS CLI symlink (`/usr/local/bin` is on default PATH
+/// and typically requires admin elevation via osascript).
 ///
-/// The dev build installs under a different name. When both builds claimed
-/// `statecraft`, whichever app you last clicked "Install CLI" in silently
-/// owned the global command. The two builds talk to different deployments
-/// (`build_info::DEFAULT_BACKEND_URL`) and keep credentials in different state
-/// dirs (`.statecraft` vs `.statecraft-dev`), so typing `statecraft` could
-/// reach a deployment you weren't looking at, with a credential nothing was
-/// keeping warm. That is a large part of what made #248 feel like "the CLI
-/// logs itself out while I'm using the app": the app being used was the other
-/// build. Suffixing matches how the state dir, log dir, deep link scheme and
-/// `.app` name are already disambiguated, and lets both be installed at
-/// once.
+/// Dev builds use a `-dev` suffix so prod and dev CLIs can coexist without
+/// clobbering each other's deployment URL (`build_info::DEFAULT_BACKEND_URL`)
+/// and state dir (`.statecraft` vs `.statecraft-dev`).
 #[cfg(not(feature = "dev"))]
 const CLI_INSTALL_PATH: &str = "/usr/local/bin/statecraft";
 #[cfg(feature = "dev")]
@@ -2017,24 +1914,11 @@ pub struct LiveInstallSnapshot {
     pub tailwind_config: Option<String>,
 }
 
-/// Walk every running workspace engine and return one row per design
-/// system in the workspace, matching the web UI's `listForWorkspace`
-/// query rather than filtering down to "what this daemon publishes".
-/// Built-in template rows are skipped (they're seeded by the editor and
-/// don't belong in a "your workspace" listing). Every remaining row is
-/// categorised into one of three buckets so the panel can render the
-/// right controls:
-///
-///   - `liveOnThisMachine` — `kind: live` with a matching per-machine
-///     registry entry. Full build + unregister UI.
-///   - `liveBuiltElsewhere` — `kind: live` with no local registry entry.
-///     Could be CI-published (`publisherKind: 'ci'` on the published
-///     bundle) or another machine's daemon. Read-only summary plus an
-///     "Add to this machine…" affordance to take over local publishing.
-///   - `external` — `kind: npm | css | host | none`. Read-only summary.
-///
-/// The result is sorted by `(workspace_slug, slug)` so the panel's row
-/// order is stable across re-fetches.
+/// Return one row per non-template design system across running workspaces,
+/// sorted by `(workspace_slug, slug)` and categorized as:
+/// - `liveOnThisMachine` — `kind: live` with a local registry entry.
+/// - `liveBuiltElsewhere` — `kind: live` published via CI or another machine.
+/// - `external` — `kind: npm | css | host | none`.
 #[tauri::command]
 pub async fn list_live_design_systems() -> Result<Vec<LiveDsRow>, String> {
     // Folder sync runs in another process, which publishes each workspace's
@@ -2669,20 +2553,11 @@ pub fn reveal_in_finder(app: AppHandle, path: String) -> Result<(), String> {
         .map_err(|e| format!("{e:#}"))
 }
 
-/// Open an external URL in the user's default browser. Used by
-/// remediation buttons that link to docs (pnpm install instructions,
-/// `.npmrc` reference, etc.) and, since the editor-side
-/// `externalLinkGuard`, by every `target="_blank"` link the editor
-/// renders. Distinct from `reveal_in_finder`: the opener plugin treats
-/// `open_path` and `open_url` as separate concerns (the latter handles
-/// `https://` reliably across platforms).
-///
-/// The scheme is checked because the guard feeds this hrefs taken from
-/// page content, some of which originate outside our control (a
-/// component's `docsUrl` comes from design-system YAML that an import
-/// agent may have authored). Without the check a crafted `file://` or
-/// app-launching scheme would reach the OS opener. `reveal_in_finder` /
-/// `open_folder` remain the only paths that open local paths.
+/// Open an external URL in the user's default browser (remediation doc links
+/// and `target="_blank"` links from the editor). Checks the scheme against an
+/// allow-list because hrefs may come from untrusted YAML (`docsUrl`), blocking
+/// `file://` or app-launching schemes; local paths use `reveal_in_finder` /
+/// `open_folder`.
 #[tauri::command]
 pub fn open_external_url(app: AppHandle, url: String) -> Result<(), String> {
     use tauri_plugin_opener::OpenerExt;

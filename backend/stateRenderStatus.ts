@@ -84,25 +84,10 @@ export const report = mutation({
 });
 
 /**
- * Daemon-only parse-error writer. The daemon's Layer 1 check
- * (`state_status::validate_state`) runs a Babel parse + DS-scope identifier
- * scan whenever a state JSX file changes on disk; the result goes into the
- * project's `_status.md` and, via this mutation, into `stateRenderStatus`
- * so the CLI's `project errors --wait` can poll it.
- *
- * Why a separate mutation rather than `report` with a `source` arg: the
- * daemon writes only the `parseError` slot. It must not touch any
- * `runtimeError` a browser put there milliseconds earlier, because the
- * browser's react-live catch is the only signal that a state actually
- * rendered (parse-clean and runtime-clean are different guarantees). So the
- * upsert here patches `parseError` + `source: 'daemon'` while preserving
- * `runtimeError` on the existing row. Pair with `clear` (or pass
- * `parseError: null` here) to drop daemon-owned errors when the state
- * starts parsing again.
- *
- * Membership stays at editor level. Bypasses `assertWorkspaceWritable`
- * for the same reason `report` does: agents need to see regressions on
- * read-only workspaces.
+ * Daemon-only parse-error writer (`state_status::validate_state`). Patches only
+ * `parseError` + `source: 'daemon'` while preserving any browser-written
+ * `runtimeError` (parse-clean and runtime-clean are independent signals).
+ * Editor membership; bypasses `assertWorkspaceWritable` like `report`.
  */
 export const reportParse = mutation({
   args: {
@@ -165,24 +150,10 @@ export const reportParse = mutation({
 });
 
 /**
- * Service-token-authed writer for the journey-worker's post-flight render
- * harness. Lands the same kind of row a browser would after react-live
- * caught the error, but it's signed by an agent run instead of a logged-in
- * editor. `source: 'agent'` tags the row so a later browser report (real
- * canvas render) doesn't accidentally clobber the agent's reading, and
- * vice versa.
- *
- * Membership lookup is replaced by a service-token scope check, since the
- * worker is trusted infra. `reportedBy` is sourced from the journey-import
- * run's stored userId rather than a caller-passed value, so a compromised
- * service token cannot impersonate an arbitrary user.
- *
- * Why a dedicated mutation rather than extending `report`: `report`
- * branches on `requireMembership`, which wants an authenticated user
- * identity in `ctx.auth`. Threading a service-token bypass through that
- * function would mean two unrelated auth modes on one entry point, with
- * the rate-limiter sitting in the middle. Separate endpoint reads
- * cleaner and keeps the existing browser/daemon paths untouched.
+ * Service-token-authed render-status writer for the journey-worker's
+ * post-flight harness (`source: 'agent'`). Kept separate from `report` to avoid
+ * mixing user-session auth and service-token auth. `reportedBy` is taken from
+ * `run.userId` rather than caller input so a token cannot impersonate users.
  */
 export const reportFromAgent = mutation({
   args: {
@@ -261,19 +232,10 @@ export const clear = mutation({
 });
 
 /**
- * List render-status rows for a project. Daemon polls this; frontend
- * doesn't (it has the local error stores already). `sinceMs` is an
- * optional `_creationTime` lower bound for cheap incremental polls;
- * the daemon's first poll passes nothing.
- *
- * Intentionally presence-free: it reads only the project doc + the
- * rarely-changing `stateRenderStatus` rows, so Backend can serve repeated
- * daemon polls from its result cache. (The `presence` table is rewritten
- * ~1×/sec per active user, so reading it here would bust the cache on
- * every poll.) The `hasFreshPresence` field is retained for wire-shape
- * stability but is always `false`; the daemon now sources presence
- * freshness from a separate, slow-cadence `presence:freshnessForProject`
- * poll.
+ * List render-status rows for a project (polled by the daemon; optional
+ * `sinceMs` lower bound). Intentionally omits `presence` so repeated polls stay
+ * cacheable; `hasFreshPresence` is kept as `false` for wire compatibility
+ * (the daemon polls `presence:freshnessForProject` separately).
  */
 export const listForProject = query({
   args: {
@@ -299,10 +261,6 @@ export const listForProject = query({
         source: r.source ?? 'browser',
       }));
 
-    // `hasFreshPresence` is retained for wire compatibility but is always
-    // `false` here: the result is only cacheable while the churny
-    // `presence` table stays out of this query's read-set. The daemon
-    // reads presence freshness via `presence:freshnessForProject`.
     return { rows, hasFreshPresence: false };
   },
 });

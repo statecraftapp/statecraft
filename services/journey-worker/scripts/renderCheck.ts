@@ -1,44 +1,18 @@
 // Node CLI entry behind `statecraft project check`.
+// Bundled by `vite.render-check.config.ts` into a `.mjs` embedded via
+// `include_str!` in Rust and dropped into `$TMPDIR` at runtime.
 //
-// Bundled by `vite.render-check.config.ts` into a single `.mjs` that the Rust
-// crate includes via `include_str!` and drops into `$TMPDIR` at runtime — the
-// same shape as `bundleLoadCheck.ts` and `stateValidatorCore.ts`.
+// Catches synchronous render throws (missing context provider, undefined
+// access, unresolved component); does not catch effects, layout, or
+// non-throwing mismatches (see `renderHarness.ts`).
 //
-// Issue #285. A state that throws when it mounts is invisible to every signal
-// an agent can reach. The static check is a parse and a scope lookup, so it
-// sees nothing; the runtime check needs a human with the canvas open in a
-// browser, which for an agent or a CI job is never. `_status.md` reported
-// `Status: **OK**` for five states of which three rendered "This state can't
-// render", and the only evidence anywhere was a browser console:
-//
-//   Error: `FormField` must be used within `Form`
-//
-// The renderer this drives has existed since 2026-05 and is well tested: it is
-// the same `renderHarness.ts` the journey-import and DS-import agents use, so
-// the answers it gives here are the answers those agents already act on. All
-// that was missing was a way to ask it about a project nobody just built.
-//
-// It runs on demand rather than on a loop, because the audience is agents. A
-// person editing a state has the canvas open and can see the frame; an agent
-// has no eyes and needs a command. That is also why it is a local spawn rather
-// than a queued job: a command an agent runs has to answer in seconds.
-//
-// What it catches: anything that throws synchronously while rendering — a
-// missing context provider, an undefined access, an unresolved component.
-// What it does not: effects, layout, and anything that only happens once the
-// component is on a real laid-out page, because there is no browser here.
-// A component that renders the wrong thing without throwing (React 19's
-// `react-is` refusing React 18 elements, say) comes back green. See
-// `renderHarness.ts` for the full statement of that boundary.
-//
-// Contract with the Rust caller (`daemon/core/src/render_check.rs`):
-// - Input: JSON on stdin via `--stdin-json`:
-//     { framework: 'react'|'vue', bundleJsPath: string,
-//       states: [{ stateId: string, name: string, code: string }] }
-// - Output: one JSON object on stdout (`Result` below).
-// - Exit codes: 0 = every state rendered, 1 = at least one did not (the JSON
-//   is still on stdout), 2 = infra failure (bad input, unreadable bundle).
-// - Stderr: human-readable context. Free-form.
+// Contract with `daemon/core/src/render_check.rs`:
+// - Input (`--stdin-json`): `{ framework: 'react'|'vue', bundleJsPath: string,
+//   states: [{ stateId: string, name: string, code: string }] }`
+// - Output (stdout): one JSON `Result` object.
+// - Exit codes: 0 = all rendered, 1 = at least one failed (JSON still on
+//   stdout), 2 = infra failure (bad input, unreadable bundle).
+// - Stderr: free-form diagnostic context.
 
 import { argv, exit, stderr, stdin, stdout } from 'node:process';
 
@@ -131,18 +105,10 @@ async function main(): Promise<void> {
 
   const startedAt = Date.now();
 
-  // `renderDsComponents` is the file-path loader, and the path matters beyond
-  // convenience: it resolves the bundle's relative chunks against the
-  // directory it was read from. A design system that code-splits — Element
-  // Plus, Vuetify, anything Nuxt-shaped — is only checkable this way, because
-  // over HTTP the chunks are separate URLs with no local tree to walk.
-  // A state may have N top-level JSX elements — the canvas normalises with
-  // `wrapMultiRootJsx` and the Layer-1 validator mirrors it — but
-  // `renderReactSnippet` wraps the source as `(() => (<code>))` with no
-  // Fragment. Without this the check reports `parse_error` on source that
-  // renders fine on the canvas, which is a false failure in the one command
-  // whose premise is that it is more trustworthy than the other signals.
-  // Vue needs no equivalent: templates are natively multi-root.
+  // `renderDsComponents` resolves relative chunks against `bundleJsPath`'s
+  // directory (required for code-split bundles). Wrap multi-root React JSX in a
+  // Fragment to match the canvas and Layer-1 validator (`renderReactSnippet`
+  // wraps source as `(() => (<code>))`); Vue templates are natively multi-root.
   const snippetFor = (code: string) =>
     framework === 'react' ? fragmentWrapIfMultiRoot(code).code : code;
 

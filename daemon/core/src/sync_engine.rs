@@ -38,10 +38,8 @@ const POLL_MAX_MS: u64 = 10_000;
 // After this many consecutive empty polls, double the interval (up to the cap).
 const BACKOFF_AFTER_EMPTY: u32 = 3;
 const DISK_DEBOUNCE_MS: u64 = 200;
-// Disk-rescan safety net cadence. A low-frequency backstop (issue #178): if
-// the filesystem watcher silently stalls, this loop still re-ingests on-disk
-// source edits so local work isn't dropped indefinitely. The apply_* path is
-// idempotent (no-op when disk == doc), so a healthy project rescans for free.
+// Low-frequency disk-rescan backstop: if the filesystem watcher silently stalls,
+// this re-ingests on-disk edits. `apply_*` is idempotent (no-op when disk == doc).
 const RESCAN_INTERVAL_MS: u64 = 20_000;
 // Validate is fired by the disk loop after each rewrite. Debounce a bit
 // longer than disk so a burst of state edits coalesces into one validator
@@ -227,8 +225,8 @@ impl SyncEngine {
             .observe_update_v1(move |_, _| {
                 // A parked project wakes on the first change.
                 last_activity_observer.store(epoch_ms(), Ordering::Relaxed);
-                // `Full` is harmless: a pass is already waiting. `Closed` means the disk loop died and
-                // the folder has silently stopped syncing — the #178 stall path.
+                // `Full` is harmless (a pass is already queued); `Closed` means the
+                // disk loop exited and folder writes have stopped.
                 if let Err(TrySendError::Closed(())) = disk_tx_clone.try_send(()) {
                     tracing::warn!(
                         "[observer:{}] disk channel closed — folder writes have stopped (issue #178)",
@@ -273,16 +271,10 @@ impl SyncEngine {
             stopped: Mutex::new(false),
             ws_subs: Mutex::new(Vec::new()),
         });
-        // Initial sync: pull everything, apply, materialize. If the
-        // yjsUpdates table is empty (CLI-created project that no
-        // browser client has opened yet), seed it server-side from the
-        // project's `body` before the disk write. Otherwise
-        // `_order.json` stays `[]` and every state file stays
-        // unmaterialised on disk. The browser does the same seed
-        // lazily on first open via `yjsUpdates:seedIfEmpty`; the
-        // server-side mutation runs the same encoder so the resulting
-        // bytes are identical. Idempotent: the mutation no-ops if any
-        // updates already exist for this project.
+        // Initial sync: pull, apply, materialize. If `yjsUpdates` is empty
+        // (e.g. CLI-created project not yet opened in a browser), seed it
+        // server-side from the project's `body` (idempotent) so state files
+        // materialize on disk.
         let had_updates = engine.pull_and_apply(true).await?;
         if !had_updates {
             match engine
@@ -313,19 +305,11 @@ impl SyncEngine {
         }
         engine.sync_files().await.context("first pass over the files")?;
         engine.started.store(true, Ordering::Relaxed);
-        // The initial `_status.md` write is *scheduled*, not awaited. See the
-        // ping just after the validate loop is spawned. It is two per-state
-        // serial loops (a `node` spawn each, then a Backend mutation each, none
-        // of which dedupe on a cold start), and this function is awaited once
-        // per project by the daemon's startup reconcile. On a sync root with
-        // ~1,769 states that put roughly an hour of `node` spawns and Backend
-        // round trips in front of the moment the daemon starts listening for
-        // build requests at all (issue #265).
-        //
-        // Nothing depends on it having happened by the time we return: no Rust
-        // reads `_status.md` back, and `project status --wait` baselines the
-        // existing `stateRenderStatus` rows and waits for a *fresh* report, so
-        // a report arriving 500ms later satisfies it either way.
+        // The initial `_status.md` write is scheduled rather than awaited: it runs
+        // per-state `node` spawns + Backend mutations, which would block startup
+        // reconcile across large sync roots before the daemon listens for builds.
+        // Nothing depends on it before return (`project status --wait` waits for a
+        // fresh report).
 
         // Presence ping so the "Synced" indicator shows this daemon.
         // Immediate first ping, then every PRESENCE_PING_MS.
@@ -1051,18 +1035,12 @@ impl SyncEngine {
         epoch_ms().saturating_sub(last) > PARK_AFTER_MS
     }
 
-    /// Pull the newest Yjs updates from Backend and apply them. Returns
-    /// `true` if any row was applied (signals the caller to reset back-off
-    /// to the minimum interval), `false` if the poll was empty.
+    /// Pull the newest Yjs updates from Backend and apply them. Returns `true`
+    /// if any row was applied (resets poll backoff).
     ///
-    /// `apply_own` controls whether rows authored by this daemon's own
-    /// (stable, disk-persisted) `client_id` are applied or skipped as echoes.
-    /// The live poll loop passes `false`, skipping them for bandwidth since we
-    /// already have what we just sent. The cold-start pulls pass `true`: on
-    /// restart the doc is empty, so our own historical rows are the only copy
-    /// of that content and must be re-applied to reconstruct state.
-    /// Re-applying is an idempotent CRDT no-op and uses ORIGIN_REMOTE, which
-    /// the observer ignores, so it never re-flushes.
+    /// `apply_own`: `false` on live polls (skip echoes of our own `client_id`),
+    /// `true` on cold start (empty doc must reconstruct our own historical rows;
+    /// uses `ORIGIN_REMOTE` so the observer never re-flushes).
     async fn pull_and_apply(&self, apply_own: bool) -> Result<bool> {
         if self.needs_restart() {
             return Ok(false);
@@ -1177,30 +1155,18 @@ impl SyncEngine {
             }
         }
         self.note_hydration(&metas);
-        // Only now, and only over rows we actually hold. `getBytes` truncates
-        // when a batch would exceed its read budget and returns a short list;
-        // advancing the watermark from the *listed* metas (which is what this
-        // did until issue #266) put those rows permanently behind `since`, so
-        // they were never listed again and their content was lost silently.
+        // Advance only over rows we actually hold: `getBytes` truncates when a
+        // batch exceeds its read budget, so advancing past unfetched metas would
+        // hide them behind `since` permanently.
         self.advance_since(&metas);
         Ok(applied_any)
     }
 
-    /// Record whether the doc now holds every row Backend listed.
+    /// Latch `hydrated` once the doc holds every row Backend listed.
     ///
-    /// Measured against what the server **listed**, not what it returned:
-    /// `getBytes` truncates a batch when it would exceed its read budget and
-    /// replies short, which is otherwise indistinguishable from a complete
-    /// reply. This is the only place that difference is visible.
-    ///
-    /// Safe on a `since`-windowed poll, and that rests on `advance_since` being
-    /// contiguous: a row we failed to apply keeps the watermark behind it, so
-    /// it is re-listed in every later window and cannot fall out of this test.
-    /// A maximal watermark would let a gap scroll out of view and this check
-    /// would then pass over a doc with a hole in it.
-    ///
-    /// Latches — a doc only grows, so once every row has been applied a later
-    /// short poll cannot un-know them.
+    /// Checked against listed metas (not fetched bytes) because `getBytes` may
+    /// truncate. Safe on a `since`-windowed poll because `advance_since` stops
+    /// at the first gap, so any unapplied row stays in future windows.
     fn note_hydration(&self, metas: &[UpdateMeta]) {
         if self.hydrated.load(Ordering::Relaxed) {
             return;
@@ -1317,13 +1283,9 @@ impl SyncEngine {
         self.pull_and_apply(true).await.map(|_| ())
     }
 
-    /// Move the `since` watermark over the longest **contiguous prefix** of
-    /// `metas` (creation order) that we have actually applied.
-    ///
-    /// Contiguous, not maximal: if an older row is missing and a newer one
-    /// applied, advancing to the newer one would step over the older one
-    /// forever. Stopping at the first gap costs one re-list of a few rows on the
-    /// next poll and cannot lose an update.
+    /// Move the `since` watermark over the longest contiguous prefix of
+    /// `metas` (creation order) that we have actually applied. Stopping at the
+    /// first gap costs one re-list of a few rows and prevents losing an update.
     fn advance_since(&self, metas: &[UpdateMeta]) {
         let watermark = {
             let applied = lock_recover(&self.applied_ids);
@@ -1347,17 +1309,9 @@ impl SyncEngine {
 }
 
 /// Forward per-state Layer 1 parse results to Backend's `stateRenderStatus`
-/// table via `reportParse`. The daemon owns the `parseError` slot;
-/// browsers own `runtimeError`. The mutation patches our slot only,
-/// preserving browser-written runtime errors on the same row. Skips
-/// states whose `_order.json` entry is missing the Backend `id` field
-/// (legacy rows pre-uuid, or freshly-minted local states that haven't
-/// been seen on Backend yet) — those would write to a non-existent
-/// stateId and the row would orphan.
-///
-/// Failures are warned and swallowed: a network blip during the
-/// validate loop doesn't break `_status.md` writes or future
-/// validation passes. The next validate cycle will retry.
+/// (`reportParse`). Patches only the daemon-owned `parseError` slot (preserving
+/// browser-written `runtimeError`), skips states missing a Backend `id`, and
+/// swallows transient errors for the next validate cycle.
 async fn push_parse_results_to_backend(
     client: &BackendHttpClient,
     project_id: &str,
@@ -1441,29 +1395,16 @@ pub(crate) async fn send_edits(
     Ok((statuses, has))
 }
 
-/// How many of the listed rows are not in the doc.
-///
-/// The pair to `contiguous_applied_ts`, and they hold each other up. This is
-/// the completeness test behind `hydrated`, and it is only trustworthy on a
-/// `since`-windowed listing because that watermark stops at the first gap: a
-/// row we failed to apply is therefore re-listed in every later window and
-/// stays visible here. Pair this with a maximal watermark instead and a gap
-/// scrolls out of the window, after which this reports zero over a doc with a
-/// hole in it — which is the state that makes the daemon re-create states from
-/// disk under ids the server already owns.
+/// Count of listed rows not yet in `applied`. Safe on a `since`-windowed
+/// listing because `contiguous_applied_ts` stops at the first gap, keeping
+/// unapplied rows in future windows so `hydrated` cannot latch over a hole.
 fn missing_count(metas: &[UpdateMeta], applied: &HashSet<String>) -> usize {
     metas.iter().filter(|m| !applied.contains(&m.id)).count()
 }
 
-/// The furthest `_creationTime` it is safe to move the `since` watermark to,
-/// given the metas just listed (creation order) and the set already applied.
-///
-/// The longest CONTIGUOUS applied prefix — not the maximum. `getBytes` truncates
-/// when a batch would exceed its read budget, so some listed ids are routinely
-/// never fetched; advancing past them (which is what `pull_and_apply` did until
-/// issue #266) puts those rows permanently behind `since`, so they are never
-/// listed again and their content is lost with no error anywhere. Stopping at
-/// the first gap costs one re-list of a few rows and cannot lose an update.
+/// Furthest `_creationTime` over the longest contiguous applied prefix of
+/// `metas` (creation order). Stopping at the first gap prevents advancing
+/// `since` past rows truncated by `getBytes`'s read budget.
 fn contiguous_applied_ts(
     metas: &[UpdateMeta],
     applied: &std::collections::HashSet<String>,

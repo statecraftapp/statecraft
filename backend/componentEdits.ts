@@ -1,28 +1,11 @@
-// Component editing (issue #164): the pending-edit surface.
+// Pending component-edit surface (paired with `componentImports.ts`, which creates edits).
 //
-// `componentImports.ts` owns the run that creates a pending edit. This module
-// owns everything that reads or clears one.
+// Model: a component either has a pending edit (a live component project exists) or it
+// does not—there is no separate status enum. Edits end only via `revertToLive` or
+// `clearAllForDesignSystem` / `clearAllViaToken` on publish.
 //
-// A component is either edited or it is not. There is no status enum here,
-// because the existence of a component project is the status. An earlier draft
-// carried four states (`live`, `edited`, `handed off`, `stale`), and the extra
-// two could not be kept accurate: `stale` needs a repo read Backend cannot
-// perform (no clone, no fetch), and `handed off` needs a PR lifecycle we do not
-// track. Both would have been right only some of the time, and people act on a
-// status.
-//
-// So the tool states one fact, that this component has uncommitted edits, and
-// offers two ways to end it: revert, or clear everything on publish. Keeping a
-// component's design and code in step during active development is the
-// designer's and engineer's job. The tool's job is to be unambiguous about
-// what is outstanding.
-//
-// Pending edits are per-workspace (decision 9), the same scope as the design
-// system itself. One designer's pending Card edit is visible to everyone and
-// appears in everyone's Preview, because it is a shared proposal rather than a
-// private sandbox. This list is therefore the workspace's shared view of what
-// is not yet in the repo, and both clearing paths are shared destructive
-// actions.
+// Pending edits are workspace-scoped (same as the design system), so one editor's
+// pending change is visible in everyone's Preview and clearing/reverting is shared.
 
 import { v } from '../server/runtime/values';
 import { mutation, query } from './_generated/server';
@@ -130,23 +113,10 @@ export const getForComponent = query({
 });
 
 /**
- * Revert to Live — drop one component's pending edit.
- *
- * This deletes the component project. The project is the pending edit (decision
- * 2), so keeping a detached copy after a revert would invent a third state and
- * leave Edit unsure whether to reuse it. Everything goes via the shared cascade:
- * the project row, its frames, its version history and any comments on them.
- * Re-editing mints a fresh project.
- *
- * Local and unconditional. An open PR is the repo's business rather than state
- * we own (decision 11), so this never consults or closes one. It is also
- * workspace-wide and can therefore destroy a colleague's work. Naming what is
- * lost in the confirmation is the caller's job, and `describeRevertImpact`
- * exists so it can do that concretely.
- *
- * Comments are the main casualty, since they are review feedback. Accepted for
- * v1 on the grounds that feedback on an abandoned design has little value. If
- * that proves wrong, archive rather than delete.
+ * Revert to Live — delete one component's pending edit project (and its frames,
+ * version history, and comments via cascade). Local and unconditional: does not
+ * touch any open PR, and is workspace-wide (use `describeRevertImpact` for
+ * confirmation details).
  */
 export const revertToLive = mutation({
   args: { designSystemId: v.id('designSystems'), componentName: v.string() },
@@ -172,26 +142,13 @@ export const revertToLive = mutation({
 });
 
 /**
- * Clear every pending edit against a design system.
+ * Clear pending edits against a design system once changes have landed in the repo.
  *
- * This is the main resolution path: once the edits have landed in the repo, drop
- * all of them at once, at the moment the thing they describe becomes real. Wired
- * to `statecraft publish --clear-pending-edits` and the matching GitHub Action
- * input (decision 11), which is why it takes a design system rather than a
- * component.
- *
- * Three constraints the callers must honour:
- *
- * - The desktop daemon's continuous publish must never call this. It publishes
- *   on every save, so clearing there would wipe pending edits constantly. CI and
- *   explicit publishes only.
- * - It clears all of that system's edits, including ones unrelated to whatever
- *   this publish contained. Because edits are workspace-wide (decision 9), a
- *   publish triggered by one person's merged Button change also clears someone
- *   else's in-progress Card edit. That is acceptable only because the flag is
- *   opt-in, so it must default to retain and must never be silent.
- * - It is destructive in the same way `revertToLive` is: the projects, their
- *   frames, version history and comments all go.
+ * Caller constraints:
+ * - Never call from the desktop daemon's continuous save-publish loop.
+ * - Workspace-wide and destructive (cascades frames, snapshots, comments); when
+ *   omitting `components`, clears every pending edit on the design system, so
+ *   CLI/Action flags must remain opt-in (default off).
  */
 export const clearAllForDesignSystem = mutation({
   args: {
@@ -224,27 +181,11 @@ export const clearAllForDesignSystem = mutation({
 });
 
 /**
- * What a revert or a clear would destroy, so the confirmation can name it
- * concretely. Because edits are workspace-wide (decision 9) this may be someone
- * else's work, which "are you sure?" does not adequately warn about.
- *
- * Omit `componentName` to describe the whole design system's pending edits, the
- * shape `--clear-pending-edits` needs.
- */
-/**
- * Token-authenticated twin of `clearAllForDesignSystem`, for
- * `statecraft publish --clear-pending-edits` (decision 11).
- *
- * A separate mutation rather than a looser auth branch on the one above,
- * because the two callers are different kinds of actor: a person clicking a
- * button has a session, and CI has a workspace API token and no session. Folding
- * both into one entry point risks letting a token do something only a person
- * should be able to do.
- *
- * The daemon's continuous publish must never reach this. It republishes on every
- * save, so clearing there would wipe pending edits constantly. That is why this
- * is bound to a CLI flag defaulting to off rather than being a consequence of
- * publishing.
+ * Token-authenticated twin of `clearAllForDesignSystem` for
+ * `statecraft publish --clear-pending-edits`. Kept separate from the
+ * session-authenticated mutation so workspace API tokens cannot share a
+ * looser auth branch with user-initiated mutations. Never call from the
+ * daemon's continuous save-publish loop.
  */
 export const clearAllViaToken = mutation({
   args: { token: v.string(), designSystemId: v.id('designSystems') },
@@ -271,17 +212,9 @@ export const clearAllViaToken = mutation({
 
 /**
  * Mint an apply-mode rendezvous grant for writing a verified change into the
- * user's own working tree (issue #244).
- *
- * Deliberately separate from every `authorizeFolderServe`: those mint read
- * grants for import, inline and preview runs, and reuse should never turn one of
- * them into a writing socket.
- *
- * `mode: 'apply'` is audit and defence in depth rather than the enforcement
- * point. The relay verifies each side once at `hello` and then forwards frames
- * verbatim. Enforcement is the daemon's local `ServeMode` enum, which only its
- * own apply command can construct, and only after a native confirmation. A
- * compromised server could mint this grant and still not get a byte written.
+ * user's working tree. Kept separate from read-only `authorizeFolderServe`
+ * grants. `mode: 'apply'` is audit/defense-in-depth; actual write enforcement
+ * is the daemon's local `ServeMode` enum after native user confirmation.
  */
 export const authorizeFolderApply = mutation({
   // Local mode only: `localPath` is the folder and `localApplyDir` is the
@@ -317,9 +250,8 @@ export const authorizeFolderApply = mutation({
       return { runId, direct: true as const };
     }
     const grant = await mintFolderGrant(
-      // A run created before issue #244 has no `repoSource`; a local apply is
-      // by definition folder-served, so satisfy the shared check explicitly
-      // rather than loosening it for every caller.
+      // Older export runs may omit `repoSource`; a local apply is by definition
+      // folder-served, so satisfy the shared check explicitly.
       { repoSource: { kind: 'folder' }, status: run.status },
       'component-apply',
       { mode: 'apply' },
@@ -354,9 +286,8 @@ export const describeRevertImpact = query({
 
     const components = [];
     for (const p of targets) {
-      // Frame count comes off the denormalized column rather than the body
-      // (issue #196), because this renders in a dialog and must not read a
-      // 16 MB doc.
+      // Read frame count from the denormalized column rather than loading the
+      // full project body, since this renders in a confirmation dialog.
       const snapshots = await ctx.db
         .query('projectSnapshots')
         .withIndex('by_project', (q) => q.eq('projectId', p._id))

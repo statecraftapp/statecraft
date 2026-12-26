@@ -1,20 +1,11 @@
-// Proposal runs (issue #208). The "plan" outbound agent: read a Statecraft
-// project out of its Y.Doc, clone the user's real repo read-only for
-// conventions, generate an implementation plan (Markdown), and publish it as a
-// GitHub issue. No repo writes, no verify: the lower-risk first slice of
-// the export-to-PR path (issue #186, see backend/exportRuns.ts).
+// Proposal runs: clone the user's repo read-only for conventions, read the
+// Statecraft project Y.Doc, generate a Markdown plan, and publish it (e.g. GitHub issue).
 //
-//   queued ─► cloning_repo ─► reading_project ─► generating ─► publishing_issue
-//     ▲                                                              │
-//     └──────────── submitRefinement (idle→queued, PATCH issue) ◄────┘ (idle)
-//    any non-terminal ─► cancel_requested ─► idle | failed
-//    idle ─► done  (user closes; terminal)
+//   queued -> cloning_repo -> reading_project -> generating -> publishing_issue -> idle
+//     ^_____________ submitRefinement (idle -> queued, PATCH issue) ________________|
+//   any non-terminal -> cancel_requested -> idle | failed;  idle -> done (terminal)
 //
-// Run by the agent worker. Reuses the existing `journey:run` service-token
-// scope; the read/write split lives in the GitHub App's granted permissions
-// (Issues: Write), not the token. Modeled on `journeyImports.ts` (run
-// mutations + Y.Doc reads) and `prReviewRuns.ts` (attemptId fencing +
-// mandatory-install gate). See `ARCHITECTURE.md`.
+// Worker auth uses `journey:run`; write access is gated by the GitHub App's Issues:Write scope.
 
 import { v } from '../server/runtime/values';
 import { openLocalAgentHandoff } from './localAgentTasks';
@@ -66,8 +57,7 @@ import {
 } from './runFields';
 import { getLiveProject } from './lib/liveProject';
 
-// This module is the facade for `runs` rows with `kind: 'proposal'`. Function
-// names are unchanged; every run id is checked to be this kind.
+// Facade for `runs` rows with `kind: 'proposal'`.
 const KIND = 'proposal' as const;
 const runIdArg = v.id('runs');
 
@@ -76,23 +66,13 @@ const EXPORT_UNIT_VALIDATOR = v.union(
   v.object({ kind: v.literal('state'), stateId: v.string() }),
 );
 
-// The repo the plan is grounded in. Since issue #207 this is no longer
-// GitHub-only, which made the host-neutral destinations (Linear, Notion,
-// Markdown) reachable for a GitLab user too. `repo` is the github arm's
-// `owner/name`; the git arm carries `host` + `repoPath`, which may be a
-// nested GitLab group.
+// Grounding repo: `repo` (`owner/name`) for github, or `host` + `repoPath` for git.
 const REPO_SOURCE_VALIDATOR = proposalRepoSourceValidator;
 
-// Where the finished plan is published. The repo (REPO_SOURCE_VALIDATOR) is
-// always cloned to ground the plan; the destination only decides where the
-// plan lands. Native connectors (linear/notion/…) grow this union in later
-// phases. Absent ⇒ 'github-issue' (back-compat for pre-destination rows).
+// Publish target for the plan; absent defaults to 'github-issue'.
 const DESTINATION_VALIDATOR = proposalDestinationValidator;
 
-// Attempt fencing: a refinement re-dispatch bumps the attemptId, so any stale
-// worker still mid-generation on the prior attempt is rejected on its next
-// write and bows out. Thin wrapper over the shared core so call sites stay
-// `ensureAttemptId(row, expectedAttemptId)`; see backend/lib/outboundRun.ts.
+// Attempt fencing: refinement bumps attemptId so stale workers are rejected on write.
 function ensureAttemptId(row: { attemptId?: string }, expectedAttemptId: string): void {
   ensureOutboundAttemptId(row, expectedAttemptId, 'proposal');
 }
@@ -131,9 +111,7 @@ export const create = mutation({
     const resolvedRepoSource = await resolveOutboundRepoSource(ctx, member.userId, repoSource, {
       resource: 'proposal',
       verb: 'proposing',
-      // Only `github-issue` writes to the repo. Linear, Notion and Markdown
-      // clone it read-only to ground the plan, which is why issue #207 makes
-      // them reachable on any host.
+      // Only `github-issue` writes to the repo; other destinations clone read-only for grounding.
       writes: (destination?.kind ?? 'github-issue') === 'github-issue',
     });
 
@@ -164,19 +142,9 @@ export const create = mutation({
 });
 
 /**
- * The plan-side twin of `exportRuns.createForDesignSystem` (issue #164): one
- * plan covering every pending edit against a design system.
- *
- * A plan spanning both components, rather than one per component, describes a
- * change like "here is the change across Badge and Button" better than two
- * tickets that each tell half the story. That is why the plan destinations
- * take this scope rather than greying out the way `scopeConflict` greys them
- * for a multi-frame selection.
- *
- * A repo is still required, for the same reason every plan needs one: to
- * ground the proposal in real files. Unlike the export twin there is no
- * folder arm, since a plan is published to GitHub/Linear/Notion/Markdown,
- * never written to disk.
+ * Plan-side twin of `exportRuns.createForDesignSystem`: produces one unified
+ * proposal covering all pending component edits for a design system. Always
+ * requires a repo to ground the plan (no folder arm).
  */
 export const createForDesignSystem = mutation({
   args: {
@@ -210,9 +178,7 @@ export const createForDesignSystem = mutation({
     const resolvedRepoSource = await resolveOutboundRepoSource(ctx, member.userId, repoSource, {
       resource: 'proposal',
       verb: 'proposing',
-      // Only `github-issue` writes to the repo. Linear, Notion and Markdown
-      // clone it read-only to ground the plan, which is why issue #207 makes
-      // them reachable on any host.
+      // Only `github-issue` writes to the repo; other destinations clone read-only for grounding.
       writes: (destination?.kind ?? 'github-issue') === 'github-issue',
     });
 
@@ -352,11 +318,7 @@ export const drainQueuedPrompts = makeOutboundRunDrainQueuedPrompts(KIND);
 // resolved no DS row (plain HTML).
 export const getDsForRun = makeOutboundRunGetDs(KIND);
 
-// Mint a GitHub App installation token for the run's repo owner. Whether the
-// token can post issues depends on the App's granted Issues: Write scope; the
-// worker's issue POST 403s and classifies (`forbidden_needs_write`) if the
-// install predates the escalation. Treats null/suspended as a hard failure
-// (unlike journey-import, a proposal cannot fall back to anonymous access).
+// Resolve repo credential for the run (no anonymous fallback; null/suspended is fatal).
 export const getRepoCredentialForRun = action({
   args: { serviceToken: v.string(), runId: runIdArg },
   handler: async (ctx, { serviceToken, runId }): Promise<RepoCredential | null> => {
@@ -368,13 +330,8 @@ export const getRepoCredentialForRun = action({
       serviceToken,
       runId,
     });
-    // Least-privilege (issue #210 Finding 4): scope the token to just this repo.
-    // Only the 'github-issue' destination writes an issue, so only it needs
-    // Issues:Write. Every other destination clones read-only for grounding, so
-    // Contents:Read suffices (and a read-only install, or a read-only non-GitHub
-    // connection, can still complete it). Issue #207 made this arm reachable at
-    // all because of that asymmetry: Linear, Notion and Markdown were already
-    // host-neutral, and grounding was the only thing tying them to GitHub.
+    // Scope token to this repo; only `github-issue` needs Issues:Write, while
+    // other destinations only clone read-only for grounding (`contents: 'read'`).
     const permissions: Record<string, string> =
       resolved.destinationKind === 'github-issue'
         ? { issues: 'write', contents: 'read' }
@@ -399,17 +356,14 @@ export const _resolveRunForRepoCredential = internalQuery({
   },
 });
 
-// Y.Doc hydration reads, scoped to `sourceProjectId` (the one place the copy
-// must be edited carefully; journey-import reads its own `projectId`). The
-// worker lists ids then fetches bytes in chunks (8 ids/query) to stay under
-// Backend's per-execution read limit.
+// Y.Doc hydration reads scoped to `sourceProjectId`, fetched in chunks.
 /** Plan-side twin of `exportRuns.getComponentSetForRun`. */
 export const getComponentSetForRun = makeOutboundRunGetComponentSet(KIND);
 
 export const { listYjsIdsForRun, getYjsBytesForRun } = makeOutboundRunYjsReads(KIND);
 
 // -----------------------------------------------------------------------------
-// Dev-only helpers: bypass auth for `npx backend run` smoke tests (Phase 0).
+// Internal test helpers (bypass user auth for smoke tests).
 // -----------------------------------------------------------------------------
 
 export const _devCreateRun = internalMutation({

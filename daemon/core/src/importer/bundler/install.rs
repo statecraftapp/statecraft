@@ -4,18 +4,9 @@
 
 use super::*;
 
-// Wall-clock cap on the repo's own dependency install.
-//
-// This was unbounded (`output_grouped`, i.e. `timeout: None`) while the Vite
-// build had a 10-minute cap, so a wedged install was invisible to the daemon:
-// only the worker's outer 20-minute SIGKILL fired, with no classification and
-// no logs. With a cap here a slow install fails as "the install timed out" and
-// leaves `install.log` on disk.
-//
-// 15 minutes sits below the worker's outer cap (`BUILD_TIMEOUT_MS`, 20 min in
-// services/journey-worker/src/dsImport/bundlerRunner.ts) so the daemon always
-// wins the race to classify. For scale, a 28-workspace Yarn Berry monorepo
-// installs in well under a minute when build scripts are skipped.
+// Wall-clock cap on repo dependency install (15 min), below the worker's
+// 20-minute `BUILD_TIMEOUT_MS` so the daemon classifies timeouts and leaves
+// `install.log` on disk rather than being SIGKILLed.
 pub(super) const INSTALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15 * 60);
 
 #[derive(Debug, Clone)]
@@ -112,8 +103,8 @@ pub struct InstallOverrides {
     /// [`crate::live_source::sidecar::SidecarEntry::workspace_build_command`]
     /// for the full rationale.
     pub workspace_build_command: Option<String>,
-    /// Scope → registry URL (issue #278). `default` / `*` sets the base
-    /// registry; anything else is treated as a scope. See
+    /// Scope → registry URL. `default` / `*` sets the base registry; anything
+    /// else is treated as a scope. See
     /// [`crate::live_source::manifest::ManifestInstall::registry`].
     pub registry: std::collections::BTreeMap<String, String>,
     /// The version from `install.packageManager: <pm>@<version>`. pnpm and
@@ -487,25 +478,12 @@ pub(super) fn registry_scope(key: &str) -> Option<String> {
 
 /// Render `install.registry` as package-manager CLI flags.
 ///
-/// npm and pnpm both accept `--registry <url>` for the base and
-/// `--@scope:registry=<url>` for a scope; pnpm additionally accepts the
-/// `--config.` prefix, and that is the form measured to work against a
-/// project `.npmrc` that disagrees. The env-var form does not: setting
-/// `npm_config_@scope:registry` had no effect under pnpm with a project
-/// `.npmrc` in play, which is what forced `installCommand` on the repo that
-/// reported this.
-///
-/// **Bun takes the base entry only.** `bun --@scope:registry=<url> install`
-/// is not a parse error — it is silently ignored, measured against bun 1.2.9:
-/// the install went on resolving the scoped package from
-/// `registry.npmjs.org`, while `--registry=<url>` reached the URL given. Bun's
-/// scoped-registry lever is `[install.scopes]` in `bunfig.toml`, a file in the
-/// repo, and Statecraft does not write into the repo it builds. So the scoped
-/// entry is dropped here and reported by [`registry_support_warnings`], on the
-/// rule that a build which ignores something says so.
-///
-/// **Yarn takes neither**, and is handled by [`registry_env`]: Berry rejects
-/// `--registry` as deprecated and reads `YARN_NPM_REGISTRY_SERVER` instead.
+/// - npm/pnpm: base `--registry=` and scoped `--@scope:registry=` (pnpm uses
+///   `--config.` prefix so CLI flags override a project `.npmrc`, unlike env vars).
+/// - Bun: base `--registry=` only; Bun silently ignores `--@scope:registry=`
+///   (scoped registries require `bunfig.toml`), so scoped entries are dropped
+///   here and surfaced by [`registry_support_warnings`].
+/// - Yarn: returns empty; handled via [`registry_env`].
 pub fn registry_flags(
     registry: &std::collections::BTreeMap<String, String>,
     pm: PackageManager,
@@ -531,22 +509,12 @@ pub fn registry_flags(
     out
 }
 
-/// Render `install.registry` as environment variables, for the managers whose
-/// levers are not flags.
+/// Render `install.registry` as environment variables (Yarn only).
 ///
-/// Yarn only. Berry answers `--registry` with `YN0050: The --registry option
-/// is deprecated; prefer setting npmRegistryServer in your .yarnrc.yml file`,
-/// and reads `YARN_NPM_REGISTRY_SERVER` from the environment instead
-/// (measured against yarn 3.8.3). Yarn Classic has no `--registry` on
-/// `install` either but does read npm's `npm_config_registry`, so both are
-/// set: each manager ignores the other's.
-///
-/// The base entry only. Berry's env-var override flattens a setting name to
-/// SCREAMING_SNAKE, and `npmScopes` is a *map*, so there is no name for one of
-/// its members — `YARN_NPM_SCOPES_<SCOPE>_NPM_REGISTRY_SERVER` is refused
-/// outright (`Unrecognized or legacy configuration settings found:
-/// npmScopesScopeyNpmRegistryServer`). Expressing it needs `.yarnrc.yml`, a
-/// file in the repo. See [`registry_support_warnings`].
+/// Sets both `YARN_NPM_REGISTRY_SERVER` (Berry, which rejects `--registry`)
+/// and `npm_config_registry` (Yarn Classic); each ignores the other. Base
+/// registry only: Berry's `npmScopes` map has no env-var spelling and requires
+/// `.yarnrc.yml` (reported by [`registry_support_warnings`]).
 pub fn registry_env(
     registry: &std::collections::BTreeMap<String, String>,
     pm: PackageManager,
@@ -566,13 +534,8 @@ pub fn registry_env(
     }
 }
 
-/// Report the `install.registry` entries this package manager was not given.
-///
-/// A manifest key that parses, validates, renders into `statecraft.yaml` and
-/// then changes nothing is the failure #256 exists to prevent — and the
-/// auth-failure suggestion in `classify_install_error` sends people to this
-/// exact key, so the silence would land on someone who was following our own
-/// advice.
+/// Report `install.registry` entries ignored by this package manager so
+/// users following auth-failure advice aren't met with silent no-ops.
 pub fn registry_support_warnings(
     registry: &std::collections::BTreeMap<String, String>,
     pm: PackageManager,
@@ -833,18 +796,10 @@ pub(super) fn has_node_modules(repo_root: &Path) -> bool {
 }
 
 
-/// Process-global mutex serialising scratch-toolchain `npm install`
-/// invocations. The scratch pkg.json is identical across slugs (vite +
-/// plugin-react/vue + tsconfig-paths + sass-embedded), and concurrent
-/// installs all hit `~/.npm` cache: npm's cache locking isn't robust
-/// enough for our N-builds-at-once shape. Round-2 onboarding observed
-/// transitive `ETARGET nanoid@3.3.12` errors during simultaneous
-/// installs that disappeared when the same scratch dir's install ran
-/// solo. Serialising trades parallelism for reliability; the per-call
-/// cost stays small after the first install warms `~/.npm`. (The user-
-/// repo install path in `install_deps` isn't serialised: pnpm and
-/// yarn-Berry have their own content-addressed stores that handle
-/// concurrency cleanly, and only npm benefits from this.)
+/// Process-global mutex serialising scratch-toolchain `npm install` calls.
+/// Concurrent installs share `~/.npm` where npm's cache locking can fail with
+/// spurious `ETARGET` errors. User-repo installs in `install_deps` are not
+/// serialised (pnpm/Yarn Berry handle concurrency via content-addressed stores).
 pub(super) fn scratch_install_mutex() -> &'static Mutex<()> {
     static MUTEX: OnceLock<Mutex<()>> = OnceLock::new();
     MUTEX.get_or_init(|| Mutex::new(()))
@@ -907,23 +862,13 @@ pub(super) const SHARED_TOOLCHAIN_MAX_AGE: std::time::Duration = std::time::Dura
 /// An install folder left this long by a stopped install is deleted.
 pub(super) const SHARED_TOOLCHAIN_STAGING_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
 
-/// Install the build toolchain (Vite, the framework plugin and
-/// `build.extraPackages`) for `scratch`, and make it resolvable from the
-/// scratch as `scratch/node_modules`.
-///
-/// Uses Statecraft's own npm ([`statecraft_npm`]) because the scratch is a
-/// stand-alone tree with its own package.json: the enclosing repo's pnpm
-/// workspaces or yarn linking must not engage. The user's components still
-/// resolve their deps via Node's upward search into the repo's own
-/// `node_modules/`.
-///
-/// With [`ToolchainHome::Shared`], the install runs in Statecraft's data
-/// folder and the scratch gets only a link, so nothing is installed in the
-/// user's folder.
+/// Install Vite, the framework plugin, and `build.extraPackages` for `scratch`
+/// using [`statecraft_npm`] (so enclosing workspace pnpm/yarn linking does not
+/// engage). With [`ToolchainHome::Shared`], installs in Statecraft's data dir
+/// and links `scratch/node_modules`.
 pub(super) async fn ensure_scratch_toolchain(
     scratch: &Path,
-    // `build.extraPackages`. These are merged into the scratch
-    // `package.json`, so a failure here is not necessarily ours (issue #263).
+    // Merged into scratch `package.json`, so failures here may stem from user deps.
     extra_packages: &std::collections::BTreeMap<String, String>,
     registry: Option<&Arc<BuildProcessRegistry>>,
     home: ToolchainHome<'_>,
@@ -1137,16 +1082,9 @@ pub(super) async fn install_toolchain_in(
                 extra_packages,
             ));
         }
-        // Auto-retry on ETARGET ("No matching version found"): npm resolved a
-        // pinned dependency against a stale or mid-propagation packument
-        // cache, most often right after a fresh `vue` patch publish, where
-        // the lockstep `@vue/compiler-*` siblings haven't propagated yet
-        // (#177). The exact-version compiler pin makes this rare, but a
-        // stale local cache can still miss a just-published exact version.
-        // Wipe the lock (so npm re-resolves rather than trusting a lock that
-        // pins the unfound version) and retry once with `--prefer-online` to
-        // force fresh registry metadata. Unlike the arborist/ENOTEMPTY bugs
-        // this is genuinely transient, so the retry frequently succeeds.
+        // Auto-retry on ETARGET: stale/mid-propagation packument cache (e.g.
+        // freshly published lockstep `@vue/compiler-*` siblings). Wipe lockfile
+        // and retry once with `--prefer-online` for fresh registry metadata.
         if is_etarget(&stderr) {
             tracing::info!(
                 "[scratch:{}] npm install hit ETARGET (stale/propagating packument); wiping lockfile and retrying once with --prefer-online",
@@ -1185,22 +1123,11 @@ pub(super) async fn install_toolchain_in(
     Ok(())
 }
 
-/// Verify the engine's `host_peer_deps` exist in `<install_cwd>/node_modules/`.
-///
-/// Called after `install_deps` (the user's repo install) and before
-/// `vite build`. The peers are packages whose lookup is anchored at
-/// `install_cwd` rather than the scratch: for Macaron this includes
-/// `@macaron-css/core` (user-declared, plus its transitive
-/// `@vanilla-extract/css`) and `@babel/preset-typescript` (userland
-/// peer the demo author has to add directly). A missing peer at this
-/// stage means the user's `npm install` either failed silently or the
-/// package isn't declared in their `package.json`; either way, surface
-/// it now with a clean remediation rather than letting vite fail later
-/// with a misleading engine-config error.
-///
-/// Returns `Ok(())` for engines with no `host_peer_deps` (the common
-/// case: most engines resolve everything relative to their own plugin
-/// location in the scratch).
+/// Verify that the engine's `host_peer_deps` exist in `<install_cwd>/node_modules/`
+/// after `install_deps` and before `vite build`. Catches missing peers for
+/// engines whose lookup anchors at `install_cwd` rather than the scratch (e.g.
+/// Macaron) before Vite fails with a misleading config error. No-op when
+/// `host_peer_deps` is empty.
 pub(super) fn verify_host_peer_deps(
     install_cwd: &Path,
     css_engine: Option<&crate::importer::css_engines::CssEngineSpec>,
@@ -1269,11 +1196,8 @@ pub(super) async fn run_scratch_npm_install(
     registry: Option<&Arc<BuildProcessRegistry>>,
     prefer_online: bool,
 ) -> Result<std::process::Output, ImportError> {
-    // `--prefer-offline` (default) uses the local packument cache when
-    // present, which is fast and correct for the warm case. `--prefer-online`
-    // forces a fresh metadata fetch, used only by the ETARGET auto-retry,
-    // where the cause is a stale-cache or mid-propagation view of a
-    // just-published version (#177).
+    // `--prefer-offline` uses the local packument cache; `--prefer-online`
+    // forces a fresh fetch on ETARGET auto-retry (stale cache / mid-propagation).
     let cache_pref = if prefer_online {
         "--prefer-online"
     } else {
@@ -1296,19 +1220,9 @@ pub(super) async fn run_scratch_npm_install(
     })
 }
 
-/// Spawn the scratch-toolchain install using pnpm instead of npm.
-/// Used only as the auto-recovery path when the npm install hits the
-/// rollup-native "Invalid Version" arborist bug (see
-/// [`is_npm_arborist_invalid_version`]): pnpm doesn't share npm's
-/// arborist resolver and installs the same scratch `package.json`
-/// cleanly. Prefers `corepack pnpm` (matching the user-repo install path)
-/// so we don't depend on a globally-installed pnpm shim.
-///
-/// Deliberately runs under the daemon's / container's Node (no
-/// `node_manager` wrapping): like `run_scratch_npm_install`, this installs
-/// Statecraft's own Vite toolchain, which only has to run under the
-/// repo-pinned Node when `vite build` later executes. The install step
-/// itself is Node-version-agnostic, the same seam as the npm scratch install.
+/// Spawn the scratch-toolchain install via pnpm as auto-recovery when npm hits
+/// [`is_npm_arborist_invalid_version`]. Prefers `corepack pnpm` and runs under
+/// the daemon's Node (matching `run_scratch_npm_install`).
 pub(super) async fn run_scratch_pnpm_install(
     scratch: &Path,
     registry: Option<&Arc<BuildProcessRegistry>>,
@@ -1340,31 +1254,13 @@ pub(super) async fn run_scratch_pnpm_install(
     })
 }
 
-/// Re-run the repo install with pnpm after npm hit the npm 11 `ruleset`
-/// resolver bug ([`is_npm11_ruleset_bug`]). The repro repo (`primer/react`,
-/// lockfile-less, `packageManager: npm@11`) pins npm, so the hard part is
-/// getting pnpm to run at all against that field (sibling issue #170's "This
-/// project is configured to use npm" hard error).
+/// Retry the repo install with pnpm after npm hits [`is_npm11_ruleset_bug`].
 ///
-/// The knob is the env var `COREPACK_ENABLE_STRICT=0`: pnpm's
-/// `package-manager-strict` setting defaults to
-/// `process.env.COREPACK_ENABLE_STRICT !== "0"`, so setting it to `0`
-/// downgrades the hard error to a warning and lets pnpm install.
-///
-/// This prefers system `pnpm` over `corepack pnpm`, unlike
-/// [`run_scratch_pnpm_install`]. Verified with pnpm 10.33 against an
-/// npm@11-pinned package.json: `corepack pnpm` consumes
-/// `COREPACK_ENABLE_STRICT` for its own pm-matching and its bundled pnpm still
-/// hard-errors on the field, even with `COREPACK_ENABLE_PROJECT_SPEC=0`, while
-/// system pnpm honours the var and installs cleanly. Corepack is a last resort
-/// when no system pnpm is on PATH.
-///
-/// The strict-check bypass lives only here, in the auto-retry path. The
-/// explicit `install.packageManager` override path is left untouched (#170 is
-/// tracked separately).
-///
-/// Routes through `node_manager::build_command` so the repo's Node-version
-/// pin is honoured, matching the primary install path in [`install_deps`].
+/// Sets `COREPACK_ENABLE_STRICT=0` so pnpm downgrades its `packageManager: npm`
+/// mismatch check from an error to a warning, and prefers system `pnpm` over
+/// `corepack pnpm` (which consumes that env var itself and still hard-errors on
+/// npm-pinned repos). Routes through `node_manager::build_command` to honour
+/// any repo Node-version pin.
 pub(super) async fn run_repo_pnpm_fallback_install(
     install_cwd: &Path,
     run_install_scripts: bool,
@@ -1382,10 +1278,8 @@ pub(super) async fn run_repo_pnpm_fallback_install(
     };
     cmd.current_dir(install_cwd)
         .args(["install", "--prefer-offline"])
-        // pnpm's `package-manager-strict` defaults to
-        // `COREPACK_ENABLE_STRICT !== "0"`; `0` turns the repo's npm-pinned
-        // `packageManager` field from a hard error into a warning so the
-        // fallback can run (#170 wall).
+        // Downgrade pnpm's `package-manager-strict` check from error to warning
+        // so fallback can run on npm-pinned repos.
         .env("COREPACK_ENABLE_STRICT", "0")
         // For the corepack last-resort branch: ignore the field for version
         // selection and don't block on a download prompt (no-ops for system
@@ -1522,16 +1416,9 @@ pub(super) fn toolchain_install_error(
         };
     }
 
-    // ERESOLVE with `extraPackages` declared. The generic arm below says no
-    // manifest change can fix a scratch-install failure, true when the
-    // scratch `package.json` is entirely ours, and false the moment the author
-    // declares `extraPackages`, because those entries are merged into that
-    // very file, last, so they win (issue #263). `insub/shadcn-nuxt-starter`
-    // pinned `unocss@0.61.5` against the `vite@7.3.6` we install beside it;
-    // removing the entry fixed the build the generic text said was unfixable.
-    // It matters more than a wording slip: `bundlerRunner.ts` reads the
-    // generic title as "stop, do not touch proposed_config", so the DS-import
-    // agent gave up on a one-line manifest edit. Hence a distinct title.
+    // ERESOLVE with `extraPackages` declared: those entries are merged last
+    // into scratch `package.json`, so conflicts are manifest-fixable. Give a
+    // distinct title so `bundlerRunner.ts` does not treat it as unfixable.
     if is_eresolve(stderr) && !extra_packages.is_empty() {
         let declared = extra_packages
             .iter()
@@ -1618,49 +1505,27 @@ pub(super) fn is_enotempty_rmdir(stderr: &str) -> bool {
     lower.contains("enotempty") && (lower.contains("rmdir") || lower.contains("errno -66"))
 }
 
-/// True when the install stderr is an npm `ETARGET`, "No matching version
-/// found for <pkg>@<range>". This is the transient registry-propagation /
-/// stale-cache class (#177): the version exists on the registry but npm's
-/// view (local cache or a mid-propagation mirror) hasn't caught up. Matched
-/// on either the error code or the message text, since npm's wording has
-/// shifted across versions.
+/// True when stderr is an npm `ETARGET` ("No matching version found"), matching
+/// either code or message text for stale-cache / mid-propagation registry errors.
 pub(super) fn is_etarget(stderr: &str) -> bool {
     let lower = stderr.to_ascii_lowercase();
     lower.contains("etarget") || lower.contains("no matching version found")
 }
 
-/// True when the install stderr is an npm `ERESOLVE`, a peer-dependency
-/// conflict npm couldn't reconcile. Unlike every other signature in this
-/// file, an ERESOLVE in the scratch install can be the author's fault:
-/// `build.extraPackages` entries are merged into the scratch `package.json`
-/// last, so an entry pinned against the wrong major conflicts with the Vite
-/// we install beside it (issue #263, `insub/shadcn-nuxt-starter`:
-/// `unocss@0.61.5` against `vite@7.3.6`). Matched on the code and the message
-/// text, since npm prints both.
+/// True when stderr is an npm `ERESOLVE` peer-dependency conflict (which in
+/// scratch installs can be caused by `build.extraPackages` conflicting with Vite).
 pub(super) fn is_eresolve(stderr: &str) -> bool {
     let lower = stderr.to_ascii_lowercase();
     lower.contains("eresolve") || lower.contains("could not resolve dependency")
 }
 
-/// True when the install stderr is npm's rollup-native "Invalid Version"
-/// arborist bug: npm 11 (and adjacent versions) on Node 22+ chokes
-/// resolving rollup's platform-specific optional native packages
-/// (`@rollup/rollup-<platform>`) and emits a bare `npm error Invalid
-/// Version:` with an empty version string. pnpm/yarn don't share
-/// arborist and install the same tree cleanly, so the scratch-toolchain
-/// install auto-recovers by retrying with pnpm.
+/// True when stderr matches npm's rollup-native arborist `Invalid Version` bug
+/// (Node 22+ / npm 11 failing on optional `@rollup/rollup-<platform>` packages),
+/// which triggers a pnpm fallback retry for the scratch toolchain.
 ///
-/// We require the `invalid version` text plus either an arborist/rollup
-/// tell or the bare empty-version signature, so we don't misfire on
-/// unrelated "invalid version" strings, notably the pnpm `catalog:`
-/// protocol error, which we explicitly exclude.
-///
-/// The bare-empty-version branch matters because npm's default loglevel
-/// routes the arborist/rollup stack to the debug log file, not stderr:
-/// all stderr carries is `npm error Invalid Version:` with nothing after
-/// the colon. semver only throws an empty-string `Invalid Version` on the
-/// rollup-native `canDedupe` path, so the bare form is itself a sufficient
-/// tell once `catalog:` is excluded.
+/// Requires `invalid version` (excluding pnpm `catalog:` errors) plus either an
+/// arborist/rollup token or a bare `invalid version:` with nothing after the
+/// colon (default npm loglevel puts the stack in the debug log, not stderr).
 pub(super) fn is_npm_arborist_invalid_version(stderr: &str) -> bool {
     let lower = stderr.to_ascii_lowercase();
     if !lower.contains("invalid version") {
@@ -1688,21 +1553,10 @@ pub(super) fn is_npm_arborist_invalid_version(stderr: &str) -> bool {
         .any(|(_, rest)| rest.trim().is_empty())
 }
 
-/// True when stderr carries npm 11's `ruleset`-undefined arborist crash:
-///
-/// ```text
-/// npm error Cannot read properties of undefined (reading 'ruleset')
-/// ```
-///
-/// A second npm-11 resolver bug (distinct from the `Link.matches` null
-/// crash classified in [`classify_install_error`] and the rollup-native
-/// `Invalid Version` bug in [`is_npm_arborist_invalid_version`]) that
-/// fires on lockfile-less repos pinning `packageManager: npm@11`. npm
-/// exits non-zero before installing anything; pnpm/yarn don't share
-/// arborist and resolve the same `package.json` cleanly. The repo
-/// install auto-recovers by retrying with pnpm; see the retry branch in
-/// [`install_deps`]. Single source of truth for the signature so the
-/// classifier arm and the retry gate can't drift.
+/// True when stderr matches npm 11's `ruleset`-undefined arborist crash
+/// (`Cannot read properties of undefined (reading 'ruleset')`), which fires on
+/// lockfile-less repos pinning `npm@11` and triggers a pnpm fallback retry in
+/// [`install_deps`]. Shared by both the retry gate and [`classify_install_error`].
 pub(super) fn is_npm11_ruleset_bug(stderr: &str) -> bool {
     let lower = stderr.to_ascii_lowercase();
     lower.contains("cannot read properties of undefined") && lower.contains("ruleset")
@@ -1826,18 +1680,10 @@ mod node_problem_error_tests {
     }
 }
 
-/// Pre-flight Node-version gate, run once per build before the install
-/// dispatch, so it covers every install mode: default install, custom
-/// `installCommand`, `--skip-install`, and the shortcut for an already
-/// populated `node_modules`. The wrapped `vite build` and workspace-build
-/// spawns downstream need the right Node in all of those branches.
-///
-/// See [`crate::node_manager::choose_node`]. Only the `node:` block of
-/// statecraft.yaml is read: without one, the running Node is used. With one,
-/// the running Node is used when it is that version. Otherwise the block's
-/// manager runs its exact version, if that version is installed. Every other
-/// case stops the build with a message naming what to do. Nothing here
-/// installs Node.
+/// Pre-flight Node-version gate run once per build before install dispatch
+/// (covering default install, `installCommand`, `--skip-install`, and cached
+/// `node_modules`). Uses running Node or the installed `node:` manager version
+/// (never installs Node); stops with an actionable error otherwise.
 pub(super) async fn preflight_node_pin(
     install_cwd: &Path,
     repo_bundler: bool,
@@ -1888,27 +1734,14 @@ pub(super) fn parse_yarn_major(version_output: &str) -> Option<u32> {
     line.split('.').next()?.parse::<u32>().ok()
 }
 
-/// Ask the actual yarn binary its major version, invoked exactly the way the
-/// install will (Corepack vs direct, from `install_cwd`, with the same
-/// download-prompt suppression). This is the "ask, don't guess" replacement for
-/// the old lockfile-header / `.yarnrc.yml` heuristics (#179 A2): only Yarn 1
-/// (Classic) both needs and accepts `--ignore-optional`; Yarn 2+ (Berry)
-/// rejects it. A lockfile or repo marker can lie about which yarn actually
-/// runs (neo-brutalism ships a v1-format lockfile but the installed yarn is
-/// Berry); only the binary itself can't. Returns `None` when yarn can't be run
-/// or its output is unparseable; callers treat that as "unknown, add no
-/// Classic-only flags", so the install then fails for the real reason (e.g.
-/// yarn-not-on-PATH) rather than on a bogus flag.
+/// Determine the major version of the yarn binary that will run.
 ///
-/// **`pinned` is not optional context, it is the answer.** Issue #294 pins
-/// yarn classic for a v1 lockfile, and the install then runs
-/// `corepack yarn@1.22.22`. Asking a bare `corepack yarn` its version resolves
-/// through the Last Known Good file instead — the exact Berry 3.8.3 the pin
-/// exists to displace — so the probe reported 3 for an install about to run 1,
-/// which skips `--ignore-optional` and `--pure-lockfile` and passes
-/// `--mode=skip-build` to a binary that rejects it. The pin *is* the version
-/// that will run, so it is read directly; the binary is only asked when nothing
-/// pinned one, and a pin we cannot parse falls through to asking that pin.
+/// Parses `pinned` directly when present (probing bare `corepack yarn` would
+/// read Corepack's Last Known Good version rather than the `yarn@<pinned>`
+/// spec the install actually invokes). Otherwise queries the binary directly
+/// rather than guessing from lockfiles, since Yarn 1 (`--ignore-optional`) and
+/// Berry (`--mode=skip-build`) reject each other's flags. Returns `None` on
+/// failure so callers omit version-specific flags.
 pub(super) async fn yarn_major_version(
     install_cwd: &Path,
     corepack: bool,
@@ -1952,18 +1785,9 @@ if [ -n "$b" ]; then printf 'real=%s\n' "$(readlink -f "$b" 2>/dev/null || echo 
 printf 'version=%s\n' "$(__PM__ --version 2>/dev/null | tail -1)"
 "#;
 
-/// Read corepack's Last Known Good file, which decides which package-manager
-/// version runs when a repo pins none.
-///
-/// Corepack resolves in three steps: this file if it exists, then its own
-/// bundled default if `COREPACK_DEFAULT_TO_LATEST=0`, then whatever the npm
-/// registry currently calls `latest`. Step one never re-checks, so a version
-/// cached once stays pinned indefinitely. One machine ran a pnpm build with a
-/// crashing `doFetchToStore` for eleven weeks after it had been superseded.
-///
-/// This only reads the file. Editing it would change the package manager for
-/// every other project on the machine, and concurrent builds are not serialised
-/// against each other.
+/// Read corepack's `lastKnownGood.json` (diagnostic only; never mutated so we
+/// don't affect other projects or race concurrent builds). Corepack caches its
+/// unpinned resolution here indefinitely.
 pub(super) fn corepack_last_known_good() -> Option<String> {
     let base = std::env::var_os("COREPACK_HOME")
         .map(PathBuf::from)
@@ -1976,21 +1800,10 @@ pub(super) fn corepack_last_known_good() -> Option<String> {
     Some(raw.split_whitespace().collect::<Vec<_>>().join(" "))
 }
 
-/// Answer "which package-manager build is about to run, and who chose it?"
-/// before running it.
-///
-/// Nothing used to record this. The name (`pnpm`) comes from the lockfile, but
-/// the version behind that name is corepack's business, and until a build
-/// crashed inside pnpm's own code the only trace of which version had run was a
-/// path buried in a stack frame. The most useful line here is the resolved
-/// path: a corepack shim and a real binary of the same name behave very
-/// differently when the version is wrong, and they routinely sit one PATH entry
-/// apart.
-///
-/// Resolution goes through `build_sh_command` so the PATH assembly matches the
-/// one the install will use. The daemon's own PATH answers a different question
-/// whenever the repo pins a Node version. Best-effort throughout: every failure
-/// degrades to a shorter string rather than an error.
+/// Probe the resolved path, symlink target, and version of `bin` before
+/// running install. Routes through `build_sh_command` so PATH matches the
+/// actual install (including any pinned Node version). Best-effort: failures
+/// degrade to a shorter string rather than an error.
 pub(super) async fn probe_toolchain_provenance(bin: &str, install_cwd: &Path) -> String {
     let mut out = String::new();
     // `bin` is a fixed binary name from `PackageManager::binary()`, or a token
@@ -2065,34 +1878,13 @@ pub(super) fn known_good_version(pm: PackageManager) -> Option<&'static str> {
     }
 }
 
-/// Does this output show the package manager crashing inside its own code,
-/// as opposed to reporting a problem with the repo?
-///
-/// The two need opposite responses. A repo problem is fixed by changing the
-/// repo or the config; a broken package-manager build is fixed only by running
-/// a different version, and re-running or changing config will not get past it.
-/// A design-system import once burned its whole attempt budget on the latter
-/// while being told to try lockfile flags.
-///
-/// Three gates, in order of signal strength:
-///
-/// 1. **A diagnostic code means it did not crash.** A package manager that got
-///    far enough to classify a failure emits `ERR_PNPM_*` or a lifecycle marker
-///    instead of a stack trace. These never accompany an uncaught throw and are
-///    the higher-confidence branch, so they win outright. They are also the
-///    false-positive guard: a repo's own postinstall script can throw an
-///    identical `TypeError`, but both pnpm and npm always label a lifecycle
-///    failure as one.
-/// 2. **A JavaScript runtime-error marker** must be present.
-/// 3. **The topmost stack frame** must sit inside a package-manager
-///    distribution. This gate does most of the work: a dependency's install
-///    script that throws has its top frame in the script, with package-manager
-///    frames only further down, if at all.
-///
-/// npm's own `node_modules/npm/lib` and `@npmcli/arborist` paths are
-/// deliberately absent from the frame list. Those crashes have narrower
-/// predicates with better advice, and matching them here would let this steal
-/// their classification depending on arm ordering.
+/// Returns true when install output indicates an uncaught crash inside the
+/// package manager itself (requiring a different PM version) rather than a
+/// repo/lifecycle error:
+/// 1. Reject if a PM diagnostic code (`ERR_PNPM_*`) or lifecycle marker is present.
+/// 2. Require a JS runtime-error marker.
+/// 3. Require the topmost stack frame to be inside a package-manager distribution
+///    (excluding `npm/lib` and `@npmcli/arborist`, which have narrower handlers).
 pub(super) fn is_package_manager_internal_crash(output: &str) -> bool {
     let lower = output.to_lowercase();
 
@@ -2131,22 +1923,10 @@ pub(super) fn is_package_manager_internal_crash(output: &str) -> bool {
         .is_some_and(frame_is_package_manager_dist)
 }
 
-/// A crash inside the package manager's content-addressable store, rather
-/// than a broken build of the package manager itself.
-///
-/// The two look identical to [`is_package_manager_internal_crash`]: an
-/// uncaught JS throw with its top frame in the manager's own dist, but they
-/// have opposite remedies, and the generic advice ("your machine has cached a
-/// broken build; pin a version") is actively wrong here. Two design-system
-/// imports followed it and reported a broken `pnpm@11.24.0` to the user; the
-/// real cause was a corrupt `~/Library/pnpm/store/v11/index.db`, the pinned
-/// retry to `11.23.0` failed at the identical line, and every version would
-/// have. The store is shared by every project on the machine, so the failure
-/// follows the user around until someone names it.
-///
-/// Deliberately narrow: the message must name the store-fetch path and read
-/// like a missing entry. A broad "mentions the store" match would swallow
-/// genuine package-manager bugs whose stack happens to pass through it.
+/// Detect crashes caused by a corrupt shared package-manager store (e.g.
+/// pnpm's `index.db`), which look like [`is_package_manager_internal_crash`]
+/// but cannot be fixed by pinning another PM version. Kept narrow to the
+/// store-fetch missing-entry pattern so genuine PM bugs aren't misclassified.
 pub(super) fn is_package_manager_store_corruption(output: &str) -> bool {
     let lower = output.to_lowercase();
     if !is_package_manager_internal_crash(output) {
@@ -2172,27 +1952,16 @@ pub(super) fn frame_is_package_manager_dist(frame: &str) -> bool {
         || f.contains("/yarn/lib/cli.js")
 }
 
-/// Re-run the repo install with an explicitly pinned package-manager version,
-/// after the one the environment chose crashed inside its own code.
-///
-/// `corepack <pm>@<version>` is the only form immune to a poisoned Last Known
-/// Good file: an explicit command-line spec outranks both that file and the
-/// repo's `packageManager` field in corepack's resolution order. No environment
-/// variable achieves this: `COREPACK_DEFAULT_TO_LATEST=0` governs a later step
-/// and cannot dislodge a cached version.
-///
-/// Deliberately does not touch `node_modules` or any lockfile. The npm-11
-/// retry wipes both, but only because lockfile-lessness is that bug's
-/// precondition; this signature says nothing at all about the state of the
-/// repo, and a wipe would turn a recoverable crash into a missing-lockfile
-/// failure for every repo installing with `--frozen-lockfile`.
+/// Re-run the repo install with an explicitly pinned `corepack <pm>@<version>`
+/// after an internal PM crash. An explicit spec outranks both `lastKnownGood.json`
+/// and `packageManager`. Leaves `node_modules` and lockfiles intact so
+/// `--frozen-lockfile` repos aren't broken.
 pub(super) async fn run_pinned_pm_install(
     install_cwd: &Path,
     pm: PackageManager,
     version: &str,
     run_install_scripts: bool,
-    // The retry must install from the same registries the first attempt did,
-    // or a recovery path silently resolves from somewhere else (issue #278).
+    // Keep the same registries as the first attempt so recovery doesn't silently switch sources.
     npm_registries: &std::collections::BTreeMap<String, String>,
     registry: Option<&Arc<BuildProcessRegistry>>,
 ) -> Result<std::process::Output, ImportError> {
@@ -2212,10 +1981,7 @@ pub(super) async fn run_pinned_pm_install(
             "--prefer-offline",
             "--config.confirm-modules-purge=false",
             "--config.strict-dep-builds=false",
-            // Same rationale as `install_deps` (issue #287), and it matters
-            // more here: this retry exists because the package manager already
-            // crashed once, and letting the repo's `packageManager` pin re-fetch
-            // is one of the ways it does that.
+            // Prevent pnpm's self-switcher from re-fetching the repo's pinned version.
             "--config.manage-package-manager-versions=false",
         ]);
     }
@@ -2280,35 +2046,12 @@ pub(super) const LOCKFILE_NAMES: &[&str] = &[
     "bun.lock",
 ];
 
-/// Preserve the repo's lockfiles across an install.
+/// Snapshots and restores repo lockfiles across an install so package managers
+/// cannot leave modified or newly-created lockfiles behind.
 ///
-/// Statecraft must not modify the repo it builds, and installing is the one
-/// step that does. A package manager treats the lockfile as its output, so
-/// `npm install` in a brownfield checkout leaves a diff behind whether or not
-/// anyone asked. Measured on `baserow`: the manifest's own
-/// `npm install --ignore-scripts --legacy-peer-deps` rewrote the repo's
-/// `yarn.lock` by 2,037 insertions / 4,166 deletions (npm 7+ keeps a yarn.lock
-/// in sync with its own resolution) and dropped a `package-lock.json` beside
-/// it, on every build. Someone who never ran an install could then commit a
-/// corrupted dependency graph.
-///
-/// Flags do not fix it, and this was measured rather than assumed: `--no-save`
-/// rewrote that yarn.lock byte-for-byte identically to the control, and
-/// `--no-package-lock` left it alone but failed the install outright
-/// (`ERR_INVALID_ARG_TYPE`). npm has no read-but-do-not-write mode short of
-/// `npm ci`, which deletes `node_modules` and hard-fails on a stale lockfile,
-/// too destructive for a build the engineer did not ask for. Only yarn classic
-/// has a clean flag (`--pure-lockfile`).
-///
-/// So capture and restore instead. The scope is deliberately narrow: only files
-/// a package manager owns, only around the install spawn, and only in the two
-/// directories an install can write one: the install cwd, and the repo root
-/// above it, since a pnpm/yarn workspace keeps its lockfile at the root while
-/// `install.installCwd` points at a package.
-///
-/// A file that was absent before and exists after is removed rather than kept.
-/// An unexpected `package-lock.json` in a yarn repo is the same defect as a
-/// rewritten one, and it is the form the daemon actually produced.
+/// Captures only lockfiles in the install cwd and the repo root above it.
+/// Any lockfile created during the install that did not exist beforehand is
+/// removed on drop/restore.
 pub(super) struct LockfileGuard {
     /// `None` means the file did not exist when we captured. The `SystemTime`
     /// is the file's mtime, restored alongside the bytes; see `restore`.
@@ -2506,8 +2249,7 @@ pub(super) async fn install_deps(
     scratch: &Path,
     toolchain: &ToolchainInfo,
     run_install_scripts: bool,
-    // The manifest's `install.registry` map (issue #278), rendered to flags by
-    // `registry_flags` on the arm for whichever package manager is chosen.
+    // Manifest `install.registry` map, rendered to flags by `registry_flags`.
     npm_registries: &std::collections::BTreeMap<String, String>,
     registry: Option<&Arc<BuildProcessRegistry>>,
 ) -> Result<(), ImportError> {
@@ -2520,21 +2262,10 @@ pub(super) async fn install_deps(
     // from `node:` (if one is needed) is installed and
     // `node_manager::build_command` wraps the spawns below with it.
     let bin = toolchain.package_manager.binary();
-    // When the project pins a `packageManager` and Corepack is on PATH
-    // we invoke `corepack <pm> install ...`. This bypasses the
-    // `corepack enable`-installed shims (and the system pm fallback)
-    // entirely: Corepack reads the version straight from the
-    // package.json under `cwd` and downloads it on demand. The bin
-    // string we surface to the classifier and install.log stays
-    // `<pm>` (not `corepack <pm>`) since that's what the user thinks
-    // of their package manager as.
-    //
-    // `node_manager::build_command` wraps the binary with the version
-    // manager named in statecraft.yaml `node:` when the running Node is
-    // not that version. No-op otherwise.
-    // Record which build of `<pm>` is about to run before running it; see
-    // `probe_toolchain_provenance`. Cheap, bounded, and the only thing that
-    // names the cause when the package manager itself is the problem.
+    // When `toolchain.corepack` is true we invoke `corepack <pm> ...` directly
+    // (wrapped by `node_manager::build_command` when `node:` pins a version),
+    // while keeping `bin` as `<pm>` for logs and error classification. Record
+    // the resolved binary/version provenance up front for install diagnostics.
     let provenance = probe_toolchain_provenance(bin, install_cwd).await;
     tracing::info!(
         "[bundler] install toolchain in {}: {}",
@@ -2544,10 +2275,8 @@ pub(super) async fn install_deps(
 
     let mut cmd = if toolchain.corepack {
         let mut c = crate::node_manager::build_command("corepack", install_cwd);
-        // `corepack <pm>@<exact>` outranks both corepack's Last Known Good file
-        // and an absent `packageManager` field — the two things that between
-        // them ran Berry 3.8.3 against a v1 yarn.lock in issue #294. With no
-        // pin this is the bare `corepack <pm>` it has always been.
+        // `corepack <pm>@<exact>` outranks both `lastKnownGood.json` and an
+        // absent `packageManager` field.
         match &toolchain.pinned_version {
             Some(v) => c.arg(format!("{bin}@{v}")),
             None => c.arg(bin),
@@ -2581,57 +2310,21 @@ pub(super) async fn install_deps(
         PackageManager::Pnpm => {
             cmd.args(["install", "--prefer-offline"]);
             // pnpm ≥9.3 refuses to run when a `packageManager` field names a
-            // different manager ("This project is configured to use npm…").
-            // It walks up from cwd, so the offending field can live at a
-            // workspace root above `install_cwd`, which we can't reliably read
-            // ourselves. Whenever we're invoking the system pnpm directly
-            // (`corepack == false`, i.e. the manifest's explicit
-            // `install.packageManager: pnpm` override, our own documented
-            // recovery for the npm-11 arborist crash), disable the strict
-            // check: the override is intentional, and the flag is a no-op on
-            // repos with no `packageManager` field. Going through Corepack
-            // instead means the field said pnpm, so the check can't fire.
+            // different manager. Disable strict check when invoking system pnpm
+            // directly (explicit `install.packageManager: pnpm` override).
             if !toolchain.corepack {
                 cmd.arg("--config.package-manager-strict=false");
             }
-            // pnpm asks before purging a `node_modules` it doesn't recognise,
-            // which it finds whenever the previous install used a different
-            // pnpm version or store layout. The daemon has no terminal to
-            // answer with, so pnpm aborts
-            // (`ERR_PNPM_ABORTED_REMOVE_MODULES_DIR_NO_TTY`) and the build
-            // fails for a reason unrelated to the repo. Answer it up front.
-            // A machine hits this the first time its pnpm version changes,
-            // so immediately after any pin lands.
+            // Non-interactive daemon cannot answer pnpm's node_modules purge prompt.
             cmd.arg("--config.confirm-modules-purge=false");
-            // pnpm 11 turned "a dependency wanted to run a build script and I
-            // skipped it" from a warning into a hard error
-            // (`ERR_PNPM_IGNORED_BUILDS`). For Statecraft that is pure noise:
-            // the install above already passes `--ignore-scripts` by default,
-            // so we are being failed for doing exactly what we asked for. It is
-            // also not rare: 5 of the 22 demo repos hit it on esbuild alone,
-            // and an arbitrary brownfield repo has no reason to carry the
-            // `onlyBuiltDependencies` allow-list that would satisfy it.
-            // Restores pnpm 10's behaviour: still warns, doesn't fail.
+            // Restore pnpm 10's warning-only behavior for skipped build scripts
+            // (pnpm 11 turned `--ignore-scripts` into `ERR_PNPM_IGNORED_BUILDS`).
             cmd.arg("--config.strict-dep-builds=false");
-            // A repo's `packageManager` field re-triggers pnpm's own
-            // self-switcher, which fetches that exact version and runs it. We
-            // have already chosen the version by this point — that is the whole
-            // of "the package-manager version is chosen, never inherited" — so
-            // the switcher can only disagree with us. When it disagrees badly
-            // the failure is opaque: `element-hq/compound-web` pins
-            // `pnpm@12.3.4`, the fetch lands a shim with no shebang, and every
-            // install dies `ENOEXEC` naming the shim rather than the pin
-            // (issue #287). The documented escape hatch was an explicit
-            // `installCommand`, which is a bad trade: it suppresses
-            // `install.packageManager` entirely, so the author loses the
-            // version selection they were reaching for.
+            // Disable pnpm's self-switcher: we already chose the PM version,
+            // and re-fetching a repo's `packageManager` pin can land an
+            // unexecutable shim (`ENOEXEC`).
             cmd.arg("--config.manage-package-manager-versions=false");
-            // Issue #278. A private scope routed by a committed `.npmrc` is
-            // ordinary for a company design system, and the packages are just
-            // as ordinarily mirrored on public npm at matching versions, so a
-            // scope redirect is all an import needs. The `--config.` form is
-            // the one measured to beat a project `.npmrc`; the env-var form
-            // does not.
+            // `--config.` flags override a project `.npmrc` (env vars do not).
             for flag in registry_flags(npm_registries, PackageManager::Pnpm) {
                 cmd.arg(flag);
             }
@@ -2640,19 +2333,15 @@ pub(super) async fn install_deps(
             }
         }
         PackageManager::Yarn => {
-            // Issue #278. Yarn takes neither of `registry_flags`' forms; see
-            // `registry_env` for the measurements. Berry reads
-            // `YARN_NPM_REGISTRY_SERVER`, Classic reads `npm_config_registry`,
-            // and a scoped entry reaches neither — `registry_support_warnings`
-            // reports that rather than letting the key look applied.
+            // Yarn accepts registry overrides via env only (`YARN_NPM_REGISTRY_SERVER`
+            // for Berry, `npm_config_registry` for Classic); scoped entries are
+            // reported via `registry_support_warnings`.
             for (k, v) in registry_env(npm_registries, PackageManager::Yarn) {
                 cmd.env(k, v);
             }
             cmd.args(["install", "--silent"]);
-            // Ask the actual binary its version rather than guessing from the
-            // lockfile header or repo config (#179 A2: neo-brutalism ships a
-            // v1-format lockfile but the installed yarn is Berry, so every
-            // file/marker heuristic misfires; only the binary knows).
+            // Query the binary directly rather than guessing from lockfile format
+            // (a repo can have a v1 lockfile while running Berry).
             let yarn_major = yarn_major_version(
                 install_cwd,
                 toolchain.corepack,
@@ -2660,22 +2349,10 @@ pub(super) async fn install_deps(
             )
             .await;
             if !run_install_scripts {
-                // `npm_config_ignore_scripts` is a Yarn 1 mechanism; Berry
-                // does not read it. On a Berry monorepo every package's build
-                // script still ran, so a design-system import sat through
-                // node-gyp compiles (`ttf2woff2`) and React Native
-                // postinstalls it believed it had disabled, and blew the
-                // 20-minute build cap on install alone.
-                //
-                // Berry's equivalent is `--mode=skip-build`, not
-                // `enableScripts: false`: yarn's docs note that setting
-                // changes the content of the generated artifacts, while
-                // skip-build only skips running the scripts, which is what a
-                // throwaway CI install wants.
-                //
-                // On an unknown version, add nothing, as with
-                // `--ignore-optional` below: `--mode=skip-build` breaks a
-                // Yarn 1 install, while a missing flag only means a slow one.
+                // `npm_config_ignore_scripts` is Yarn 1 only; Berry needs
+                // `--mode=skip-build` (unlike `enableScripts: false`, it skips
+                // running scripts without altering generated artifacts). Omit
+                // when `yarn_major` is unknown since Yarn 1 rejects the flag.
                 cmd.env("npm_config_ignore_scripts", "true");
                 if matches!(yarn_major, Some(major) if major >= 2) {
                     cmd.arg("--mode=skip-build");
@@ -2913,14 +2590,8 @@ pub(super) async fn run_install_command(
     repo_root: &Path,
     scratch: &Path,
     command: &str,
-    // The manifest's `install.registry` (issue #278). Only the default entry
-    // is deliverable here: `npm_config_registry` is read from the environment
-    // by every manager, but the per-scope form is not (verified against pnpm
-    // with a project `.npmrc` in play), and a flag cannot be added to an
-    // opaque shell string. A repo that needs a SCOPE override and a custom
-    // install command therefore has to put the flag in the command itself —
-    // which is what this key exists to avoid, so the manifest docs say to
-    // prefer dropping the custom command.
+    // Only the default registry entry is deliverable via env (`npm_config_registry`);
+    // per-scope overrides require CLI flags, which can't be injected into an opaque shell string.
     npm_registries: &std::collections::BTreeMap<String, String>,
     registry: Option<&Arc<BuildProcessRegistry>>,
 ) -> Result<(), ImportError> {
@@ -2979,17 +2650,9 @@ pub(super) async fn run_install_command(
     // lockfile would change.
     if named_pm == Some(PackageManager::Pnpm) {
         cmd.env("CI", "true");
-        // NOTE: `install_deps`' other pnpm guard (`--config.strict-dep-builds=false`,
-        // which stops pnpm 11 hard-failing on build scripts it was told to skip)
-        // has no working equivalent here. `npm_config_strict_dep_builds` is not
-        // read from the environment (verified against pnpm 11.23.0; an early
-        // test appeared to pass only because the install was already
-        // up-to-date and never re-evaluated build scripts), and a flag cannot
-        // be added to an opaque shell string. A repo that supplies its own
-        // `installCommand` therefore owns this: it needs `allowBuilds:` in its
-        // `pnpm-workspace.yaml` (pnpm 11's replacement for
-        // `onlyBuiltDependencies`, and for the `pnpm` block in package.json,
-        // which pnpm 11 ignores entirely).
+        // pnpm 11 ignores `npm_config_strict_dep_builds` in env, and flags
+        // cannot be injected into an opaque shell string; repos using a custom
+        // `installCommand` must configure `allowBuilds:` in `pnpm-workspace.yaml`.
     }
     let output = output_grouped(cmd, registry).await.map_err(|e| {
         let stderr = format!("`sh -c {command:?}`: {e}");
@@ -3653,26 +3316,8 @@ pub(super) fn classify_install_error(
         head.trim_end(),
     );
 
-    // Yarn Berry's pinned release binary isn't there. `.yarnrc.yml` says
-    // `yarnPath: .yarn/releases/yarn-4.x.cjs`; the Corepack/yarn shim reads
-    // that, stats the file, and dies before doing anything else.
-    //
-    // On a folder import this used to mean our own tree was missing it (we
-    // pruned all of `.yarn/` — issue #249, fixed in `folder_serve.rs`). It
-    // still fires for a repo that gitignores its own release binary. Either
-    // way the diagnosis has nothing to do with which package manager to use.
-    // The arm exists because its absence sent the agent to npm and then
-    // pnpm, burning three of five build attempts, when yarn was right all
-    // along.
-    // A dependency's own build script failed. The default install path
-    // passes `--ignore-scripts`, so this can only happen on the
-    // `installCommand` branch, which is verbatim by contract. The author who
-    // reached for `installCommand` was almost certainly solving something
-    // else (a peer conflict, a custom flag) and did not mean to give up
-    // script skipping along with it. `@vueform/multiselect` is the shape: a
-    // `--legacy-peer-deps` command, and `node-sass@7` then fails node-gyp
-    // because Python 3.12 dropped `distutils`. A design system does not need
-    // the native module; the components are `.vue` source.
+    // A dependency's native build script failed (typically on `installCommand`,
+    // which runs verbatim without `--ignore-scripts`).
     if lower.contains("gyp err!")
         || lower.contains("node-pre-gyp")
         || (lower.contains("command failed") && lower.contains("node_modules"))
@@ -3936,12 +3581,9 @@ pub(super) fn classify_install_error(
         };
     }
 
-    // The repo's `packageManager` pin fetched a version this machine cannot
-    // execute (issue #287). pnpm's self-switcher downloads the pinned release
-    // and runs it; when what lands is a shim with no shebang, the exec fails
-    // `ENOEXEC` and names the shim under `~/.cache`, which says nothing about
-    // the pin that asked for it. Placed ahead of the missing-binary arm below,
-    // whose "no such file or directory" match is broad enough to swallow this.
+    // Repo's `packageManager` pin fetched a shim this machine cannot execute
+    // (`ENOEXEC`). Placed ahead of the missing-binary arm below so "no such
+    // file or directory" doesn't swallow it.
     if lower.contains("enoexec") || lower.contains("exec format error") {
         return ImportError {
             command: None,
@@ -4024,13 +3666,7 @@ pub(super) fn classify_install_error(
         };
     }
 
-    // Yarn 4's engines-node check has a different stderr shape from pnpm's
-    // `ERR_PNPM_UNSUPPORTED_ENGINE`: Yarn 4 prints `The current Node version
-    // vX does not satisfy the required version Y` and bails before the
-    // resolution step. The round-3 rocketchat trial hit this hard: their
-    // package.json pins node 22.22.2 exactly, the daemon was running on
-    // node 25, and the generic "Install failed" fallback didn't surface
-    // the version mismatch.
+    // Yarn 4 `engines.node` mismatch (differs from pnpm's `ERR_PNPM_UNSUPPORTED_ENGINE`).
     if lower.contains("does not satisfy the required version") {
         return ImportError {
             command: None,
@@ -4051,13 +3687,8 @@ pub(super) fn classify_install_error(
         };
     }
 
-    // Yarn 1 cache lookup failed on a platform-specific optional dep.
-    // Round-3 dashy trial: Yarn 1 tried to fetch
-    // `@rollup/rollup-openbsd-x64` (irrelevant on macOS) and hit an
-    // ENOENT on its own `.yarn-tarball.tgz` cache entry. Known Yarn 1
-    // bug — gracefully skipping a platform-mismatched optional dep is
-    // a Yarn-4-era feature. The `--ignore-optional` workaround is
-    // benign on macOS / Linux dev machines.
+    // Yarn 1 cache-lookup ENOENT on platform-specific optional deps (e.g.
+    // `@rollup/rollup-openbsd-x64` on macOS); `--ignore-optional` works around it.
     if lower.contains(".yarn-tarball.tgz") && lower.contains("enoent") {
         return ImportError {
             command: None,
@@ -4077,16 +3708,8 @@ pub(super) fn classify_install_error(
         };
     }
 
-    // npm 11 arborist crash on `Link.matches`: a known bug in npm 11's
-    // dedup pass that fires on dep trees that mix root-installed
-    // packages with would-be-deduped Links (often around platform-
-    // specific optional deps like rollup's native binaries on Node
-    // 22+). Stack trace shows
-    // `TypeError: Cannot read properties of null (reading 'matches')`
-    // at `@npmcli/arborist/lib/node.js:1184 Link.matches`. npm exits 1
-    // before installing anything. The repo remains installable: pnpm
-    // and yarn don't share arborist and resolve the same tree cleanly.
-    // Surfaced 2026-05 by demo-stripe-macaron in the CSS-engine sweep.
+    // npm 11 arborist `Link.matches` crash on mixed root/deduped optional deps.
+    // pnpm and yarn do not share arborist and resolve the same tree cleanly.
     if pm == "npm"
         && lower.contains("cannot read properties of null")
         && lower.contains("matches")
@@ -4113,17 +3736,9 @@ pub(super) fn classify_install_error(
         };
     }
 
-    // npm 11 `ruleset`-undefined arborist crash: a second known npm 11
-    // resolver bug (`Cannot read properties of undefined (reading
-    // 'ruleset')`) that fires on lockfile-less repos pinning
-    // `packageManager: npm@11`. Unlike the `Link.matches` arm above, the
-    // repo install auto-retries this with pnpm (see `install_deps` +
-    // `run_repo_pnpm_fallback_install`), so reaching this classifier arm
-    // means either that the pnpm retry also failed, or that npm failed
-    // somewhere the retry doesn't cover (e.g. spawn). Either way the
-    // user/agent has already had pnpm tried for them, so the suggestion
-    // must not tell them to "switch to pnpm". Signature kept in sync via
-    // `is_npm11_ruleset_bug`.
+    // npm 11 `ruleset`-undefined arborist crash on lockfile-less repos.
+    // `install_deps` auto-retries this with pnpm, so reaching here means the
+    // retry also failed (don't tell the user to switch to pnpm).
     if pm == "npm" && is_npm11_ruleset_bug(stderr) {
         return ImportError {
             command: None,
@@ -4145,12 +3760,8 @@ pub(super) fn classify_install_error(
         };
     }
 
-    // EEXIST during the link step. Yarn 4 emits this when a
-    // workspace symlink already exists at the target — usually the
-    // residue of an aborted parallel install (the install retry-thrash
-    // bug we fixed in Phase 3A). With the per-slug build lock that
-    // path is harder to hit, but stale state from before the fix can
-    // still trip it once. Surface the cleanup recipe.
+    // EEXIST during link step: stale workspace symlinks in `node_modules/` from
+    // a previously aborted install.
     if (lower.contains("eexist") && lower.contains("symlink"))
         || (lower.contains("while persisting") && lower.contains("symlink"))
     {
@@ -4190,11 +3801,7 @@ pub(super) fn classify_install_error(
         };
     }
 
-    // pnpm engines.node mismatch. The repo pins a specific Node major
-    // via `engines.node` but the daemon is running under a different
-    // Node. Round-2 onboarding hit this on rallly (pinned 24, daemon
-    // running 25). pnpm halts cleanly here; npm and yarn typically
-    // warn rather than fail, so the pattern is pnpm-specific.
+    // pnpm `engines.node` / `engines.pnpm` mismatch.
     if lower.contains("err_pnpm_unsupported_engine") {
         // pnpm names what it wanted, such as `wanted: {"pnpm":"12.3.4"}`. A
         // package-manager pin is not a Node problem.
@@ -4267,45 +3874,11 @@ pub(super) fn classify_install_error(
         };
     }
 
-    // Fallthrough: no known pattern matched. Surface the captured
-    // stderr head in `detail` so `_status.md` is self-sufficient even
-    // when the classifier doesn't recognise the failure mode. Without
-    // this the user sees `pnpm install exited Some(1)` and has nowhere
-    // to go for diagnosis.
-    //
-    // For npm-specific fallthroughs we also suggest pnpm. npm 11 on Node 22+
-    // has a growing list of resolver bugs (the arborist `Link.matches` and
-    // `ruleset`-undefined crashes classified above, ETARGET cascades on
-    // semver-leading caret ranges, the Invalid Version rollup-native-deps
-    // issue) that pnpm and yarn navigate cleanly, because they don't share
-    // arborist. Switching is one CLI call and doesn't touch the user's authored
-    // package.json; Statecraft generates its own lockfile alongside.
-    //
-    // Two npm bugs self-heal via auto-retry rather than this hint:
-    //   - the Invalid Version rollup-native-deps issue also hits the
-    //     scratch toolchain install (Statecraft's own Vite deps), which
-    //     is hardcoded to npm and can't switch via repo config, so it is
-    //     retried with pnpm in `ensure_scratch_toolchain`
-    //     (`is_npm_arborist_invalid_version`);
-    //   - the npm 11 `ruleset` crash hits the repo install and is
-    //     retried with pnpm in `install_deps` (`is_npm11_ruleset_bug` +
-    //     `run_repo_pnpm_fallback_install`).
-    // Keep those signatures in sync with their retry branches if the npm
-    // bug text shifts.
-    //
-    // A third case self-heals the same way but is not npm-specific, and must
-    // not suggest another manager: a package manager crashing inside its own
-    // code (`is_package_manager_internal_crash`). There the version is broken
-    // rather than the choice of tool, so it is retried with a pinned version in
-    // both `install_deps` and `run_install_command`, and classified before the
-    // "not installed on this machine" arm.
-    //
-    // The suggestion is also withheld when the repo has already told us which
-    // manager it requires. A repo that pins `packageManager` or uses
-    // `workspace:` deps has exactly one package manager that can install it,
-    // and the suggestion would otherwise read as authoritative. The Twenty CRM
-    // import (issue #249) spent three of its five attempts moving away from
-    // the yarn it needed.
+    // Fallthrough: surface the captured stderr head so `_status.md` stays
+    // actionable for unrecognized failures. Suggest pnpm on npm fallthroughs
+    // unless the repo pins a package manager or uses `workspace:` deps.
+    // (Arborist crashes and broken PM binaries are auto-retried upstream in
+    // `ensure_scratch_toolchain`, `install_deps`, and `run_install_command`.)
     let repo_pins_a_package_manager =
         lower.contains("\"packagemanager\"") || lower.contains("workspace:");
     let fallback_suggestion = if pm == "npm" && !repo_pins_a_package_manager {
@@ -4374,10 +3947,7 @@ pub(in crate::importer) async fn install_phase(
         && !spec.install.leave_repo_unchanged
         && !spec.install.skip_install
         && spec.install.install_command.is_none();
-    // Issue #278 follow-up. Collected at the install branch, where the package
-    // manager is known, and folded into the build's warnings below. Declared
-    // ahead of `preflight_node_pin` because that runs before every install
-    // branch and has a contradiction of its own to report (#300).
+    // Collect install-branch warnings (declared before `preflight_node_pin`).
     let mut install_warnings: Vec<BuildWarning> = Vec::new();
     // Node pin gate before any install branch (including skip-install
     // and cached-node_modules, whose later vite/workspace-build spawns
@@ -4408,12 +3978,9 @@ pub(in crate::importer) async fn install_phase(
         }
         return Ok(install_warnings);
     }
-    // Snapshot the working tree around the whole install branch, so whatever
-    // the install writes into the repo is named rather than silent (#294).
-    // Outside the branches on purpose: a custom `installCommand` is the arm
-    // most likely to write, and it is the one arm with no package-manager
-    // knowledge to guard it. Diffed after `LockfileGuard` has dropped, so a
-    // lockfile it already restored is not reported.
+    // Snapshot the working tree around the install branch (including custom
+    // `installCommand`) so any repo writes are reported. Diffed after
+    // `LockfileGuard` drops so restored lockfiles aren't reported.
     let repo_writes = RepoWriteProbe::capture(spec.repo_root);
     if spec.install.skip_install {
         // No-op. Vite will fail later with a clear error if dependencies
@@ -4521,10 +4088,8 @@ pub(in crate::importer) async fn workspace_build_phase(
         );
         run_workspace_build_command(&install_cwd, &spec.scratch, cmd, manifest_pm_pin(&spec.install), registry).await?;
 
-        // Deferred entry-existence check (issue #249). `load_manifest` skips
-        // its parse-time check when a workspace build command is set, because
-        // the entry is allowed to be that command's output, and this is the
-        // first moment the question has a real answer.
+        // Deferred entry-existence check (`load_manifest` skips it when
+        // `workspaceBuildCommand` is set because the entry may be generated here).
         if !spec.entry_abs.exists() {
             let entry_rel = spec
                 .entry_abs

@@ -11,39 +11,20 @@ import { CUSTOM_ELEMENTS_DEDUPE_SHIM } from './customElementsShim';
 import { OPAQUE_ORIGIN_URL_GUARD } from './opaqueOriginGuard';
 import { HISTORY_SECURITY_ERROR_GUARD } from './historyGuard';
 
-// Vue 3 runtime + template compiler in a single ESM bundle. The frame uses
-// the in-browser bundle rather than the runtime-only one because state code
-// is authored as a `<template>` string and compiled at mount time inside
-// the iframe. v1 only supports `<template>` blocks; `<script setup>` macros
-// need @vue/compiler-sfc, which has Node-only dependencies, so it's deferred
-// to a follow-up task.
-//
-// Derived from `HOST_PEERS.vue` (issue #74's single source of truth). The
-// runtime version follows the design system's `vueVersion:`, so the runtime
-// matches the version the bundle's SFCs were compiled against (#177).
-// Statecraft serves only `DEFAULT_VUE_VERSION` from its own origin. For any
-// other version, with no Vue in the bundle, the importmap leaves Vue out and
-// `missingRuntime` says why, so the frame reports it.
+// Builds the Vue iframe importmap from `HOST_PEERS.vue`, using the in-browser
+// Vue 3 + template compiler bundle so `<template>` blocks compile in-iframe.
+// Follows the DS's `vueVersion:` to match the SFC compiler version. Only
+// `DEFAULT_VUE_VERSION` is served from this origin; any other version without
+// a bundled Vue omits Vue from the map and returns `missingRuntime`.
 function buildVueImportmap(
     vueVersion: string,
     peers?: ReadonlyArray<{ specifier: string; url: string }>,
     ownPeers: Record<string, string> = {},
 ): { json: string; missingRuntime: string | null } {
-    // The `vueVersion:`-resolved runtime, handed to the merge as pins a design
-    // system cannot displace. All four move together deliberately; see the
-    // `@vue/runtime-core` note in `hostPeers.ts`. A second Vue runtime copy
-    // mints vnodes the first copy silently refuses to render, because Vue's
-    // markers are `Symbol()` rather than `Symbol.for()`. Re-pointed together so
-    // a design system's `vueVersion:` can't move `vue` while leaving the
-    // aliases on the default.
-    //
-    // Before issue #276 the safety property here was the spread ORDER, which
-    // could not tell a singleton contract apart from a version preference. It
-    // is `PeerEntry.locked` now, shared with the React frame builder.
-    //
-    // A bundle from the repo's own bundler ships the repo's Vue, with the
-    // template compiler, as its `vue` peer. That one file replaces all three
-    // runtime pins, so every import of the runtime reaches the components' Vue.
+    // `vue`, `@vue/runtime-core`, `@vue/runtime-dom`, and `@vue/shared` move
+    // together as locked pins: Vue's vnode markers use `Symbol()`, so a second
+    // runtime copy silently breaks rendering. A bundle shipping its own Vue
+    // (`ownPeers.vue`) replaces all three runtime pins.
     const ownVue = ownPeers.vue;
     const runtimeUrl = ownVue ?? vueRuntimeUrl(vueVersion);
     const sharedUrl = vueSharedUrl(vueVersion);
@@ -69,8 +50,7 @@ function buildVueImportmap(
 }
 
 // Inter and JetBrains Mono, served from this page's origin (public/fonts/).
-// Absolute, because a srcdoc frame resolves URLs against `about:srcdoc` in
-// WebKit (issue #221).
+// Absolute because WebKit srcdoc frames resolve URLs against `about:srcdoc`.
 function fontLinks(): string {
     return `<link href="${window.location.origin}/fonts/fonts.css" rel="stylesheet">`;
 }
@@ -134,19 +114,10 @@ function sameOriginAssetUrl(url: string, origin: string): string {
 }
 
 /**
- * Build the srcdoc for a Vue state frame. Mirrors `buildFrameSrcdoc` (React)
- * for the shared shell (fonts, base reset, design-system stylesheets, tokens,
- * global CSS, Tailwind) and additionally embeds a Vue runtime bootstrap that
- * exposes `window.__sc.mount(source, scope)` for the parent to drive.
- *
- * The Vue runtime lives inside the iframe, unlike React, which stays in the
- * parent and reaches in via `createPortal`. Vue has no cross-realm portal
- * equivalent: the app and its reactive proxies have to live in the same realm
- * as the DOM nodes they touch.
- *
- * Errors from compilation, setup, or render are forwarded to the parent via
- * `window.parent.postMessage({ type: 'sc:vue-error', message })` so the same
- * `_status.md` Layer 2 stream the React path uses keeps working.
+ * Builds the srcdoc for a Vue state frame. Mirrors `buildFrameSrcdoc` for the
+ * shared shell (fonts, reset, stylesheets, tokens, Tailwind) and embeds an
+ * in-iframe Vue 3 bootstrap (`window.__sc.mount`), since Vue has no cross-realm
+ * `createPortal` equivalent. Compilation and runtime errors post via `sc:vue-error`.
  */
 export function buildVueFrameSrcdoc(
     adapter: DesignSystemAdapter,
@@ -186,9 +157,8 @@ export function buildVueFrameSrcdoc(
                   bundleJsUrl: adapter.vueIframeLoad.bundleJsUrl,
                   scopeNames: adapter.vueIframeLoad.scopeNames,
                   scopeNamespace: adapter.vueIframeLoad.scopeNamespace ?? null,
-                  // See buildReactFrameSrcdoc: absolutise the same-origin
-                  // /api/ds-assets URL so it resolves in WebKit srcdoc frames
-                  // (about:srcdoc module base). Issue #221.
+                  // Absolutise same-origin `/api/ds-assets` URLs so they resolve
+                  // in WebKit srcdoc frames (`about:srcdoc` module base).
                   hostOrigin: window.location.origin,
                   devServerOrigin: adapter.vueIframeLoad.devServerOrigin ?? null,
                   preambles: adapter.vueIframeLoad.preambles ?? [],
@@ -209,9 +179,7 @@ export function buildVueFrameSrcdoc(
         .map((src) => `<script type="module" src="${escapeHtmlAttr(src)}"></script>`)
         .join('\n        ');
 
-    // Runtime version: the per-DS override (matching the scratch compiler pin)
-    // or the host default. Compiler and runtime must agree, so this is the same
-    // value the bundler used for `@vue/compiler-sfc` (#177).
+    // Runtime version: per-DS override or host default; must match `@vue/compiler-sfc`.
     const importmap = buildVueImportmap(
         adapter.vueIframeLoad?.vueVersion ?? DEFAULT_VUE_VERSION,
         adapter.vueIframeLoad?.peers,

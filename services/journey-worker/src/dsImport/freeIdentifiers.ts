@@ -1,26 +1,9 @@
-// Static "what does this bundle reference that nothing defines?" check.
+// Static check for unresolved free identifiers, external imports, and Node
+// built-ins in an emitted design-system bundle.
 //
-// The render check (`renderHarness.renderDsComponents`) runs the bundle, so it
-// only sees a missing name when the code path that touches it executes. A
-// design system whose broken component is behind a tab, a route or a click
-// renders green there and then throws `X is not defined` on the canvas. Reading
-// the code instead of running it finds those.
-//
-// This exists because our bundler emits its own Vite config and never reads the
-// repo's. Every transform the repo's build applied and ours did not leaves its
-// identifiers behind as free variables: `unplugin-auto-import`'s `defineStore`,
-// `ElMessage` and `useRoute`, a `define:` we didn't declare, a global the app's
-// own `index.html` supplied via a script tag. The build goes green either way,
-// because Rollup does not resolve free variables, it emits them.
-//
-// The check knows nothing about Vite, Quasar, Element Plus or any library. It
-// reads the artifact we produced, which stays under our control whatever the
-// repo's own build system is. See `ARCHITECTURE.md`.
-//
-// Deliberately not a finalize gate yet. Blocking needs a false-positive rate
-// measured across the design systems that already publish cleanly (bazaar,
-// northwind, sakai, halo, vikunja, baserow, vben), and that data does not exist
-// until this has run on real imports. It reports, and the agent decides.
+// Catches missing names in unexecuted code paths (tabs, routes, click handlers)
+// and untransformed globals/auto-imports that Rollup leaves as bare identifiers.
+// Advisory only: reports findings without hard-blocking finalize.
 
 import { readFileSync, statSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
@@ -40,13 +23,9 @@ const traverse = ((_traverse as unknown as { default?: typeof _traverse }).defau
   _traverse) as typeof _traverse;
 
 /**
- * Where this module's own warnings go.
- *
- * Deliberately not a static import of `../log.js`. Since issue #275 this file
- * is also built into the bundle the daemon embeds and spawns
- * (`vite.bundle-load-check.config.ts`), which should carry nothing but the
- * parser. The worker passes its real `log`; the CLI adapter passes a
- * stderr-only one.
+ * Logger sink for scan warnings. Injected rather than importing `../log.js`
+ * because this module is also bundled standalone for the daemon CLI
+ * (`vite.bundle-load-check.config.ts`).
  */
 export interface ScanLogger {
   warn(msg: string, fields?: Record<string, unknown>): void;
@@ -60,15 +39,9 @@ export interface FreeIdentifier {
   /** Total references across every chunk. */
   count: number;
   /**
-   * At least one unguarded reference is evaluated at module scope, with no
-   * enclosing function between it and `Program`.
-   *
-   * Issue #275 rests on this distinction. A module-scope read throws the moment
-   * the chunk evaluates; a read inside a function body throws only if that
-   * function is called. Measured across 35 real bundles, six report free
-   * identifiers and all six build and render, because in all six every
-   * reference is inside a function. Vuetify's `export const version =
-   * __VUETIFY_VERSION__` is not, and it kills the bundle at load.
+   * True if at least one unguarded reference is evaluated at module scope (no
+   * enclosing function). Module-scope reads throw immediately on chunk load;
+   * function-body reads only throw if called.
    */
   moduleScope?: boolean;
   /**
@@ -84,16 +57,9 @@ export interface FreeIdentifier {
 }
 
 /**
- * One bare (non-relative) specifier the bundle imports, and the names it takes
- * from it.
- *
- * Every such specifier is an external: the bundler left it alone and the
- * canvas importmap resolves it at load. A name the pinned module does not
- * export gives a bundle that cannot evaluate, because the browser refuses the
- * whole module with "'vue' does not provide an export named 'useState'". That
- * is the second cause issue #275 covers. This does not decide whether a name
- * exists; it reports what was asked for, and the caller diffs that against the
- * recorded export table.
+ * One bare (non-relative) external specifier the bundle imports and the names
+ * taken from it. The caller diffs these against the canvas importmap's export
+ * table to catch missing named exports that fail module load in the browser.
  */
 export interface ExternalImport {
   /** The bare specifier, e.g. `vue` or `@vue/shared`. */
@@ -175,10 +141,7 @@ export interface FreeIdentifierScan {
   chunksScanned: number;
   /**
    * Chunks the entry imports that were not on disk. Non-zero means the scan
-   * saw only part of the bundle, so a clean result proves nothing. Measured
-   * against a CLI predating the multi-asset `--emit-bundle` fix, a 128-chunk
-   * design system emitted a 168-byte entry stub and nothing else, which would
-   * otherwise have reported a confident zero.
+   * was partial, so a zero-finding result does not prove the bundle is clean.
    */
   missingChunks: number;
   durationMs: number;
@@ -198,18 +161,10 @@ export interface FreeIdentifierScan {
 }
 
 /**
- * Fold the render harness's runtime probe into a static scan result.
- *
- * The static pass cannot see a name the bundle assigns to the global object as
- * it evaluates, and that happens in practice: on a real element-admin bundle the
- * loudest result was `Prism`, with 67 references, because the vendored copy
- * inside `@wangeditor-next/code-highlight` ends with `global.Prism = Prism`.
- * Reported unfiltered, it is the check's noisiest false alarm.
- *
- * `definedGlobals` comes back from `renderDsComponents`; `undefined` means no
- * probe ran (no components to render, no emitted bundle, or the bundle failed
- * to load), in which case the result stays unverified rather than silently
- * passing as clean.
+ * Fold `renderDsComponents`'s runtime `definedGlobals` probe into a static
+ * scan, clearing names the bundle itself defines on the realm (e.g. a vendored
+ * library assigning `global.Prism = Prism`). When `definedGlobals` is
+ * `undefined`, the scan remains unverified (`runtimeVerified: false`).
  */
 export function applyRuntimeProbe(
   scan: FreeIdentifierScan,
@@ -225,22 +180,10 @@ export function applyRuntimeProbe(
   };
 }
 
-// Everything the browser or the language itself already provides. The `globals`
-// package maintains these lists, and they describe the platform rather than
-// anybody's libraries, so they do not go stale the way a hand-written table
-// would.
-//
-// The set is `realmGlobals.ts`'s `PLATFORM_GLOBAL_NAMES`, the same one the
-// render harness forwards from, so what the harness provides is what this scan
-// forgives, by construction rather than by anyone remembering to edit both
-// files.
-//
-// It deliberately excludes `globals.node`. The scratch's shim supplies
-// `process` and nothing else, while `globals.node` forgives nine more names.
-// Four of those are real: `Buffer`, `global`, `setImmediate` and
-// `clearImmediate` are absent from every browser, absent from the shim, and
-// throw on the canvas. The other five are covered by `WRAPPER_NAMES` below, and
-// `process` is re-added by hand in `realmGlobals`.
+// Shared with `renderHarness.ts` via `realmGlobals.ts` so the static scan
+// forgives exactly what the harness provides. Excludes `globals.node` (except
+// `process`, which the scratch shim supplies) because `Buffer`/`global`/
+// `setImmediate`/`clearImmediate` are absent in browsers and throw on canvas.
 const PLATFORM_GLOBALS = PLATFORM_GLOBAL_NAMES;
 
 // Names a module wrapper introduces rather than the source, in two groups with
@@ -261,11 +204,8 @@ const WRAPPER_NAMES = new Set([
   '__filename',
 ]);
 
-// Bounds. A code-split design system can emit hundreds of chunks; the worst
-// case so far is vue3-element-admin at 129 chunks behind a 168-byte entry,
-// 17 MB in total, measured at 3.2s to parse and walk. These caps let a
-// pathological build degrade to a partial scan instead of eating the build
-// timeout.
+// Caps so a pathological code-split bundle degrades to a partial scan instead
+// of blowing the build timeout.
 const MAX_CHUNKS = 400;
 // How far up from a reference we look for its `typeof` guard. A guard is
 // always a few nodes away (`typeof X !== 'undefined' && X.y.z`); anything
@@ -277,25 +217,12 @@ const GLOBAL_OBJECT_NAMES = new Set(['window', 'globalThis', 'self', 'global']);
 const MAX_TOTAL_BYTES = 64 * 1024 * 1024;
 
 /**
- * Walk the emitted bundle and report identifiers nothing defines.
+ * Walk the emitted bundle starting at `entryJsAbs` and report unresolved
+ * identifiers, bare external imports, and Node built-in imports.
  *
- * `entryJsAbs` is the file `--emit-bundle` wrote. For a code-split build the
- * daemon mirrors the whole `dist/` tree beside it, so we follow the entry's
- * relative imports, static and dynamic, to reach the other chunks rather than
- * scanning the directory. The entry is inside the user's repo, and a directory
- * scan would pick up their files too.
- *
- * Never throws: a parse failure, a missing chunk, or any other fault resolves
- * to a skipped scan. A successful build must never be downgraded because this
- * check fell over.
- *
- * Since issue #275 it also classifies each free name by evaluation position
- * (`moduleScope` / `loadFatal`) and reports every bare specifier the bundle
- * imports (`externalImports`). Both exist so the daemon can run this on the
- * plain build path (`statecraft live register`, the tray, `statecraft
- * publish`), where there is no agent and no render harness. Until then the only
- * check there was an eight-name lexical scan that `__VUETIFY_VERSION__` walked
- * straight through.
+ * Follows static and dynamic relative imports rather than scanning the
+ * directory (since `entryJsAbs` sits inside the user's repo). Never throws:
+ * parse or I/O faults resolve to a skipped scan.
  */
 export async function scanFreeIdentifiers(
   entryJsAbs: string,
@@ -492,21 +419,10 @@ export async function scanFreeIdentifiers(
           }
           seen.set(name, entry);
         },
-        // Names the bundle plants on an object as it evaluates.
-        //
-        // This is the static half of `applyRuntimeProbe`, and the plain build
-        // path needs it because it has no render harness to run the probe.
-        // Two real bundles proved it necessary: element-admin's vendored
-        // Prism ends `global.Prism = Prism`, and vue-i18n writes
-        // `typeof __INTLIFY_PROD_DEVTOOLS__ != "boolean" &&
-        // (Eo().__INTLIFY_PROD_DEVTOOLS__ = !1)`, after which the bare reads
-        // that follow are reading a global the bundle itself just defined.
-        //
-        // The receiver may be any object, not just `globalThis`/`window`/
-        // `self`: it is routinely a minified global-getter call (`Eo()`), so
-        // requiring a literal global object would miss the case that motivated
-        // this. It errs towards forgiving, and forgives what the runtime probe
-        // would have cleared anyway.
+        // Track properties the bundle assigns onto any object (static half of
+        // `applyRuntimeProbe` for paths without a render harness). Accepts any
+        // receiver, not just `window`/`globalThis`, because minified code often
+        // assigns through a global-getter helper (e.g. `Eo().__FLAG__ = !1`).
         AssignmentExpression(p: NodePath<t.AssignmentExpression>) {
           const left = p.node.left;
           if (left.type !== 'MemberExpression') return;
@@ -724,32 +640,12 @@ function tidySource(source: string): string {
 }
 
 /**
- * Is this reference guaranteed to run when its module is evaluated?
+ * Returns true if this reference is unconditionally evaluated when its module
+ * loads (e.g. `export const version = __MISSING__`).
  *
- * Issue #275 rests on this question. `export const version =
- * __VUETIFY_VERSION__` runs the instant the chunk loads, so an undefined name
- * there takes the whole design system down before a component exists. The same
- * name inside a function body is inert until something calls it, and measured
- * across 35 real bundles that is where free identifiers live: six bundles report
- * them and all six render.
- *
- * Being at module scope is not the same as being evaluated. Assuming otherwise
- * produced a false positive on the first real bundle it met: `vue3-element-admin`
- * ends a global-object ladder with `typeof window < "u" ? window : global` at
- * module scope, a bare `global` never reached in a browser because `globalThis`
- * answers the first rung. A ternary branch, a `&&` right-hand side, an `if` body
- * and a loop body are all module-scope positions that may never execute, so each
- * ends the walk the way a function does.
- *
- * Two carve-outs, both preferring a missed catch over a manufactured false
- * failure, as the render harness's deny-list note argues:
- *
- * - A class field initialiser or static block reads as conditional. A
- *   non-static field runs at construction; a static one really does run at
- *   class-definition time, but separating them buys one rare case at the risk
- *   of a false hard failure.
- * - An IIFE invoked at module scope reads as conditional, because the
- *   reference does sit inside a function. It lands in the warn tier.
+ * Conditional branches, short-circuit RHS, loops, `catch`, functions, class
+ * fields/static blocks, and IIFEs stop the walk: preferring a warn-tier miss
+ * over a false load-fatal failure (e.g. `typeof window < "u" ? window : global`).
  */
 function isModuleScopeEvaluated(p: NodePath): boolean {
   let child: NodePath = p;
@@ -810,24 +706,10 @@ function isModuleScopeEvaluated(p: NodePath): boolean {
 }
 
 /**
- * Is this reference protected by a `typeof` test on the same name?
- *
- * The direct form (`typeof X`) is straightforward. The form that matters is
- * the one minifiers emit constantly:
- *
- *   typeof Deno !== 'undefined' && Deno.env
- *   typeof msCrypto === 'undefined' ? crypto : msCrypto
- *   if (typeof WorkerGlobalScope !== 'undefined') { … WorkerGlobalScope … }
- *
- * Every `X` after the test is a bare unbound reference and every one of them is
- * safe. Measured on a clean element-admin build, missing this pattern accounted
- * for the check's entire false-positive rate: `Deno`, `msCrypto`,
- * `WorkerGlobalScope`, `ActiveXObject`, `WebKitCSSMatrix` and `wx` were all
- * reported, and all six are feature detection.
- *
- * We walk up a bounded number of ancestors looking for a conditional whose test
- * mentions `typeof <name>`, and stop at the enclosing function, because a guard
- * in a different function tells us nothing about this reference.
+ * Returns true if this reference is guarded by a `typeof <name>` check — either
+ * directly (`typeof X`) or within a nearby conditional (`typeof X !== 'undefined' && X.y`,
+ * ternary, or `if`), walking up at most `GUARD_ANCESTOR_LIMIT` ancestors and
+ * stopping at the enclosing function.
  */
 function isTypeofGuarded(p: NodePath, name: string): boolean {
   if (p.parent.type === 'UnaryExpression' && p.parent.operator === 'typeof') return true;

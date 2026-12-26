@@ -1,21 +1,15 @@
-//! Run the build's own styling checks against a bundle already on disk.
+//! Run the build's styling and bundle checks against a bundle already on disk.
 //!
 //! ```text
 //! cargo run -p statecraft-sync-core --example scan_bundle_warnings -- \
 //!     bundle.js [bundle.css]
 //! ```
 //!
-//! This calls the same function `build_live_bundle` does, so it prints exactly
-//! what a build would have warned. Omit the CSS argument (or pass a path that
-//! does not exist) to model a build that emitted none. Two of the six repos in
-//! issue #256 did that, reporting `buildonly_ok` and an empty `warnings` array
-//! while shipping zero bytes of CSS.
-//!
-//! Get a bundle to point at with:
+//! Calls the same checks as `build_live_bundle`. Omit the CSS path (or pass a
+//! nonexistent path) to model a build that emitted no CSS. Emit a bundle with:
 //! `statecraft publish --build-only --manifest <path> --emit-bundle b.js --emit-css b.css`
 //!
-//! Four env vars model the manifest, so the manifest-aware checks can be
-//! calibrated without a rebuild:
+//! Optional env vars model manifest fields without a rebuild:
 //!
 //! ```text
 //! STATECRAFT_SCOPE=Icon,Button     the `scope:` block
@@ -23,13 +17,9 @@
 //! STATECRAFT_STYLESHEETS=1         a non-empty `stylesheets:` block
 //! STATECRAFT_CSS_ENGINE=aphrodite  the `cssEngine:` key
 //! STATECRAFT_REPO_ROOT=~/repo      the checkout the bundle was built from
-//! STATECRAFT_ENTRY_SOURCE="..."     the `build.entrySource:` block
+//! STATECRAFT_ENTRY_SOURCE="..."    the `build.entrySource:` block
 //! STATECRAFT_ENTRY=path            the `build.entry:` path, when inline is unset
 //! ```
-//!
-//! The thresholds in `scan_css_warnings` were set with this, measured against
-//! the before/after bundles of all six repos. Use it again to re-check them if
-//! a false positive ever shows up. Same purpose as `dump_utility_surface`.
 
 use statecraft_sync_core::importer::bundler::scan_css_warnings;
 
@@ -89,32 +79,22 @@ fn main() {
         }
     }
 
-    // `STATECRAFT_CSS_ENGINE` models the manifest's `cssEngine:`. Without it
-    // this passed `runtime_css_in_js: false` unconditionally and reported
-    // `css_empty` on every runtime CSS-in-JS bundle, where 0 KB is correct —
-    // so the harness disagreed with the build it exists to reproduce.
+    // `STATECRAFT_CSS_ENGINE` models `cssEngine:` so runtime CSS-in-JS bundles
+    // (where 0 KB CSS is expected) don't trigger `css_empty`.
     let runtime_css_in_js = std::env::var("STATECRAFT_CSS_ENGINE")
         .ok()
         .and_then(|id| statecraft_sync_core::importer::css_engines::lookup(&id).map(|e| e.runtime))
         .unwrap_or(false);
     let mut warnings = scan_css_warnings(&js, css.as_deref(), runtime_css_in_js);
-    // #262. Not a styling check, but the same shape: it reads the emitted
-    // bytes, warns, and cannot fail a build. Its false-positive rate was
-    // measured here, across the bundles on disk.
     if let Some(w) = statecraft_sync_core::importer::bundler::scan_external_default_imports(&js, &[]) {
         warnings.push(w);
     }
-    // #303. The font check asks whether the *repo* ships a webfont before
-    // blaming the bundle, so it needs one. Point `STATECRAFT_REPO_ROOT` at the
-    // real checkout; with nothing set it falls back to the current directory,
-    // which is the repo you are standing in and therefore has fonts — i.e. the
-    // pre-#303 behaviour, so an existing calibration run reads the same.
+    // Repo-aware checks (webfont / sideEffects) default to `.` when
+    // `STATECRAFT_REPO_ROOT` is unset.
     let repo_root = std::path::PathBuf::from(
         std::env::var("STATECRAFT_REPO_ROOT").unwrap_or_else(|_| ".".to_string()),
     );
-    // #267. Reads the same bytes. `STATECRAFT_FONTS` models the manifest's
-    // `fonts:` block (comma-separated families) so the "silent after the fix"
-    // half can be checked without a rebuild.
+    // `STATECRAFT_FONTS` models `fonts:` (comma-separated families).
     if let Some(c) = css.as_deref() {
         let declared: Vec<String> = std::env::var("STATECRAFT_FONTS")
             .unwrap_or_default()
@@ -131,12 +111,9 @@ fn main() {
             warnings.push(w);
         }
     }
-    // #302. Needs the repo, not the manifest: it reads the package.json
-    // `sideEffects` fields and the stylesheets they import.
     if let Some(c) = css.as_deref() {
-        // `STATECRAFT_ENTRY_SOURCE` / `STATECRAFT_ENTRY` model the manifest's
-        // entry, which is what scopes the scan to the package whose
-        // `sideEffects` field governs the barrel.
+        // `STATECRAFT_ENTRY_SOURCE` / `STATECRAFT_ENTRY` scope the scan to the
+        // package whose `sideEffects` field governs the barrel.
         let entry_source = std::env::var("STATECRAFT_ENTRY_SOURCE").ok();
         let entry_abs = std::path::PathBuf::from(
             std::env::var("STATECRAFT_ENTRY").unwrap_or_else(|_| "index.ts".to_string()),
@@ -152,7 +129,7 @@ fn main() {
             warnings.push(w);
         }
     }
-    // #267 icon arm. `STATECRAFT_SCOPE` models the manifest's `scope:` block.
+    // `STATECRAFT_SCOPE` models the manifest's `scope:` block.
     {
         let scope: Vec<String> = std::env::var("STATECRAFT_SCOPE")
             .unwrap_or_default()

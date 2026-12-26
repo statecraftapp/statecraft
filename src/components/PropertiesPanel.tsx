@@ -120,11 +120,9 @@ import {
   ToggleIconButton,
 } from "../ui/Inspector/Inspector";
 
-// Per-adapter tagName → component index for O(1) prop-schema lookup (issue
-// #158). Keyed on the adapter object (stable per DS load) via a WeakMap so it's
-// rebuilt only when the adapter changes and GC'd when it's replaced. Only
-// components that declare props are indexed; first occurrence of a tagName wins,
-// matching the original linear `.find(c => c.tagName === t && c.props.length)`.
+// Per-adapter tagName -> component index for O(1) prop-schema lookup. Keyed via
+// WeakMap so it rebuilds only when the adapter changes and is GC'd on swap.
+// Only components with props are indexed; first occurrence of a tagName wins.
 const componentTagIndexCache = new WeakMap<
   DesignSystemAdapter,
   Map<string, ComponentDefinition>
@@ -380,33 +378,13 @@ export const PropertiesPanel: React.FC<{
     return getElementInfo(activeFrame.code, activeElementId, activeFrame.id);
   }, [activeFrame, activeElementId, getElementInfo]);
 
-  // Computed CSS for the selected element: a design-system component's
-  // internal padding, a value that came from a stylesheet rather than an inline
-  // style, and so on. It lets a field show how the element really looks instead
-  // of an empty placeholder.
-  //
-  // This has to be asked for over the bridge. The element lives inside a state
-  // frame's cross-origin iframe, so there is no node here to call
-  // `getComputedStyle` on. An earlier `useSelectedElementNode` queried the
-  // editor's own `document` for `[data-state-id] [data-element-id]`, attributes
-  // only the canvas bundle renders, so it returned `null` unconditionally and
-  // left this map permanently empty.
+  // Computed CSS for the selected element must be requested over the bridge
+  // because the rendered node lives inside the state frame's cross-origin iframe.
   const canvasPorts = useCanvasPorts();
 
-  // The element's literal class list. `type: "string"` excludes
-  // `className={cn(...)}` and template literals, since we describe what the
-  // source says and there is nothing static to read out of an expression.
-  // `bound` excludes Vue's `:class="..."` for the same reason.
-  //
-  // The attribute is spelled differently per framework, so read both keys.
-  // Reading only `className` left every class-driven affordance below inert on
-  // Vue frames (the source-class chips, the "Other classes" strip, and the
-  // write-a-utility-class path in `handleCssChange`): the key never existed, so
-  // `elementClassName` was permanently "".
-  //
-  // `bound` exists only on the Vue entry shape, because JSX has one syntax for
-  // a prop and so React has no such distinction to record. Hence the widened
-  // read rather than a field on both.
+  // Static class list only (`type: "string"` and not Vue `:class` bound), since
+  // dynamic expressions like `className={cn(...)}` have no static tokens to read.
+  // Reads `class` on Vue and `className` on React.
   const classNameProp: {
     value: unknown;
     type: "string" | "number" | "boolean" | "expression";
@@ -543,9 +521,8 @@ export const PropertiesPanel: React.FC<{
         setActiveStateId(t.fromStateId);
         const elId = getIdForPidFn(fromCode, effectivePid, t.fromStateId);
         if (elId) setActiveElementId(elId);
-        // The element lives inside the canvas iframe, then inside the state's
-        // own frame iframe, so it is unreachable from this document. The canvas
-        // resolves the pid and moves itself (issue #242).
+        // The element lives inside the canvas and frame iframes, so the canvas
+        // resolves the pid and centers itself over the bridge.
         centerOnElement?.(t.fromStateId, effectivePid, 1);
       };
       return (
@@ -866,16 +843,9 @@ export const PropertiesPanel: React.FC<{
   };
 
   /**
-   * Write a property edit back to the source.
-   *
-   * On a Tailwind frame, an edit to a property a class currently declares goes
-   * back as a class, so the element keeps the styling system it was authored in.
-   * Everything else, including every case where a clean class edit is not
-   * available, writes an inline style as before.
-   *
-   * The class is measured rather than looked up: the candidate classes for
-   * this property are probed in the live frame and we take one observed to
-   * produce the wanted value. That measurement is why this is async.
+   * Writes a CSS edit back to source. On Tailwind frames, edits to class-owned
+   * properties probe candidate utility classes in the live frame and write a
+   * verified class; everything else falls back to an inline style.
    */
   const handleCssChange = (styleKey: string, value: string) => {
     if (!activeFrame?.code || !activeElementId) return;
@@ -1023,23 +993,9 @@ export const PropertiesPanel: React.FC<{
     if (changed) updateStateCode(activeStateId, code);
   };
 
-  // Look up prop schema from the active design system adapter.
-  //
-  // The AST emits the full JSX tag name as it appears in source. When a
-  // design system sets `scopeNamespace` (e.g. Radix exposes `RadixUI`),
-  // elements can be authored as either `<Flex>` or `<RadixUI.Flex>` and both
-  // render correctly, but the YAML's `tagName` field only covers the bare form.
-  // If the exact lookup misses and the name starts with a dot-qualified prefix,
-  // retry with the first segment stripped. That handles `<RadixUI.Flex>` →
-  // `tagName: Flex` and `<RadixUI.TextField.Root>` → `tagName: TextField.Root`
-  // in one rule, without the panel needing to know the namespace string
-  // explicitly.
-  // Index components by tagName so prop-schema lookup on every element
-  // selection is O(1) instead of a linear scan over a large catalog (issue
-  // #158). Cached per adapter identity (stable per DS load) in a module-level
-  // WeakMap rather than a hook, so it sits cleanly after the component's early
-  // returns. Mirrors the old `.find` filter: only definitions that declare
-  // props, first match wins.
+  // O(1) prop-schema lookup via per-adapter WeakMap index. If exact lookup misses
+  // on a dot-qualified name (e.g. `<RadixUI.Flex>` from `scopeNamespace`), retry
+  // with the first segment stripped (`Flex`, `TextField.Root`).
   const componentsByTag = getComponentsByTagIndex(activeAdapter);
   const findDef = (tagName: string) =>
     componentsByTag.get(tagName) ?? componentsByTag.get(normalizeTagKey(tagName));
@@ -1114,21 +1070,10 @@ export const PropertiesPanel: React.FC<{
     !!componentDef ||
     /^[A-Z]/.test(name) ||
     (framework === "vue" && name.includes("-"));
-  // The Text-style switcher shows for any text element: plain-HTML text tags
-  // (p, h1–h6, span, label, blockquote, small) and design-system typography
-  // elements whose tag is the root of a declared `typography:` style (e.g.
-  // `<Text>` / `<Heading>`). The latter only light up once a DS opts in by
-  // declaring styles. Until then we can't know `<Text>` is text, so we fall
-  // back to the plain-HTML tags via `isTextTag`.
-  // …plus any element carrying a class one of those styles declares. That last
-  // clause is what puts the switcher on a `<div>`, which is where most text in a
-  // real screen sits, without offering it on every layout container.
-  //
-  // Note what that clause cannot do: it needs class tokens it can *read*, so an
-  // element whose class list is an expression (`className={cn('text-base')}`)
-  // contributes none and gets no switcher. That is deliberate. The alternative
-  // is to guess at the literals inside the expression, and the cost of guessing
-  // wrong is offering the switcher on every layout container in the frame.
+  // Show the Text-style switcher for plain-HTML text tags, declared typography
+  // root tags, or elements carrying a static class from a declared style (which
+  // covers styled `<div>` text). Dynamic class expressions are skipped to avoid
+  // false positives on layout containers.
   const showRoleSwitcher =
     isTextTag(name) ||
     textStyleTags.has(name) ||

@@ -1,25 +1,11 @@
-// PR-review runs: one row per (workspaceId, repo, prNumber). Created by a
-// GitHub Action POSTing to `/api/pr-reviews/run` (see `backend/http.ts`) with
-// a workspace API token bearing the `pr-review:run` scope. A server-side
-// worker (services/journey-worker) claims the row, clones the repo at HEAD,
-// runs a dedicated survey agent that proposes user journeys touched by the
-// PR's diff, then spawns one journey-import child run per affected journey.
-// The existing journey-import worker picks those up and renders them as
-// the "after" state of the PR.
-//
-// Re-runs (subsequent push to the same PR) upsert on (workspaceId, repo,
-// prNumber): the row's headSha is bumped, status is reset to `queued`, and
-// `previousJourneys` carries the slug → projectId map from the prior run
-// so the survey agent can reuse slugs where the journey still applies.
-//
-// v1 keeps re-runs simple: each push mints fresh projects via spawned
-// journey-import children. `previousJourneys` is recorded for v2 but is not
-// yet wired to reuse projects in place. That is a follow-up.
+// PR-review runs: one row per `(workspaceId, provider, repo, prNumber)`, created
+// via `POST /api/pr-reviews/run` (`backend/http.ts`). The worker surveys the PR
+// diff for affected journeys and spawns one `journeyImport` child run per journey.
+// Re-runs on subsequent pushes upsert the row, bump `headSha`, and reset to `queued`.
 //
 // Status machine:
-//   queued → cloning_repo → surveying → rendering → done
-//                                                ↘ failed
-// cancel_requested is permitted from any non-terminal state.
+//   queued → cloning_repo → surveying → [building_ds →] rendering → done | failed
+//   (`cancel_requested` is permitted from any non-terminal state.)
 
 import { v } from '../server/runtime/values';
 import { openLocalAgentHandoff } from './localAgentTasks';
@@ -83,19 +69,10 @@ import { getLiveProject, liveProjectsIn } from './lib/liveProject';
 const KIND = 'prReview' as const;
 const runIdArg = v.id('runs');
 
-// -----------------------------------------------------------------------------
-// Error codes used by both the throws in this file and the HTTP status mapping
-// in `backend/http.ts`. Each throw embeds its code as a `[code]` prefix on the
-// Error message; the HTTP handler parses that prefix and maps it to a status.
-//
-// The HTTP map switches on codes rather than on message wording, so rewording
-// a code here is a breaking change for the HTTP route while the `messages` are
-// user-facing and safe to edit.
-//
-// `STALE_ATTEMPT` is the exception: it is caught by the worker itself rather
-// than the HTTP handler, signalling that the row was re-claimed by a newer push
-// and the stale worker should bow out cleanly. See processRun.ts.
-// -----------------------------------------------------------------------------
+// Error codes embedded as `[code]` prefixes and mapped to HTTP statuses in
+// `backend/http.ts`. Codes are part of the HTTP contract; message text is
+// user-facing. `STALE_ATTEMPT` is caught by the worker itself (`processRun.ts`)
+// so a superseded attempt exits cleanly.
 
 export const ERROR_CODES = {
   TOKEN_NOT_FOUND: 'token_not_found',
@@ -117,19 +94,15 @@ export const ERROR_CODES = {
 
 export type ErrorCode = (typeof ERROR_CODES)[keyof typeof ERROR_CODES];
 
-// Backend wraps thrown errors as `"Uncaught Error: <message>\n    at …"` plus
-// a multi-line stack trace before they reach the HTTP-layer catch block.
-// Match the `[code]` prefix anywhere in the input (not anchored), capturing
-// up to the first newline so the stack trace gets stripped from the user-
-// facing message. Caught by the demo-repo smoke test on PR #42.
+// Unanchored match up to the first newline so backend stack-trace wrappers
+// around thrown errors are stripped before returning user-facing messages.
 const ERROR_PREFIX_RE = /\[([a-z_]+)\]\s*([^\n]*)/;
 
 function err(code: ErrorCode, message: string): Error {
   return new Error(`[${code}] ${message}`);
 }
 
-// Parser for the HTTP layer, exported so `backend/http.ts` can extract the
-// code without duplicating the regex.
+// Exported so `backend/http.ts` can extract `[code]` without duplicating the regex.
 export function parseErrorCode(message: string): {
   code: ErrorCode | null;
   cleanMessage: string;
@@ -141,17 +114,9 @@ export function parseErrorCode(message: string): {
 
 const MAX_SCOPE_LEN = 4000;
 
-// -----------------------------------------------------------------------------
-// HTTP-entry internal mutations, called only from `backend/http.ts`'s
-// `/api/pr-reviews/run` route. Internal (not public) so workspace members
-// can't bypass the HTTP-level rate limits or bearer-token plumbing by
-// calling them directly from a browser.
-//
-// `_resolveTokenForHttp` validates the bearer + patches lastUsedAt; the
-// handler stops if it returns null. `_createFromHttp` then runs the
-// upsert. Splitting the two means the handler can return distinct error
-// statuses (401 for bad token, 400/403/500 for create failures).
-// -----------------------------------------------------------------------------
+// HTTP-entry internal mutations for `/api/pr-reviews/run` (`backend/http.ts`).
+// Internal so browsers cannot bypass HTTP rate limits or bearer-token checks;
+// split into token resolve + create so the handler returns distinct HTTP statuses.
 
 export const _resolveTokenForHttp = internalMutation({
   args: { bearerToken: v.string() },
@@ -163,13 +128,8 @@ export const _resolveTokenForHttp = internalMutation({
 });
 
 /**
- * Validate a PR-review repo argument and confirm the token's owner can actually
- * reach it. One function, because `_createFromHttp` and
- * `_mintEphemeralPublishTokenFromHttp` carried the same twenty lines each, and
- * issue #207 would have grown both to thirty.
- *
- * Returns the normalized repo path, so a caller can't store a differently
- * trimmed copy of what was just checked.
+ * Validate a PR-review repo argument and confirm the token's owner can reach it.
+ * Returns the normalized repo path so callers store the exact checked value.
  */
 async function assertPrReviewRepoAccess(
   ctx: MutationCtx,
@@ -266,19 +226,13 @@ export const _createFromHttp = internalMutation({
     headSha: v.string(),
     scope: v.optional(v.string()),
     designSystemSlug: v.optional(v.string()),
-    // PR-review v2 fields. When `buildMode === 'runner'`, the GitHub Action
-    // runner already built the ephemeral DS via `mintEphemeralPublishToken` +
-    // `statecraft publish` before calling this endpoint, and passes the
-    // resulting DS row id back in `ephemeralDesignSystemId`. We pre-populate
-    // `dsBuildStatus: 'done'` + `dsRowOverrideId` so the worker skips its
-    // own build branch (see `services/journey-worker/src/prReview/processRun.ts`).
-    // Absent / 'worker' = v1 path: worker decides via `dsDiffCheck` after
-    // claiming the run, spawns `spawnDsBuildChild` if needed.
+    // `buildMode: 'runner'` uses an ephemeral DS pre-built on the CI runner via
+    // `mintEphemeralPublishToken` + `statecraft publish`, so the worker skips
+    // its own DS build. Absent / `'worker'` runs worker-side `dsDiffCheck`.
     buildMode: v.optional(v.union(v.literal('worker'), v.literal('runner'))),
     ephemeralDesignSystemId: v.optional(v.id('designSystems')),
     ephemeralDesignSystemSlug: v.optional(v.string()),
-    // Issue #207 Phase 3. Absent ⇒ github.com, so the existing Action's body
-    // continues to work byte-for-byte.
+    // Absent defaults to github.com for backwards compatibility with existing Action payloads.
     provider: v.optional(v.union(v.literal('github'), v.literal('gitlab'))),
     host: v.optional(v.string()),
   },
@@ -288,9 +242,6 @@ export const _createFromHttp = internalMutation({
     if (!token.scopes.includes('pr-review:run')) {
       throw err(ERROR_CODES.TOKEN_MISSING_SCOPE, 'Token lacks pr-review:run scope');
     }
-    // Light validation. The HTTP handler already trimmed obviously bad
-    // input, but we re-check here so a future direct caller (mutation
-    // shell, internal cron) gets the same guards.
     const trimmedRepo = await assertPrReviewRepoAccess(ctx, {
       userId: token.createdBy,
       repo: args.repo,
@@ -313,12 +264,8 @@ export const _createFromHttp = internalMutation({
       );
     }
 
-    // Resolve DS by explicit slug. The slug is either pulled from the
-    // repo's `statecraft.yaml` (top-level `slug:` field, read by the
-    // GitHub Action's run.sh) or supplied via the action's `design-system:`
-    // input. The slug is required every time rather than auto-picking the
-    // workspace's single DS, which made the repo-to-DS link implicit and
-    // broke when a workspace added a second DS.
+    // Require an explicit DS slug (from `statecraft.yaml` or Action input)
+    // rather than auto-picking a workspace DS.
     const trimmed = (args.designSystemSlug ?? '').trim();
     if (!trimmed) {
       throw err(
@@ -339,13 +286,8 @@ export const _createFromHttp = internalMutation({
       );
     }
 
-    // v2: validate the ephemeral DS the action pre-built on the runner. The
-    // action minted this row via `mintEphemeralPublishToken` (which set
-    // `pendingPrReview` matching this repo/prNumber/headSha) and then
-    // overwrote its contents via `statecraft publish`. We verify the row
-    // belongs to the token's workspace + claims still match the request +
-    // hasn't been claimed yet by a different run. Failures here are
-    // unrecoverable (the action would need to re-mint).
+    // Verify the runner-built ephemeral DS belongs to this workspace and still
+    // has a matching unclaimed `pendingPrReview` marker.
     const buildMode = args.buildMode ?? 'worker';
     let ephemeralDsRow: Doc<'designSystems'> | null = null;
     if (buildMode === 'runner') {
@@ -435,17 +377,10 @@ async function upsertPrReviewRun(
     const now = Date.now();
     const framework = p.designSystem.framework ?? 'react';
 
-    // Upsert lookup. The same (workspace, provider, repo, pr) tuple is hit on
-    // every push to the change.
-    //
-    // `provider` is in the key because `repo` alone isn't a namespace: a GitHub
-    // PR #42 and a GitLab MR !42 on identically-named projects would otherwise
-    // land on one row. It is keyed through `prReviewProviderKey`, which
-    // collapses github to `undefined`, so this matches rows written before #207
-    // added the column, and keeps matching them even if a caller starts sending
-    // `provider: 'github'` explicitly. See `lib/prReviewKey.ts`.
-    // Only `prReview` rows carry `repo` + `prNumber`, so the index matches no
-    // other kind.
+    // Upsert by `(workspace, provider, repo, prNumber)` so GitHub PRs and GitLab
+    // MRs on identically-named repos do not collide. `prReviewProviderKey` collapses
+    // `'github'` to `undefined` to match legacy rows. Only `prReview` rows carry
+    // `repo` + `prNumber`, so the index matches no other kind.
     const existingRow = await ctx.db
       .query('runs')
       .withIndex('by_workspace_provider_repo_pr', (q) =>
@@ -687,22 +622,11 @@ export const localStatus = query({
   },
 });
 
-// -----------------------------------------------------------------------------
-// PR-review v2: runner-side build flow.
-//
-// The action runner calls `POST /api/pr-reviews/mint-ephemeral-publish-token`
-// first (when `dsDiffCheck` flagged DS source changes in the PR), receives a
-// fresh `bundle:publish`-scoped token bound to a freshly-minted ephemeral DS
-// row, then runs `pnpm install && statecraft publish` to populate the row.
-// On success it posts `/api/pr-reviews/run` with `buildMode='runner'` +
-// `ephemeralDesignSystemId`, which `_createFromHttp` (above) validates and
-// claims via the pending → linked transition.
-//
-// The token is `boundDesignSystemId`-scoped to exactly one row, enforced in
-// `publishLiveManifestViaToken` (backend/designSystems.ts). A leaked
-// ephemeral token cannot republish any other DS, including the canonical
-// one. 45-min TTL mirrors `mintPublishTokenForRun`.
-// -----------------------------------------------------------------------------
+// PR-review v2 runner-side build flow: CI calls
+// `POST /api/pr-reviews/mint-ephemeral-publish-token` to get a 45-min
+// `bundle:publish` token bound via `boundDesignSystemId` to a fresh ephemeral
+// DS row, runs `statecraft publish`, then POSTs `/api/pr-reviews/run` with
+// `buildMode: 'runner'` and `ephemeralDesignSystemId`.
 
 // Deterministic suffix so a re-mint for the same push collides idempotently
 // (same input → same suffix → same slug → cleanup path is the same). Uses
@@ -1015,25 +939,11 @@ export const cancelByToken = mutation({
   },
 });
 
-// -----------------------------------------------------------------------------
-// Worker-facing mutations (service-token authenticated, scope `prreview:run`).
-//
-// Attempt fencing: every write-side worker mutation requires the caller to
-// pass the `expectedAttemptId` it claimed. We compare against the row's
-// current `attemptId` and throw `[stale_attempt]` if they differ. This blocks
-// a worker whose run has been superseded by a newer push (which `_createFromHttp`
-// re-queues with a fresh `attemptId`) from clobbering the new attempt's state.
-//
-// `[stale_attempt]` is caught by the worker rather than the HTTP layer. See
-// `services/journey-worker/src/prReview/processRun.ts`. The worker exits
-// cleanly without trying to mark the row failed, since the new attempt owns
-// the row now.
-// -----------------------------------------------------------------------------
+// Worker-facing mutations (`prreview:run` service token). Write mutations
+// require `expectedAttemptId` fencing and throw `[stale_attempt]` on mismatch
+// so a superseded worker (`processRun.ts`) exits cleanly without failing the row.
 
-// Local wrapper over the shared fencing core (`backend/lib/attemptId.ts`) that
-// preserves this module's HTTP-parsed throw path: `err(ERROR_CODES.STALE_ATTEMPT,
-// …)` prepends the `[stale_attempt]` prefix the worker matches on. Call sites
-// stay `ensureAttemptId(row, expectedAttemptId)`.
+// Wraps `backend/lib/attemptId.ts` to emit the `[stale_attempt]` prefix.
 function ensureAttemptId(
   row: { attemptId?: string },
   expectedAttemptId: string,
@@ -1178,19 +1088,10 @@ export const getRunStatus = query({
     if (!row) return { ...VANISHED_RUN_STATUS, attemptId: null, dsBuildStatus: null, dsRowOverrideId: null, lastError: null };
     return {
       status: row.status,
-      // Returned alongside status so the worker's turn-boundary check can
-      // compare against the attemptId it captured at claim time in one round
-      // trip. If `attemptId` differs from the worker's captured value, the
-      // run has been superseded and the worker should exit cleanly (treated
-      // identically to `status === 'cancel_requested'`).
+      // Returned alongside status so the worker detects supersession in one round trip.
       attemptId: row.attemptId ?? null,
       queuedCount: row.queuedUserPrompts.filter((p) => p.consumedAt === undefined).length,
-      // DS-build child rollup + override. The parent worker polls this query
-      // while in `building_ds` to detect when the child terminated and to
-      // pick up the ephemeral DS row id for the render-spawn phase.
-      // `lastError` carries the DS-build's error text on failure (patched by
-      // `failPublishRun` when the child is PR-review-spawned). All four are
-      // null when this run never spawned a DS-build child.
+      // DS-build child rollup + ephemeral override polled during `building_ds`.
       dsBuildStatus: row.dsBuildStatus ?? null,
       dsRowOverrideId: row.dsRowOverrideId ?? null,
       lastError: row.lastError ?? null,
@@ -1198,14 +1099,7 @@ export const getRunStatus = query({
   },
 });
 
-// Worker-scoped transcript fetch. The user-facing `listTurns` query above
-// requires membership; the worker has elevated service-token trust and
-// needs this on re-runs to seed `turnIndex` past prior attempts so new
-// turns don't collide at indices 0,1,2…
-/**
- * The project, when it is in the run's workspace and uses the run's design
- * system. The component-use check reads only these projects.
- */
+// Returns the project if it is live, in the run's workspace, and uses the run's DS.
 async function projectOnRunDesignSystem(
   ctx: QueryCtx,
   run: RunOf<typeof KIND>,
@@ -1218,11 +1112,9 @@ async function projectOnRunDesignSystem(
   return project;
 }
 
-// The workspace's journeys on the run's design system, and that design
-// system's YAML. The worker reads the component names from the YAML and marks
-// every journey that uses a changed component as affected, whatever the
-// survey agent proposed. Projects that earlier PR reviews made, and component
-// edit projects, are left out.
+// Workspace journeys on the run's design system plus its YAML, so the worker
+// can flag journeys using changed components. Excludes prior PR-review and
+// component-edit projects.
 export const listDesignSystemJourneys = query({
   args: {
     serviceToken: v.string(),
@@ -1281,20 +1173,7 @@ export const getJourneyYjsBytes = query({
 
 export const getTurnsForRun = makeRunGetTurns(KIND);
 
-// Worker-scoped credential resolution, mirroring
-// `journeyImports.getRepoCredentialForRun`. Uses the run's `userId`
-// (the workspace member whose `workspaceApiToken` minted the run) to resolve
-// their credential for the repo.
-//
-/**
- * The `RepoRef` for a PR-review run, assembled from its flat columns.
- *
- * Shared by the credential resolver and both child-spawn sites. The children
- * clone independently (different process lifetimes, so they can't share the
- * parent's clone), which means each of them needs the same source coordinates
- * and getting one of the three out of step would produce a child that reviews
- * the wrong host's code.
- */
+// Assemble a `RepoRef` from a PR-review run's flat `repo`/`provider`/`host` columns.
 function prReviewRepoRef(args: {
   repoSpec: string | null;
   provider: 'github' | 'gitlab';
@@ -1312,9 +1191,7 @@ function prReviewRepoRef(args: {
   return { kind: 'github', repo: args.repoSpec };
 }
 
-// `prReviewRuns` stores flat `repo`/`provider`/`host` rather than a
-// `repoSource` object, since it predates that shape and the columns are in
-// an index, so the ref is assembled here instead of read off the row.
+// Worker-scoped credential resolution using the token owner's `userId`.
 export const getRepoCredentialForRun = action({
   args: {
     serviceToken: v.string(),
@@ -1330,8 +1207,8 @@ export const getRepoCredentialForRun = action({
       serviceToken,
       runId,
     });
-    // Read-only (issue #210 Finding 4): PR-review only clones + GETs change
-    // metadata/diff. Install-wide (`scopeToRepo: false`) is retained.
+    // Read-only: PR-review only clones and GETs change metadata/diff.
+    // Install-wide (`scopeToRepo: false`) is retained.
     return resolveRepoCredential(
       ctx,
       resolved.userId,
@@ -1381,16 +1258,8 @@ export const getDsForRun = query({
   },
 });
 
-// Worker spawns one journey-import child per surveyed-and-affected journey.
-// The existing journey-worker picks up these rows via its normal claim loop
-// and renders them. We don't reach into `journeyImports.create` because that
-// requires a user-auth context; instead we insert directly here under the
-// elevated service-token trust, copying the same field shape.
-//
-// `targetedJourney.name` is the final project name, and the journey-worker
-// passes it straight into `mintProjectForRun`. The PR-review worker is
-// expected to pre-format it as `PR #<n>: <journey>` so the resulting
-// project is identifiable in the workspace list.
+// Spawns a `journeyImport` child per affected journey under service-token trust.
+// `targetedJourney.name` becomes the project name (pre-formatted by the worker).
 export const spawnJourneyImportChild = mutation({
   args: {
     serviceToken: v.string(),
@@ -1398,25 +1267,13 @@ export const spawnJourneyImportChild = mutation({
     expectedAttemptId: v.string(),
     journeyName: v.string(),
     journeySummary: v.string(),
-    // Optional: files the survey identified as central to this journey
-    // (route components, layout/chrome files). Worker pre-reads these
-    // into the extract agent's initial user message so it doesn't have
-    // to re-discover them. See chromePreread.ts in the journey-worker.
+    // Survey-identified central files pre-read into the extract prompt (`chromePreread.ts`).
     journeyKeyFiles: v.optional(v.array(v.string())),
-    // The repo-relative paths this pull request changed. Threaded onto the
-    // child run so the extract agent + worker can flag the frames the PR
-    // touched (see the journey-import arm's `prChangedFiles`).
+    // Repo-relative paths changed by the PR, used to flag touched frames (`state.prChange`).
     prChangedFiles: v.optional(v.array(v.string())),
-    // Optional project to render into. Set when this slug was already rendered
-    // on a previous push to the same PR: the journey-import worker hydrates
-    // the project's Y.Doc, clears existing states + transitions in one
-    // transaction, then re-extracts. Keeps PR-comment URLs stable across
-    // pushes. Caller (PR-review worker) derives this from `run.previousJourneys`.
+    // Prior-push project to re-extract in place so PR preview URLs stay stable.
     preexistingProjectId: v.optional(v.id('projects')),
-    // Optional DS row to render against instead of the parent run's
-    // canonical `designSystemId`. Set by the worker when a prior DS-build
-    // child minted an ephemeral PR-scoped DS row (`run.dsRowOverrideId`).
-    // The override row must live in the same workspace as the parent run.
+    // Optional ephemeral DS override minted for this PR (must be in the same workspace).
     designSystemIdOverride: v.optional(v.id('designSystems')),
   },
   handler: async (
@@ -1438,16 +1295,8 @@ export const spawnJourneyImportChild = mutation({
     if (!run) throw err(ERROR_CODES.RUN_NOT_FOUND, 'Run not found');
     ensureAttemptId(run, expectedAttemptId);
 
-    // Guard: if a preexisting project was passed, it must belong to the
-    // same workspace, otherwise an attacker controlling one workspace's
-    // service token could overwrite a project in another workspace. The
-    // missing-project case is not fatal: previewLinks references previous-
-    // push project ids, but a user might have deleted those projects
-    // between PR-review runs (or some upstream cleanup did). Failing the
-    // entire PR-review for a stale slug-to-projectId entry would mean a
-    // single user delete permanently breaks every future review of that
-    // PR, so self-heal by dropping the preexistingProjectId: the spawn
-    // proceeds and the journey-import worker mints a fresh project.
+    // Same-workspace guard on `preexistingProjectId`. If a prior preview was
+    // deleted, fall back to minting a fresh project rather than failing the PR.
     let resolvedPreexistingId = preexistingProjectId;
     if (resolvedPreexistingId) {
       const proj = await getLiveProject(ctx, resolvedPreexistingId);
@@ -1465,9 +1314,7 @@ export const spawnJourneyImportChild = mutation({
       }
     }
 
-    // Guard: same-workspace check for the DS override. The override row was
-    // minted by `prepareImportDesignSystemRow` inside this same workspace,
-    // but verify defensively in case the worker confuses ids across runs.
+    // Same-workspace guard for the DS override.
     if (designSystemIdOverride) {
       const dsRow = await ctx.db.get(designSystemIdOverride);
       if (!dsRow) {
@@ -1483,15 +1330,8 @@ export const spawnJourneyImportChild = mutation({
 
     const now = Date.now();
 
-    // Re-point the reused project to the DS this push renders against. The
-    // child row below is stamped with `designSystemIdOverride ?? run.designSystemId`;
-    // if the preexisting project isn't also re-pointed to match, a re-push
-    // leaves the project bound to the previous push's ephemeral DS. That old
-    // ephemeral is superseded the moment this run's `dsRowOverrideId` advances,
-    // so `_cleanupEphemeralDsSweep` reaps it, and the editor then throws
-    // "<dsId> (not found)" when loading the preview. The fresh-mint path
-    // (`mintProjectForRun`) binds `project.designSystemId` to the child's
-    // `designSystemId`; this restores the same invariant on the attach path.
+    // Re-point the reused project to `childDesignSystemId` so reaping the prior
+    // push's superseded ephemeral DS does not leave a dangling reference.
     const childDesignSystemId = designSystemIdOverride ?? run.designSystemId;
     if (resolvedPreexistingId) {
       await ctx.db.patch(resolvedPreexistingId, {
@@ -1505,13 +1345,7 @@ export const spawnJourneyImportChild = mutation({
       workspaceId: run.workspaceId,
       userId: run.userId,
       status: 'queued',
-      // Source pinned to the change's headSha so the render reflects the
-      // post-merge UI exactly. The journey-import worker will clone this same
-      // ref independently, since it doesn't share the PR-review worker's
-      // clone (different process lifetime), which is why the provider has
-      // to travel with it rather than being re-derived.
-      // A review of a checkout on this machine renders from that folder, as
-      // the review read it.
+      // Pin to `headSha` (or the local checkout folder); child clones independently.
       ...prReviewChildSource(run),
       designSystemId: childDesignSystemId,
       framework: run.framework,
@@ -1523,41 +1357,22 @@ export const spawnJourneyImportChild = mutation({
       },
       prChangedFiles,
       preexistingProjectId: resolvedPreexistingId,
-      // Provenance: `mintProjectForRun` reads this to stamp the new
-      // project with `source: 'pr-review'` + the PR coordinates so the
-      // editor can render a PR badge on the project card.
+      // `mintProjectForRun` uses this to stamp `source: 'pr-review'` + PR coordinates.
       prReviewParentId: runId,
       queuedUserPrompts: [],
       createdAt: now,
       updatedAt: now,
     });
-    // The child is queued for the worker. A parent waiting on its children
-    // does not count against MAX_PARALLEL_RUNS, so the worker can claim the
-    // child even with one slot (`services/journey-worker/src/index.ts`).
+    // A parent waiting on children does not count against MAX_PARALLEL_RUNS.
     return { childRunId };
   },
 });
 
-// Spawns a DS-build child for this PR-review run. Used by the worker when
-// the survey detected that DS source files were touched (see
-// `services/journey-worker/src/prReview/dsDiffCheck.ts`). The child is a
-// DS-import run inserted directly at `status: 'publishing'`.
-// The agent loop is skipped entirely because we already know what to build:
-// the parent's canonical DS, with components/scope from the PR's checkout.
-// The existing publish-claim path (`processPublishRun` in the journey
-// worker) picks the row up, clones the PR at headSha, and runs
-// `statecraft publish`. On completion, `completePublishRun` patches this
-// parent's `dsRowOverrideId` so the worker's poll loop can hand off to the
-// render-spawn phase.
-//
-// The `generatedManifest` pre-seeded here is a placeholder. The worker's
-// PR-review branch in `processPublishRun.ts` reads the PR's actual
-// `statecraft.yaml` from the clone and uses it as the publish manifest; it
-// is populated here only because `prepareImportDesignSystemRow` requires
-// a non-empty value to insert the new `designSystems` row.
-//
-// Service-token gated (`prreview:run`) and attemptId-fenced: supersession
-// of the parent run cancels the child via `cancelChildren`.
+// Spawns a DS-build child (`dsImport` row inserted at `status: 'publishing'`,
+// skipping the agent loop) when the PR diff touches DS source files.
+// `generatedManifest` is a placeholder so `prepareImportDesignSystemRow` can
+// insert the ephemeral DS row; the worker reads the PR's actual `statecraft.yaml`
+// and `completePublishRun` patches this parent's `dsRowOverrideId`.
 export const spawnDsBuildChild = mutation({
   args: {
     serviceToken: v.string(),
@@ -1583,15 +1398,10 @@ export const spawnDsBuildChild = mutation({
       userId: run.userId,
       // Skip the agent loop and go straight to publish.
       status: 'publishing',
-      // A review of a checkout on this machine builds that folder in place,
-      // as the review read it. The change may not be on the host yet.
       ...prReviewChildSource(run),
       frameworkHint: canonical.framework ?? 'react',
-      // Placeholder so `prepareImportDesignSystemRow` can insert the
-      // ephemeral DS row. The actual build manifest is read from the PR's
-      // checkout by `processPublishRun.ts`'s PR-review branch. After
-      // publish, `publishLiveManifestViaToken` overwrites the row's yaml
-      // with whatever the daemon derived from the PR's manifest.
+      // Placeholder for `prepareImportDesignSystemRow`; overwritten after publish
+      // from the PR checkout's actual `statecraft.yaml`.
       generatedManifest: {
         statecraftYaml:
           canonicalBodyForImport.generatedStatecraftYaml ??
@@ -1614,31 +1424,14 @@ export const spawnDsBuildChild = mutation({
       updatedAt: now,
     });
 
-    // The worker claims this DS build like any other queued run. Same pattern
-    // as `spawnJourneyImportChild`.
-
     return { childRunId };
   },
 });
 
-// Cascades cancellation to every non-terminal child journey-import run
-// spawned by this PR-review run. Used by the worker when its parent run is
-// cancelled mid-render, or when the parent's own worker fails before all
-// children complete. Without this, children would continue to render and
-// mint orphaned projects nobody is watching.
-//
-// Uses the `by_pr_review_parent` index on `runs`. Each non-
-// terminal child is patched to `cancel_requested`; the journey-worker's
-// existing pre/post-turn check then exits each one cleanly to `idle` or
-// `failed` as their own loops permit.
-//
-// Also cascades to the DS-build child, if any: that one runs the publish
-// shell and has no turn-loop, so it is patched directly to `failed`.
-//
-// Service-token gated, not attempt-fenced. By the time this is called, the
-// worker has already decided to bow out; even if a newer attempt has since
-// claimed the row, cancelling the older children is still the right thing
-// to do, since their `headSha` no longer matches.
+// Cascades cancellation to all non-terminal children via `by_pr_review_parent`:
+// journey-import children are cancelled via `cancelRunRow`, while a DS-build
+// child (which has no turn loop) is failed directly. Intentionally not
+// attempt-fenced so stale workers can still clean up superseded children.
 export const cancelChildren = mutation({
   args: {
     serviceToken: v.string(),
@@ -1646,8 +1439,6 @@ export const cancelChildren = mutation({
   },
   handler: async (ctx, { serviceToken, runId }) => {
     await requireRunToken(ctx, serviceToken, runId, 'prreview:run');
-    // Journey-import and DS-build children both point back here through
-    // `prReviewParentId`.
     const children = await ctx.db
       .query('runs')
       .withIndex('by_pr_review_parent', (q) => q.eq('prReviewParentId', runId))
@@ -1657,14 +1448,11 @@ export const cancelChildren = mutation({
     let dsBuildCancelled = false;
     for (const child of children) {
       if (child.kind === 'journeyImport') {
-        // `cancelRunRow` asks a held child to stop and ends an unheld one.
         if ((await cancelRunRow(ctx, child)) !== 'noop') cancelled++;
         continue;
       }
       if (child.kind !== 'dsImport') continue;
-      // The DS-build child runs the publish shell, which has no turn loop to
-      // react to `cancel_requested`, so it is failed directly. The cleanup
-      // mutation then sees a terminal state.
+      // DS-build child runs the publish shell (no turn loop), so fail it directly.
       if (
         child.status === 'done' ||
         child.status === 'failed' ||
@@ -1691,19 +1479,9 @@ export const cancelChildren = mutation({
   },
 });
 
-// Deletes the ephemeral PR-scoped `designSystems` row this run minted (if
-// any), after first re-pointing any preview projects that referenced it
-// back at the parent's canonical DS. The preview projects outlive the
-// PR-review run by design, since the sticky-comment links must stay openable,
-// so they need a non-ephemeral DS to fall back to once the build artifacts
-// disappear.
-//
-// Called by the worker in its `finally` after the run reaches done/failed,
-// and by a safety-net cron for runs whose worker died mid-cleanup. Not
-// attempt-fenced: cleanup must succeed on supersession (a stale worker
-// finishing late shouldn't leave the row dangling).
-//
-// Idempotent: if `dsRowOverrideId` is already cleared, this is a no-op.
+// Re-points any preview projects back to the canonical DS and deletes this
+// run's ephemeral DS row + bundle blobs. Called in the worker's `finally` and
+// by cron; intentionally not attempt-fenced and idempotent.
 export const cleanupEphemeralDs = mutation({
   args: {
     serviceToken: v.string(),
@@ -1718,30 +1496,14 @@ export const cleanupEphemeralDs = mutation({
     if (!parent.dsRowOverrideId) {
       return { cleaned: false as const, reason: 'no_override' as const };
     }
-    // v2 (buildMode === 'runner'): the ephemeral DS is the PR's actual
-    // build snapshot. Preview links need to stay viewable past the run's
-    // terminal state, since the preview shows what the PR's UI looks like,
-    // not what the canonical (pre-PR) workspace DS looks like. So both the
-    // delete and the project re-point are skipped. The row gets reaped
-    // only when:
-    //   - A new push to the same PR mints a new ephemeral; the cron
-    //     sweep then sees the old row is superseded and reaps it.
-    //   - (Future) a PR-closed signal explicitly invalidates the row.
-    //
-    // Legacy v1 (buildMode unset or 'worker') keeps the original delete-
-    // and-re-point flow: ephemerals there exist only during render and
-    // re-pointing to canonical was the documented "ephemeral served its
-    // purpose" semantic. See the schema comment on
-    // `designSystems.prReviewRunId` for the historical reasoning.
+    // Runner-built published previews persist past run end (reaped on
+    // supersession or TTL in `_cleanupEphemeralDsSweep`); worker-built and
+    // unpublished rows are deleted here.
     const dsRow = await ctx.db.get(parent.dsRowOverrideId);
-    // A runner-built preview that never published shows nothing, so it is
-    // deleted like a v1 row rather than kept for its preview links.
     if (dsRow && keepPreviewAtRunEnd(dsRow, parent)) {
       return { cleaned: false as const, reason: 'runner_build_persists' as const };
     }
     if (!dsRow) {
-      // Already deleted (maybe by an earlier cleanup or the safety-net cron).
-      // Clear the parent's pointer so future cleanups short-circuit.
       await patchRun(ctx, runId, KIND, {
         dsRowOverrideId: undefined,
         updatedAt: Date.now(),
@@ -1749,8 +1511,6 @@ export const cleanupEphemeralDs = mutation({
       return { cleaned: false as const, reason: 'already_gone' as const };
     }
 
-    // Sanity check: only delete rows that explicitly belong to this run.
-    // Protects against a worker bug that passed the wrong runId.
     if (dsRow.prReviewRunId !== runId) {
       throwAppError('CONFLICT', {
         resource: 'design-system',
@@ -1759,11 +1519,7 @@ export const cleanupEphemeralDs = mutation({
       });
     }
 
-    // Re-point preview projects: every `projects` row in the parent's
-    // workspace whose `designSystemId` points at the ephemeral row gets
-    // patched back to the canonical DS so the editor still has something
-    // to render against when the user clicks a sticky-comment preview
-    // link after the run terminated.
+    // Re-point workspace projects referencing the ephemeral DS back to canonical.
     // includes-trash: a restored project needs its design system.
     const wsProjects = await ctx.db
       .query('projects')
@@ -1780,21 +1536,19 @@ export const cleanupEphemeralDs = mutation({
       });
     }
 
-    // Delete bundle blobs before the row itself so Backend storage GC
-    // doesn't have to chase them. Each delete is best-effort: a missing
-    // blob is not an error (could already be GC'd).
+    // Delete bundle blobs before the row (best-effort; may already be GC'd).
     if (dsRow.bundleStorageId) {
       try {
         await ctx.storage.delete(dsRow.bundleStorageId);
       } catch {
-        // intentional swallow, see comment above
+        // best-effort
       }
     }
     if (dsRow.bundleCssStorageId) {
       try {
         await ctx.storage.delete(dsRow.bundleCssStorageId);
       } catch {
-        // intentional swallow, see comment above
+        // best-effort
       }
     }
 
@@ -1812,40 +1566,17 @@ export const cleanupEphemeralDs = mutation({
   },
 });
 
-// Safety-net sweep for ephemeral PR-scoped DS rows whose parent reached
-// terminal but `cleanupEphemeralDs` never ran (worker died mid-finally,
-// network blip, etc.). Conservative: only deletes rows whose parent has
-// been terminal for over an hour, so a worker that's actively cleaning up
-// doesn't race this sweep.
-//
-// Wired to a 5-min cron in `backend/crons.ts`.
-// How long a row outlives its terminal parent is `keepEndedPreview`
-// (`lib/prReviewEphemeral.ts`).
-
-// Cap the rows examined per sweep. The `by_is_ephemeral` range is the leaked
-// set, so before the TTL above existed this `.collect()` grew without bound,
-// putting the cleanup job on the same curve as the bug it exists to prevent.
-// With a backlog to drain (any deployment upgrading to the TTL) an unbounded
-// read would be the first thing to fall over. Self-reschedules while a full
-// batch is consumed, so draining still completes in one invocation.
+// 5-min cron safety net (`backend/crons.ts`) for ephemeral PR-review DS rows.
+// Retention is governed by `keepEndedPreview` (`lib/prReviewEphemeral.ts`).
+// Bounded per batch and self-reschedules while full to drain backlogs without
+// unbounded `.collect()` reads.
 const SWEEP_BATCH = 200;
 
 export const _cleanupEphemeralDsSweep = internalMutation({
   args: {},
   handler: async (ctx) => {
     const now = Date.now();
-    // Reads only ephemeral rows via the dedicated `by_is_ephemeral` index.
-    // Every PR-review-scoped row is stamped `isEphemeral: true` at insert
-    // (schema `designSystems` + the mint / claim / import sites), so this
-    // index range returns just the handful of in-flight ephemerals, close
-    // to zero rows when idle.
-    //
-    // The previous implementation ran two full `designSystems` table scans
-    // per sweep: `.withIndex('by_pr_review_run').filter(neq undefined)`
-    // still walked every indexed row (the whole table), because `.filter()`
-    // runs after the read, and the `pendingRows` query had no index at all.
-    // At the old 5-min cadence that cost ~15 GB/month of DB read bandwidth
-    // for a cleanup that almost always finds nothing.
+    // Query only ephemeral rows via `by_is_ephemeral` (stamped `true` at insert).
     const ephemeralDsRows = await ctx.db
       .query('designSystems')
       .withIndex('by_is_ephemeral', (q) => q.eq('isEphemeral', true))
@@ -1853,14 +1584,8 @@ export const _cleanupEphemeralDsSweep = internalMutation({
     let deleted = 0;
     let reassigned = 0;
 
-    // Component-editing preview rows (issue #164) also carry `isEphemeral`
-    // as the sweep's index discriminator, not a "reap me" marker, and they
-    // are not PR-review rows, so must never be collected here. Their
-    // lifetime is tied to the workspace's pending component edits, not to
-    // a run going terminal (decision 6). They already fall outside both
-    // partitions below (no `prReviewRunId`, no `pendingPrReview`);
-    // excluding them up front makes that deliberate rather than a happy
-    // accident that a future catch-all branch would quietly break.
+    // Exclude component-editing preview rows: their lifetime is tied to pending
+    // component edits (`lib/pendingEdits.ts`), not PR-review runs.
     const sweepable = ephemeralDsRows.filter((r) => r.previewOfDesignSystemId === undefined);
 
     // Claimed ephemerals: linked to a prReviewRuns parent (`prReviewRunId` set).
@@ -1869,13 +1594,8 @@ export const _cleanupEphemeralDsSweep = internalMutation({
     );
     // Pending-but-unclaimed ephemerals: rows minted by
     // `_mintEphemeralPublishTokenFromHttp` whose POST `/run` follow-up never
-    // arrived (action killed mid-publish, GH UI cancel, network hiccup, etc.).
-    // Signal: `pendingPrReview` is set and `prReviewRunId` is not (a
-    // successful claim clears `pendingPrReview` and sets `prReviewRunId`, so
-    // the two are mutually exclusive in steady state). No projects can
-    // reference these yet (never linked to a parent; journey-import children
-    // only spawn after the parent's render phase), so the loop below skips
-    // the reassignment branch.
+    // arrived (`pendingPrReview` set, `prReviewRunId` unset; no projects can
+    // reference these yet).
     const pendingRows = sweepable.filter(
       (r) => r.prReviewRunId === undefined && r.pendingPrReview !== undefined,
     );
@@ -1904,15 +1624,10 @@ export const _cleanupEphemeralDsSweep = internalMutation({
     for (const dsRow of ephemeralRows) {
       if (dsRow.prReviewRunId === undefined) continue;
       const parent = await getRunOfKind(ctx, dsRow.prReviewRunId, KIND);
-      // No parent → orphan; delete unconditionally.
-      // Parent still running → leave alone, unless the parent's current
-      //   `dsRowOverrideId` no longer points at this row, which means a
-      //   newer push has superseded this ephemeral and it can be reaped now
-      //   without waiting for the parent to terminate. Without this branch
-      //   superseded ephemerals would only get cleaned when the whole
-      //   prReviewRun eventually finished, leaving them around for hours.
-      // Parent terminal but recent → worker may still be in its finally.
-      // Parent terminal + stale → cleanup must have failed; delete now.
+      // No parent → orphan; delete. Parent running → keep unless superseded by a
+      // newer `dsRowOverrideId`. Parent terminal → keep until `keepEndedPreview`
+      // expires (grace window for v1/unpublished rows, bounded TTL for v2 runner
+      // previews since CI sends no PR-closed webhook).
       if (parent) {
         const superseded =
           parent.dsRowOverrideId !== undefined &&
@@ -1920,33 +1635,6 @@ export const _cleanupEphemeralDsSweep = internalMutation({
         const terminal = parent.status === 'done' || parent.status === 'failed';
         if (!superseded) {
           if (!terminal) continue;
-          // v2 ephemerals are the PR's snapshot, kept past parent terminal
-          // so preview links stay viewable. Reap only happens on
-          // supersession (covered above) or when an explicit PR-closed
-          // signal arrives (future work). The same 1-hour staleness hatch
-          // only applies to v1 ephemerals, which the worker is supposed to
-          // delete inline anyway; this branch reaps the rare case where
-          // that inline delete failed. For runner mode the parent never
-          // triggers the inline delete (see the `runner_build_persists`
-          // early-return in cleanupEphemeralDs), so the "stale ephemeral
-          // means missed cleanup" inference doesn't hold.
-          //
-          // v2 rows outlive their parent on purpose so preview links stay
-          // viewable (`ARCHITECTURE.md`); an earlier version kept
-          // them forever, so every reviewed PR left a full-manifest row in
-          // the customer's workspace permanently. They are now bounded
-          // instead: viewable well beyond any PR's review life, then reaped.
-          //
-          // A TTL is used rather than a PR-closed signal because there is
-          // no such signal: runs arrive via `POST /api/pr-reviews/run` from
-          // a customer-side GitHub Action, with no `pull_request` webhook
-          // anywhere in `backend/`. A closed-signal would require every
-          // customer to update their workflow, and old workflows would
-          // silently never send one. If one is added later it becomes an
-          // addition on top of this, not a replacement for it.
-          // A runner-built row that never published is reaped after the
-          // short grace period: an ended run will not publish it, and every
-          // project page logs that it "hasn't been published yet".
           if (keepEndedPreview(dsRow, parent, now)) continue;
         }
       }
@@ -2002,13 +1690,9 @@ export const _cleanupEphemeralDsSweep = internalMutation({
   },
 });
 
-// One-shot backfill: stamp `isEphemeral: true` on any pre-existing ephemeral
-// `designSystems` row minted before the `isEphemeral` discriminator landed.
-// Without this, `_cleanupEphemeralDsSweep` (which now reads only via the
-// `by_is_ephemeral` index) would never reap legacy in-flight ephemerals.
-// Runs one full table scan, fine as a manual one-time invocation
-// (`npx backend run prReviewRuns:_backfillIsEphemeral`), unlike the cron it
-// supports. Idempotent: skips rows already stamped.
+// One-shot idempotent backfill: stamp `isEphemeral: true` on any pre-existing
+// ephemeral `designSystems` row missing the `isEphemeral` discriminator so
+// `_cleanupEphemeralDsSweep` (which queries `by_is_ephemeral`) can reap it.
 export const _backfillIsEphemeral = internalMutation({
   args: {},
   handler: async (ctx) => {
@@ -2082,8 +1766,7 @@ export const getChildJourneyImportProjects = query({
 });
 
 // -----------------------------------------------------------------------------
-// Dev helpers (admin-invoked via `npx backend run`). Useful for smoke tests
-// without a real GitHub Action.
+// Internal test helpers for smoke tests without a real GitHub Action.
 // -----------------------------------------------------------------------------
 
 export const _devGetStatus = internalMutation({
@@ -2133,20 +1816,8 @@ export const _devGetStatus = internalMutation({
   },
 });
 
-// Seed a `prReviewRuns` row for smoke-testing the ephemeral-DS flow
-// without a real GitHub PR. Caller provides workspace + canonical DS;
-// everything else is stubbed with sentinel values that won't collide
-// with real runs. The returned `attemptId` must be threaded through any
-// follow-up `spawnDsBuildChild` / `cleanupEphemeralDs` calls.
-//
-// The created row sits at `status: 'surveying'` by default so the next
-// natural step is `spawnDsBuildChild` (mirrors the real worker's flow:
-// survey done → DS-build phase). Pass `status` to start it elsewhere.
-//
-// Looks up an existing `workspaceApiTokens` row for `createdByTokenId`
-// (the schema requires one). If none exists in the workspace, this throws:
-// create one via the editor's API tokens UI or `tokens create` CLI
-// first.
+// Seed a stubbed `prReview` row (default `status: 'surveying'`) for smoke-testing
+// the ephemeral-DS flow without a real PR. Requires an existing workspace API token.
 export const _devSeedRun = internalMutation({
   args: {
     workspaceId: v.id('workspaces'),
@@ -2207,18 +1878,9 @@ export const _devSeedRun = internalMutation({
   },
 });
 
-// Simulates `completePublishRun` against the DS-build child this PR-review
-// run spawned. Avoids needing the journey-worker running for the smoke
-// test, and calls the real `completePublishRun` mutation under the hood so
-// the parent-side state-machine transitions (dsBuildStatus → done,
-// dsRowOverrideId set, status → rendering) are exercised against the
-// real production code path.
-//
-// Creates an ephemeral `designSystems` row first (mimics what
-// `prepareImportDesignSystemRow` would have done), then calls
-// `completePublishRun` against the child. Result: parent ends up at
-// `rendering` with a real ephemeral DS row attached, ready to test
-// `cleanupEphemeralDs`.
+// Smoke-test helper: inserts an ephemeral DS row and mirrors `completePublishRun`
+// so the parent transitions to `rendering` without needing a running worker or
+// service token.
 export const _devSimulateDsBuildSuccess = internalMutation({
   args: { runId: runIdArg },
   handler: async (ctx, { runId }) => {
@@ -2231,19 +1893,12 @@ export const _devSimulateDsBuildSuccess = internalMutation({
     if (child.status === 'done') {
       throwAppError('CONFLICT', { resource: 'ds-build-child', hint: 'already-done' });
     }
-    // We tolerate `failed` because the standing worker often races our seed
-    // helpers: it claims the publishing row, fails on the fake GitHub repo,
-    // and the smoke test still wants to drive the parent-side state machine.
+    // Tolerates `failed` in case a standing worker raced the seed and failed on the fake repo.
     const canonical = await ctx.db.get(parent.designSystemId);
     if (!canonical) throwAppError('NOT_FOUND', { resource: 'design-system', hint: 'canonical-missing' });
 
-    // Mimic `prepareImportDesignSystemRow`: insert an ephemeral DS row
-    // with `prReviewRunId` set. We pick a deterministic slug suffix so a
-    // re-run of this helper after a cleanup doesn't collide.
     const slug = `${canonical.slug}-devsmoke-${parent.dsBuildChildId.slice(-6)}`;
     const now = Date.now();
-    // Read through the body table: for a migrated canonical row the columns
-    // are stale, and the smoke helper is meant to mirror the real import path.
     const canonicalBody = await readDesignSystemBody(ctx, canonical);
     const ephemeralDsId = await ctx.db.insert('designSystems', {
       workspaceId: parent.workspaceId,
@@ -2261,10 +1916,6 @@ export const _devSimulateDsBuildSuccess = internalMutation({
       generatedStatecraftYaml: canonicalBody.generatedStatecraftYaml,
     });
 
-    // Mimic `completePublishRun`'s patch of both rows. This intentionally
-    // duplicates a few lines from `completePublishRun` rather than calling
-    // it, since `completePublishRun` is service-token-gated and an internal-
-    // mutation caller has no token in scope.
     await patchRun(ctx, parent.dsBuildChildId, 'dsImport', {
       finalDesignSystemId: ephemeralDsId,
       status: 'done',
@@ -2288,10 +1939,7 @@ export const _devSimulateDsBuildSuccess = internalMutation({
   },
 });
 
-// Dev helper: force a run into `cancel_requested` without user-auth.
-// Mirrors `cancel` but for `backend run` / smoke-test scenarios where no
-// user is in scope. Worker's turn-boundary check picks this up the same
-// way as the user-auth path.
+// Internal test helper: force a run into `cancel_requested` without user auth.
 export const _devCancel = internalMutation({
   args: { runId: runIdArg },
   handler: async (ctx, { runId }) => {

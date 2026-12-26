@@ -43,15 +43,9 @@ import {
 } from './textRoles';
 
 /**
- * Identifier names banned from state code as a security defense. See the
- * matching list in `scripts/validate-state.ts` for the full rationale and
- * for the daemon-side enforcement that mirrors this. Layered with the CSP
- * in `vite.config.ts`: this stops the reference at parse time; CSP stops
- * the network egress if anything slips through.
- *
- * Keep in sync with `scripts/validate-state.ts`; the two lists are
- * hand-aligned (sharing a JSON file across `scripts/` and `src/` is messy in
- * this build setup, so we mirror by hand and check via a smoke test).
+ * Identifiers banned from state code to keep states pure views and provide
+ * defense-in-depth alongside cross-origin canvas isolation (`canvas.<domain>`).
+ * Keep in sync with `BANNED_GLOBALS` in `scripts/stateValidatorCore.ts`.
  */
 const BANNED_GLOBALS: ReadonlySet<string> = new Set([
     'window',
@@ -92,16 +86,11 @@ const generatePid = (): string => {
 };
 
 /**
- * Ensures every JSX element has a `data-pid` attribute (persistent ID).
- * Preserves the original JSX source: parses to locate element positions, then
- * splices `data-pid="..."` into the raw string (no compilation round-trip).
- *
- * When `taken` is provided, it acts as a collision filter: any element whose
- * existing pid is already in the set gets re-minted to a fresh value. The set
- * is mutated to include every pid observed/minted during the pass, so callers
- * can thread a single `taken` across multiple states to enforce project-wide
- * uniqueness. When `taken` is omitted, the pass still detects within-`code`
- * duplicates and rewrites the second occurrence.
+ * Ensure every JSX element has a `data-pid`, splicing into the raw source
+ * without a compilation round-trip. When `taken` is provided, any colliding pid
+ * is re-minted and all observed/minted pids are added to `taken` so callers can
+ * enforce project-wide uniqueness across states; within-`code` duplicates are
+ * always rewritten.
  */
 export const ensurePersistentIds = (code: string, taken?: Set<string>): string => {
     type Edit = { start: number; end: number; text: string };
@@ -169,17 +158,10 @@ export const ensurePersistentIds = (code: string, taken?: Set<string>): string =
 };
 
 /**
- * Strips `data-transition` attributes whose value appears more than once,
- * keeping the first occurrence. `taken` is an optional project-wide set of
- * transition ids already claimed by other states; the set is mutated as the
- * pass runs, so callers can thread a single set across every state to
- * enforce the single-carrier invariant (see `setTransitionAttribute` in
- * `src/store/ProjectContext.tsx`).
- *
- * Defense-in-depth for legacy projects with corruption already persisted in
- * yjs. New corruption via clipboard paste is prevented upstream by
- * `insertSnippetAtPosition` / `insertChildElement`; tray-file paste is
- * prevented by the daemon's sanitization pass.
+ * Strip duplicate `data-transition` values, keeping the first occurrence.
+ * Callers can thread a shared `taken` set across states (mutated in place) to
+ * enforce the single-carrier invariant (`setTransitionAttribute` in
+ * `ProjectContext.tsx`). Defense-in-depth for legacy Yjs state.
  */
 export const dedupTransitionAttributes = (code: string, taken?: Set<string>): string => {
     const spans: Array<{ start: number; end: number }> = [];
@@ -381,25 +363,12 @@ export const getElementIdForPid = (code: string, pid: string, stateId: string): 
 };
 
 /**
- * The canvas renders each state's source as a single JSX expression (react-live
- * wraps it in `(() => ( … ))`), but React only allows one root. Wrap the whole
- * body in a fragment whenever the source isn't already a single renderable JSX
- * root, so designers don't need to know about React's "one root" rule to sketch
- * a UI.
- *
- * The decision asks whether the source is exactly one top-level JSX
- * element/fragment expression statement. If so it renders as-is; otherwise it
- * is Fragment-wrapped. Wrapping a lone root in `<>…</>` is a render no-op, so
- * the common case stays safe. This covers three failure modes at once:
- *   1. Separate-line multi-root (`<div/>\n<div/>`): two top-level JSX statements.
- *   2. Leading/trailing JSX comments (a `{...}` block holding only a comment,
- *      then `\n<div/>`), where the comment parses as an empty BlockStatement, so
- *      the body isn't a single JSX statement even though it's a valid Program.
- *      Unwrapped, that `{...}` is an object literal adjacent to JSX → SyntaxError
- *      as an expression, so the frame renders blank (issue #229). Wrapping makes
- *      it valid fragment children.
- *   3. Same-line multi-root (`<div/><div/>`) fails to parse as a Program because
- *      Babel sees the second `<` as a less-than operator; the catch handles it.
+ * Wrap state JSX in `<>...</>` unless it already parses as a single top-level
+ * JSX element/fragment expression statement. Covers three cases:
+ * 1. Separate-line multi-root (`<div/>\n<div/>`)
+ * 2. Leading/trailing JSX comments (parse as an empty BlockStatement,
+ *    which fails as an expression inside `(() => (...))` unless fragment-wrapped)
+ * 3. Same-line multi-root (`<div/><div/>`, which fails Program parsing as `<`)
  */
 export const wrapMultiRootJsx = (code: string): string => {
     const wrapped = `<>\n${code}\n</>`;
@@ -1112,22 +1081,12 @@ export const moveElement = (
 };
 
 /**
- * Batch-moves a set of source elements to a drop target. Handles ID shifts
- * via markers (same pattern as the arrow-key multi-move in Canvas.tsx):
- * tag each source with `data-mvelsrc-{i}` and the target with `data-mveltarget`,
- * apply `moveElement` per source re-resolving IDs from markers each iteration,
- * then remap selection via the markers and strip them.
+ * Batch-move source elements to a drop target, tagging sources (`data-mvelsrc-{i}`)
+ * and target (`data-mveltarget`) to survive ID shifts across `moveElement` calls.
  *
- * Iteration order preserves relative document order of the sources around the
- * target:
- *  - 'before' : top-down (earliest source lands leftmost of the group)
- *  - 'after'  : bottom-up (sources stack after target in original order)
- *  - 'inside' : bottom-up (earliest source ends up as first child)
- *
- * Filters: dedupes; drops any source that is a descendant of another source
- * (redundant, since the ancestor carries the subtree); drops the target if present in
- * sources; returns null if the target is a descendant of any surviving source
- * (would orphan the target).
+ * Order: `'before'` top-down; `'after'` / `'inside'` bottom-up (preserves relative
+ * document order). Dedupes sources, drops nested descendants and target-as-source,
+ * and returns null if target is a descendant of any surviving source.
  */
 export const moveElements = (
     code: string,
@@ -1265,25 +1224,12 @@ export const injectMarkerIntoOpenTag = (openTag: string, markerName: string): st
 };
 
 /**
- * Group: wraps the selected sibling elements in a new container. Composes the
- * same marker pattern as `moveElements`: element ids are traversal-ordered and
- * shift after every structural edit, so each step re-resolves live ids from
- * markers rather than caching them.
+ * Wrap selected sibling elements in an opaque `wrapperOpen`/`wrapperClose`
+ * container, using marker attributes to survive ID shifts across edits.
  *
- * `wrapperOpen` / `wrapperClose` are opaque tag strings (`<div>` / `</div>`,
- * `<div style={{ display: 'flex', gap: '8px' }}>` / `</div>`, `<Stack>` /
- * `</Stack>`). The op never parses them, which keeps "which component backs
- * Group" logic in the caller.
- *
- * The selected sources are captured, embedded into the wrapper, and inserted
- * just before the originals; then the originals are removed. Because the
- * wrapper's copies come first in document order, `ensurePersistentIds` remints
- * the duplicate pids on the originals (which are then deleted), so the
- * surviving children keep their original pids and the wrapper gets a fresh one.
- *
- * Returns the new code plus the wrapper's element id (for reselection), or null
- * when the selection is empty, not siblings (no shared parent), or a step
- * fails. Callers treat null as a no-op.
+ * Inserts the wrapper before the originals and then deletes the originals so
+ * `ensurePersistentIds` remints duplicates on the deleted copies while keeping
+ * original pids on the surviving children. Returns `{ code, wrapperId }` or null.
  */
 export const wrapSiblingsInContainer = (
     code: string,
@@ -1644,19 +1590,10 @@ export const changeElementTag = (
 };
 
 /**
- * Escapes a value for a JSX attribute *string literal*.
- *
- * A JSX attribute string decodes HTML entities and does NOT honour backslash
- * escapes — `\"` inside one is a literal backslash followed by a quote, which
- * ends the attribute early. This is not hypothetical for a class list: a
- * Tailwind arbitrary value carries quotes (`before:content-['"']`), and Babel
- * hands us the *decoded* value, so writing it back raw breaks the tag.
- *
- * `&` is escaped only when it actually starts an entity. Escaping every `&`
- * would rewrite `[&>*]:mt-2` — a Tailwind arbitrary variant, and by far the
- * commonest `&` in a class list — as `[&amp;>*]:mt-2` on every switch, churning
- * source that was correct. Vue's `escapeAttrValue` makes the same choice by
- * escaping only the quote.
+ * Escape a JSX attribute string literal. JSX decodes HTML entities and ignores
+ * backslash escapes (`\"` breaks the attribute, e.g. `before:content-['"']`).
+ * Only escapes `&` when it starts an HTML entity so Tailwind arbitrary variants
+ * like `[&>*]:mt-2` aren't churned into `&amp;` (matches Vue's `escapeAttrValue`).
  */
 const escapeJsxAttrValue = (value: string): string =>
     value.replace(/&(?=[a-zA-Z#][a-zA-Z0-9]{0,31};)/g, '&amp;').replace(/"/g, '&quot;');
@@ -1781,39 +1718,10 @@ export const parseSnippetOpening = (snippet: string): SnippetOpening | null => {
 };
 
 /**
- * Re-styles a text element to a declared text style: writes the style's tag and
- * attributes onto the element, keeping its text. The Vue mirror is
- * `vueAstUtils.applyTextStyle`.
- *
- * It merges rather than replaces. The element's own work — `onClick`, `id`,
- * `data-pid`, `data-transition`, spreads, and any class the style does not claim
- * — survives in place, and `governance` (`textRoles.textStyleGovernance`) is
- * what says which attributes and class tokens belong to the type scale and may
- * therefore be cleared. Replacing the whole attribute list instead loses the
- * colour class on a Tailwind design system, where type and colour share one
- * attribute, and loses `data-transition` silently, which unwires a prototype
- * link with no error anywhere (issue #306).
- *
- * The tag is taken from the style only when the element already wears the scale
- * — a plain text tag, or a declared style's root tag. A `<div>` carrying a type
- * class keeps being a `<div>`, so re-styling a table cell does not turn it
- * inline.
- *
- * `class` and `style` are bags and merge per token and per property; every other
- * governed prop is replaced whole. Governing `style` whole would delete the
- * padding and border-radius the panel's own CSS editors wrote into that same
- * attribute, which is the `data-transition` loss above one attribute over.
- *
- * Declines (returns null) when the style carries class tokens and the element's
- * class list is an expression, matching `updateElementClassName` — and likewise
- * when it sets inline styles and the element's `style` is not a literal object.
- * A style with no class tokens applies over `className={cn(…)}` fine, because
- * nothing needs splicing. `textRoles.textStyleProblem` answers the same question
- * ahead of the click so the panel can disable the row and say why; this is the
- * backstop, not the message.
- *
- * Parses with Babel only to locate spans, then string-splices, so the formatting
- * of every untouched attribute is preserved byte-for-byte.
+ * Re-style a text element to a declared text style (Vue mirror: `vueAstUtils.applyTextStyle`)
+ * via Babel-span splicing so untouched formatting survives. Merges via `governance`
+ * (unrelated props survive; `class`/`style` merge per token/property; tag changes only
+ * on text or declared style roots). Returns null if splicing into a non-literal `className`/`style`.
  */
 export const applyTextStyle = (
     code: string,
@@ -2141,16 +2049,11 @@ export const prepareFreshFrameCode = (
 };
 
 /**
- * Inserts a JSX snippet relative to the target element.
- * - `before` / `after`: inserts as a sibling immediately before or after the target.
- * - `inside`: inserts as the last child; self-closing targets are expanded to an open/close pair.
- *
- * `preservePids` (default false) keeps the snippet's existing `data-pid`s instead
- * of regenerating them. Set true when the snippet was extracted from another
- * state in a cross-frame move; preserving the pid keeps comments and selection
- * remap pointing at the same logical element. The `data-transition` strip
- * always runs; cross-frame moves intentionally sever transitions (the
- * transition row references the original `fromStateId`, which is now stale).
+ * Insert a JSX snippet relative to `targetId` (`before`/`after` as sibling, or
+ * `inside` as last child, expanding self-closing targets). `preservePids`
+ * (default false) keeps existing `data-pid`s for cross-frame moves so comments
+ * and selection remap stay attached; `data-transition` is always stripped since
+ * cross-frame moves sever stale transition rows.
  */
 export const insertSnippetAtPosition = (
     code: string,
@@ -2312,18 +2215,10 @@ export interface TextOccurrence {
 }
 
 /**
- * Returns every user-editable string literal found within the JSX subtree
- * rooted at the element identified by `rootElementId`. Covers:
- *   - JSXText children (whitespace-only runs are skipped to match React rendering)
- *   - String-valued JSX attributes (label, title, placeholder, ...)
- *   - StringLiteral values of ObjectProperty nodes inside JSXExpressionContainer
- *     (e.g. items={[{ title: "Placed" }]}).
- *
- * Occurrences are returned in source order, which is assumed to match the DOM
- * render order produced by the design system for the same subtree.
- *
- * `text` is the decoded string (what React renders, and what callers match
- * against the DOM); `start`/`end` index the raw source and are safe to splice.
+ * Return every user-editable string literal under `rootElementId` in source
+ * order (non-whitespace JSXText, string JSX attributes, and StringLiteral
+ * object properties inside JSXExpressionContainer). `text` is decoded for DOM
+ * matching; `start`/`end` index raw source for safe splicing.
  */
 export const findTextOccurrencesInSubtree = (
     code: string,
@@ -2538,18 +2433,11 @@ const labelTokens = (label: string | undefined): string[] => {
 interface TriggerCandidate { pid: string; text: string }
 
 /**
- * Returns the `data-pid` of the element a transition should most plausibly be
- * wired to. Resolution order:
- *   1. If `label` is given, the interactive element whose visible text best
- *      matches the label's terms. Label "Click \"New issue\"" picks the
- *      `<Button>New issue</Button>` rather than the first nav link.
- *   2. Otherwise the first interactive element: a `<button>`, `<a>` or form
- *      control, a component named like a button or link, or anything carrying
- *      `onClick`, `onSubmit`, `href` or `role="button"`.
- *   3. Otherwise the outermost element.
- * This keeps `data-transition` off the root wrapper, where a click anywhere in
- * the frame would fire the transition, and onto the control the user activates.
- * Assumes `ensurePersistentIds` has already run.
+ * Return the `data-pid` of the most plausible transition trigger (assumes
+ * `ensurePersistentIds` has run): (1) interactive element whose visible text
+ * best matches `label`, (2) first interactive element (`<button>`, `<a>`, form
+ * control, button/link component, or `onClick`/`onSubmit`/`href`/`role="button"`),
+ * or (3) the outermost element.
  */
 export const getTriggerPid = (code: string, label?: string): string | null => {
     let outermost: string | null = null;
@@ -2912,7 +2800,7 @@ export const updateStyleObjectProperty = (
  * Walk the AST collecting names introduced by `var/let/const`, function /
  * class declarations, imports, and function parameters (including
  * destructured ones). Same conservative permissiveness as the daemon's
- * `collectLocalDeclarations` in `scripts/validate-state.ts`: we would rather
+ * `collectLocalDeclarations` in `scripts/stateValidatorCore.ts`: we would rather
  * skip a real ban hit on a user-shadowed identifier than reject valid
  * code.
  */
@@ -3073,16 +2961,9 @@ export const validateStateJsx = (stateId: string, code: string): boolean => {
 };
 
 /**
- * Replace an element's `className` string.
- *
- * Returns null when `className` is an expression: `className={cn("a", b &&
- * "c")}`, a template literal, or anything other than a plain string.
- * `updateElementProp` would overwrite that with a string literal and destroy the
- * conditional logic, and there is no safe way to merge a utility edit into an
- * expression, so the panel shows its edit-in-code notice instead.
- *
- * Passing `null` removes the attribute entirely, which is what an empty class
- * list should leave behind rather than `className=""`.
+ * Replace an element's `className` string. Returns null if `className` is a
+ * non-string expression (e.g. `cn(...)` or template literal) so conditional
+ * logic isn't overwritten. Passing `null` removes the attribute cleanly.
  */
 export const updateElementClassName = (
     code: string,

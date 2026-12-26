@@ -1,21 +1,13 @@
-// Export runs: issue #186. The "production code" outbound agent: read a
-// Statecraft project out of its Y.Doc, clone the user's real repo read-only for
-// conventions, generate idiomatic code, verify it against the repo's own
-// typecheck/lint/build, and open a pull request. The agent gains repo write and
-// PR-open capability, so the threat model flips from validate-on-emit to
-// gate-on-write (see `ARCHITECTURE.md` + agent-security.md).
+// Outbound code-generation runs: read a project's Y.Doc, clone the target repo,
+// generate code, verify against repo checks, and open a PR (or apply to a local
+// folder). PR-only: no code path updates the base branch. Authenticated via
+// `journey:run` service token; write capability comes from the GitHub App's
+// granted permissions (Contents + Pull requests: Write).
 //
 //   queued ─► cloning_repo ─► reading_project ─► generating ─► verifying ─►
 //     ▲                                                    │        opening_pr
 //     └──── submitRefinement (idle→queued, push onto PR) ◄─┘ (idle)  │
-//    any non-terminal ─► cancel_requested ─► idle | failed           │
-//    idle ─► done  (user closes; terminal)              ◄────────────┘
-//
-// PR-only: no code path ever updates the base branch. Run by the agent worker,
-// which reuses the `journey:run` service-token scope. The write capability lives in
-// the GitHub App's granted permissions (Contents + Pull requests: Write) rather
-// than in the token. Copy-from-precedent of journeyImports.ts + prReviewRuns.ts
-// + proposalRuns.ts (issue #208).
+//    any non-terminal ─► cancel_requested ─► idle | failed   idle ─► done
 
 import { v } from '../server/runtime/values';
 import { openLocalAgentHandoff } from './localAgentTasks';
@@ -73,22 +65,11 @@ const KIND = 'export' as const;
 const runIdArg = v.id('runs');
 
 /**
- * Where a code handoff ends. `folder` writes the verified change into the
- * user's own working tree over the #223 relay; `repo` opens a change request on
- * the host (issue #244).
- *
- * Optional, and omitting it keeps the original behaviour: derive it from the
- * design system, folder-served ⇒ folder. That was the only rule until the
- * Handoff popover grew a `local-folder` destination beside pull request and
- * merge request. A folder is usually a checkout of a repo, and nothing
- * downstream needed the restriction that stopped a PR being opened against one.
- * The editor always sends it. `statecraft export` always sends `repo`, because
- * the CLI cannot serve a folder handoff; without it, a folder-served design
- * system would turn a CLI export into a folder run that fails.
- *
- * The reverse is not a choice: `folder` against a design system that isn't
- * folder-served has no relay to write through, and is refused here rather than
- * left to fail mid-run.
+ * Where a code handoff ends: `folder` writes into the user's working tree over
+ * the folder relay; `repo` opens a change request on the host. When omitted,
+ * defaults to `folder` if the design system is folder-served (`statecraft
+ * export` always sends `repo` because the CLI cannot serve a folder handoff).
+ * Requesting `folder` against a non-folder-served design system is rejected.
  */
 const handoffTargetArg = v.optional(v.union(v.literal('folder'), v.literal('repo')));
 
@@ -128,8 +109,7 @@ export const create = mutation({
     // Where this run ends. See `handoffTargetArg`.
     target: handoffTargetArg,
     targetRepo: v.string(),
-    // Issue #207. Present when the target repo lives on a non-GitHub host; then
-    // `targetRepo` is a display string only and these are the real coordinates.
+    // Present for non-GitHub hosts; `targetRepo` is then display-only.
     gitSource: v.optional(
       v.object({
         host: v.string(),
@@ -199,12 +179,6 @@ export const create = mutation({
       framework = componentDs!.framework ?? framework;
     }
 
-    // Issue #244: where does this handoff end?
-    //
-    // A folder-imported design system has no repo and no installation of its
-    // own, so it can write its verified change into the user's own working tree
-    // instead of opening a pull request. `target` says which the caller picked;
-    // absent, it falls back to the original rule (folder-served ⇒ folder).
     const ds = designSystemId ? await ctx.db.get(designSystemId) : null;
     const isFolderHandoff = resolveFolderHandoff(args.target, ds);
 
@@ -215,9 +189,7 @@ export const create = mutation({
       repoSource = await resolveOutboundRepoSource(
         ctx,
         member.userId,
-        // Issue #207: a non-GitHub target sends its coordinates in `gitSource`
-        // and leaves `targetRepo` carrying only the display string. GitHub
-        // targets keep sending just `targetRepo`, unchanged.
+        // Non-GitHub targets send coordinates in `gitSource` (`targetRepo` is display-only).
         args.gitSource
           ? { kind: 'git', ...args.gitSource }
           : { kind: 'github', repo: args.targetRepo },
@@ -271,19 +243,11 @@ export const create = mutation({
 });
 
 /**
- * A collective component handoff (issue #164): one run covering every pending
- * edit against a design system, so Badge and Button going pill land in one pull
- * request instead of two.
- *
- * Its own mutation rather than optional args on `create`, for two reasons. The
- * scope is always "every pending edit" and is not the caller's to choose, so the
- * set is derived here and a client-supplied list would only be an id it could
- * forge. And `create`'s single-project path stays exactly as it was, with no new
- * "is this the collective one?" branching through its validation.
- *
- * Everything downstream of the read is identical to a single-component handoff:
- * same `exportUnit: 'component'`, same DS-source-tree write guard, same verify,
- * same PR-or-folder-apply ending.
+ * Collective component handoff covering all pending edits for a design system
+ * in a single PR/folder-apply. Separate from `create` so the pending set is
+ * derived server-side (not forgeable by the caller) and `create`'s single-project
+ * validation stays unbranched. Downstream execution is identical to a
+ * single-component handoff (`exportUnit: 'component'`).
  */
 export const createForDesignSystem = mutation({
   args: {
@@ -292,8 +256,7 @@ export const createForDesignSystem = mutation({
     // Where this run ends. See `handoffTargetArg`.
     target: handoffTargetArg,
     targetRepo: v.string(),
-    // Issue #207. Present when the target repo lives on a non-GitHub host; then
-    // `targetRepo` is a display string only and these are the real coordinates.
+    // Present for non-GitHub hosts; `targetRepo` is then display-only.
     gitSource: v.optional(
       v.object({
         host: v.string(),
@@ -335,7 +298,6 @@ export const createForDesignSystem = mutation({
     // this design system, so they agree), not from a project the run doesn't
     // have.
     const framework = pending[0].framework === 'vue' ? ('vue' as const) : ('react' as const);
-    // Same question, answer and helper as `create`; see #244 there.
     const isFolderHandoff = resolveFolderHandoff(args.target, ds!);
 
     let repoSource: RunOf<typeof KIND>['repoSource'];
@@ -345,9 +307,7 @@ export const createForDesignSystem = mutation({
       repoSource = await resolveOutboundRepoSource(
         ctx,
         member.userId,
-        // Issue #207: a non-GitHub target sends its coordinates in `gitSource`
-        // and leaves `targetRepo` carrying only the display string. GitHub
-        // targets keep sending just `targetRepo`, unchanged.
+        // Non-GitHub targets send coordinates in `gitSource` (`targetRepo` is display-only).
         args.gitSource
           ? { kind: 'git', ...args.gitSource }
           : { kind: 'github', repo: args.targetRepo },
@@ -409,15 +369,8 @@ export const submitRefinement = mutation({
         message: `Run is in ${row.status} — wait for the current export to finish.`,
       });
     }
-    // A run cancelled before it produced anything lands idle with neither a PR
-    // nor written files. Without this guard a "refine" would re-queue it, and
-    // the worker, seeing no prior output, would start over as if it were new.
-    // Mirrors proposalRuns' refine-no-issue guard.
-    //
-    // "Produced anything" covers more than "opened a PR": a folder-served
-    // handoff (#244) never opens one, it writes into the user's working tree and
-    // records `writtenFiles`. Testing only `prNumber` left every successful
-    // local write permanently unrefinable.
+    // Reject refining runs cancelled before producing output. Checks both
+    // `prNumber` and `writtenFiles` since folder handoffs write to disk without a PR.
     if (row.prNumber === undefined && (row.writtenFiles?.length ?? 0) === 0) {
       throwAppError('CONFLICT', {
         resource: 'export',
@@ -518,15 +471,9 @@ export const getImagesForRun = query({
 });
 
 // Resolve the write credential for the run's target repo.
-//
-// GitHub: a short-lived App installation token, least-privilege (issue #210
-// Finding 4), scoped to this repo and to Contents+PRs:Write only. The worker's
-// REST push/PR-open 403s + classifies (`forbidden_needs_write`) if the install
-// predates the escalation.
-//
-// Non-GitHub: the user's stored credential for the host, refused up front if it
-// was only granted read scope. Either way, null/suspended is a hard failure,
-// because an export cannot proceed read-only.
+// GitHub: short-lived App installation token scoped to this repo with
+// Contents+PRs:Write (older installs 403 and classify as `forbidden_needs_write`).
+// Non-GitHub: stored host credential, refused up front if read-only.
 export const getRepoCredentialForRun = action({
   args: { serviceToken: v.string(), runId: runIdArg },
   handler: async (ctx, { serviceToken, runId }): Promise<RepoCredential | null> => {
@@ -546,8 +493,7 @@ export const _resolveRunForRepoCredential = internalQuery({
   handler: async (ctx, { serviceToken, runId }) => {
     await peekLiveRunToken(ctx, serviceToken, runId, 'journey:run');
     const run = await requireRunOfKind(ctx, runId, KIND);
-    // `repoSource` is the #244 addition and is authoritative when present; older
-    // rows carry only the flat `targetRepo`, which was always a GitHub spec.
+    // `repoSource` is authoritative when present; older rows carry only `targetRepo` (GitHub).
     const ref = toRepoRef(run.repoSource);
     if (ref && ref.kind !== 'github') return { userId: run.userId, repoRef: ref };
     return {
@@ -564,14 +510,13 @@ export const _resolveRunForRepoCredential = internalQuery({
  */
 export const getComponentSetForRun = makeOutboundRunGetComponentSet(KIND);
 
-// Y.Doc hydration reads. `projectId` is optional so a single-project run reads
-// exactly as before; a collective component handoff (issue #164) names which of
-// its covered projects it wants, and `resolveRunProjectId` refuses any id the
-// run doesn't cover.
+// Y.Doc hydration reads. `projectId` is optional for single-project runs;
+// collective component handoffs specify a covered project id (`resolveRunProjectId`
+// rejects ids outside the run's covered set).
 export const { listYjsIdsForRun, getYjsBytesForRun } = makeOutboundRunYjsReads(KIND);
 
 // -----------------------------------------------------------------------------
-// Dev-only helpers: bypass auth for `npx backend run` smoke tests.
+// Internal test helpers (bypass user auth for smoke tests).
 // -----------------------------------------------------------------------------
 
 export const _devCreateRun = internalMutation({
@@ -582,8 +527,7 @@ export const _devCreateRun = internalMutation({
     exportUnit: v.union(v.literal('single'), v.literal('feature'), v.literal('component')),
     selectedStateIds: v.optional(v.array(v.string())),
     targetRepo: v.string(),
-    // Issue #207. Present when the target repo lives on a non-GitHub host; then
-    // `targetRepo` is a display string only and these are the real coordinates.
+    // Present for non-GitHub hosts; `targetRepo` is then display-only.
     gitSource: v.optional(
       v.object({
         host: v.string(),

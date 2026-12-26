@@ -1,32 +1,10 @@
-// Component editing (issue #164): the preview build.
+// Design-system preview builds: one shared preview DS row per design system,
+// covering all components with pending edits. Clones the repo once, runs the
+// export agent (stopping before `open_pr`), builds the bundle, and publishes it
+// to the preview row so projects can toggle Live <-> Preview.
 //
-// One artifact per design system, covering every component with pending edits
-// (decision 6). It clones the repo once and lets the export agent write all of
-// them into a single tree, then builds that tree and publishes it onto a preview
-// design-system row. Any project using the parent system can then view against
-// Preview instead of Live and see the changes everywhere they land rather than
-// in isolation.
-//
-// One run covers all components because the deliverable is a single bundle. N
-// runs would mean N clones and N verified trees with no coherent way to combine
-// them, and the merge would be the second interpretation of one edit that
-// decision 1 exists to eliminate.
-//
-// The preview is built from the files the PR would contain: the same
-// export-agent run, stopped one step before `open_pr`. Verification stands in
-// for Statecraft understanding the component. A change that cannot be expressed
-// cleanly fails loudly and shows no preview, rather than rendering a plausible
-// approximation the designer approves and later finds was never achievable.
-//
-// The UI must respect one consequence: a preview costs a full agent run plus
-// install and build. Editing a frame is instant, and seeing it everywhere is
-// deliberate and paid for. Never imply the preview is live, and never
-// auto-rebuild.
-//
-// Lifecycle:  queued → building → idle → done
-//                          │
-//                          ├─ failed
-//                          └─ cancel_requested → idle | failed
+// Rebuilds are explicit (never auto-triggered) because each costs a full agent run + build.
+// Lifecycle: queued -> building -> idle -> done | failed | cancel_requested -> idle | failed
 
 import { v } from '../server/runtime/values';
 import { internal } from './_generated/api';
@@ -67,8 +45,7 @@ import {
   makeRunListTurns,
 } from './lib/runEndpointFactories';
 
-// This module is the facade for `runs` rows with `kind: 'previewBuild'`.
-// Function names are unchanged; every run id is checked to be this kind.
+// Facade for `runs` rows with `kind: 'previewBuild'`.
 const KIND = 'previewBuild' as const;
 type PreviewRun = RunOf<typeof KIND>;
 const runIdArg = v.id('runs');
@@ -99,15 +76,10 @@ export const create = mutation({
     if (!ds) throwAppError('NOT_FOUND', { resource: 'design-system' });
     const member = await requireMembership(ctx, ds!.workspaceId, 'editor');
 
-    // Same gate as the inline half, deliberately shared rather than re-checked
-    // (decision 8: the repo is a prerequisite for the preview as well as the
-    // handoff, since this build is an export-agent run against a clone, or
-    // since issue #244 against a folder materialized over the relay).
+    // Shared prerequisite check: preview builds require a cloneable repo or relay-served folder.
     assertComponentPreviewable(ds!);
 
-    // One in-flight build per design system. The preview is a single shared
-    // artifact, so two concurrent builds would race the same row and the
-    // loser's bundle would silently overwrite the winner's.
+    // One in-flight build per design system so concurrent builds cannot race the shared preview row.
     const inFlight = await previewRunsFor(ctx, designSystemId);
     const active = inFlight.find(
       (r) => r.status === 'queued' || r.status === 'building' || r.status === 'cancel_requested',
@@ -151,28 +123,13 @@ export const create = mutation({
 
 export const cancel = makeRunCancel(KIND);
 
-/**
- * Folder-imported design systems (issue #244). The preview build needs the whole
- * tree on disk to install and compile, so unlike the inline half it materializes
- * the folder rather than streaming reads, the same way DS-import publish already
- * does. It still only reads, so the grant stays `read`.
- *
- * See the identical mutation on `componentImports`.
- */
+/** Authorize read-only folder relay so the worker can materialize a folder-imported DS on disk. */
 export const authorizeFolderServe = makeRunAuthorizeFolderServe(KIND, { includeMode: true });
 
 /**
- * Everything the DS detail page's Preview section needs: whether a preview
- * exists, when it was built, which components it covers, and any build
- * currently running.
- *
- * There is deliberately no staleness signal. Comparing a digest of the
- * pending-edit set against the one a build consumed cannot work: frame content
- * lives in the Y.Doc and `projects.version`/`updatedAt` never move when it
- * changes, so the flag could not fire on the one event it existed to detect.
- * Tracking it accurately would mean reading yjs update ids on every load of this
- * page to power a nudge. Same call as the component states (see
- * `componentEdits.ts`).
+ * Preview status for the DS detail page (active build, latest live preview, pending count).
+ * Deliberately omits a staleness flag: frame edits live in Y.Doc without bumping
+ * `projects.updatedAt`, so detecting staleness would require scanning yjs rows on every load.
  */
 export const getStatusForDesignSystem = query({
   args: { designSystemId: v.id('designSystems') },
@@ -189,14 +146,8 @@ export const getStatusForDesignSystem = query({
       runs.find(
         (r) => r.status === 'queued' || r.status === 'building' || r.status === 'cancel_requested',
       ) ?? null;
-    // The preview row is the artifact; this run is only its history. A run that
-    // recorded a `previewDesignSystemId` proves a preview was built at some
-    // point, not that one still exists: `reapPreviewIfNoPendingEdits` deletes
-    // the row when the last edit clears, and the parent-DS cascade takes it
-    // too, neither of which touches the run. Reporting the run alone showed
-    // "built, covering Badge, Button" for a row that had already been reaped,
-    // handing every caller a dangling id. Resolve the row instead and let a
-    // missing one mean "no preview", which holds whichever path removed it.
+    // Verify the preview DS row still exists; runs are history and aren't cleared
+    // when `reapPreviewIfNoPendingEdits` or a parent-DS cascade deletes the row.
     let lastBuilt: (typeof runs)[number] | null = null;
     for (const r of runs) {
       if (!r.previewDesignSystemId) continue;
@@ -206,12 +157,7 @@ export const getStatusForDesignSystem = query({
       break;
     }
 
-    // A run can finish non-failed having written nothing (the edited components
-    // already matched the real source). That is neither a failure nor a built
-    // preview, so it falls through both fields above and is surfaced
-    // separately; otherwise the build would appear to have done nothing at all.
-    // Scoped to the most recent terminal run so it disappears as soon as
-    // anything supersedes it.
+    // Surface a no-op terminal run (edited components already matched source) until superseded.
     const lastTerminal =
       runs.find((r) => r.status === 'idle' || r.status === 'done' || r.status === 'failed') ?? null;
     const lastNoChange =
@@ -219,17 +165,7 @@ export const getStatusForDesignSystem = query({
         ? { runId: lastTerminal._id }
         : null;
 
-    // There is deliberately no `lastFailure` here. This query describes the
-    // preview: whether one exists, what it covers, and whether a build is
-    // running. A build that failed produced no preview, so it has nothing to
-    // contribute to that description. Failures are runs, and runs are reported
-    // by the Activity feed and their own run page, where the transcript and the
-    // reason live.
-    //
-    // It was returned once, and unscoped: `runs.find(status === 'failed')` over
-    // all history meant one failure ever pinned "Last build failed" under the
-    // design system's card forever, next to a preview that had rebuilt cleanly
-    // three times since.
+    // Deliberately omits `lastFailure`: failed runs produce no preview and are shown in Activity.
 
     const pending = await pendingEditsFor(ctx, ds);
 
@@ -323,16 +259,8 @@ export const update = mutation({
     if (patch.previewBundleHash !== undefined) merged.previewBundleHash = patch.previewBundleHash;
     await patchRun(ctx, runId, KIND, merged);
 
-    // The preview row claims a covered set only once a bundle exists behind it.
-    // This used to be written when the publish token was minted, which is
-    // before the build runs, so a rebuild that failed to compile left the row
-    // describing components its bundle didn't contain. The field captions the
-    // editor's Live ⇄ Preview switcher and is stamped onto every comment
-    // written while previewing.
-    //
-    // Read from the run's own `coveredComponents`, never from the worker, for
-    // the same reason `mintPreviewPublishTokenForRun` resolves its target
-    // server-side.
+    // Stamp `previewCoveredComponents` from the run row only once the bundle is built
+    // (never at token mint time, and never trusting worker input).
     if (patch.currentPhase === 'preview_built' && row.previewDesignSystemId) {
       await ctx.db.patch(row.previewDesignSystemId, {
         previewCoveredComponents: row.coveredComponents.map((c) => c.componentName).sort(),
@@ -342,34 +270,16 @@ export const update = mutation({
   },
 });
 
-/**
- * Everything the worker needs to clone and build: the repo, the manifest path,
- * and the components to write with their edited frames' project ids.
- */
 // -----------------------------------------------------------------------------
-// Transcript (issue #164, added after the first real failure)
-//
-// Mirrors every other run family's turn surface. A preview is non-refinable
-// (decision 6), so there is no queued-prompt path here. It is also the most
-// failure-prone run in the product, and without a transcript a failure is a
-// single opaque string.
+// Transcript (non-refinable; no queued-prompt path)
 // -----------------------------------------------------------------------------
 
 export const listTurns = makeRunListTurns(KIND);
 export const appendTurn = makeRunAppendTurn(KIND);
 
 /**
- * Worker-side status poll, service-token gated.
- *
- * The worker has a service token and no user session, so it cannot call
- * `getById` (which is `requireMembership`-gated for the editor). Every other
- * run family has this same pair for the same reason; the preview build was
- * reaching for the user-facing query and dying on UNAUTHENTICATED at the
- * envelope's first cancellation check.
- *
- * Shaped like the others (`{ status, queuedCount }`) even though a preview can
- * never have queued prompts. The shared loop reads that field, and returning a
- * constant zero is accurate here rather than a special case downstream.
+ * Service-token-gated status poll for the worker (which has no user session for `getById`).
+ * Returns `{ status, queuedCount: 0 }` to match the shared worker loop contract.
  */
 export const getRunStatus = query({
   args: { serviceToken: v.string(), runId: runIdArg },
@@ -397,10 +307,7 @@ export const getBuildContextForRun = query({
       repoSource: ds!.repoSource ?? null,
       manifestPath: ds!.manifestPath ?? 'statecraft.yaml',
       framework: ds!.framework ?? 'react',
-      // Through the body table, never `ds.yaml`: the bodies moved off the row
-      // in e68c516 and the column is gone. This yaml carries the component
-      // allow-list the agent is scoped by, so reading an empty one degrades
-      // silently into an unscoped run rather than failing.
+      // Read yaml from the body table (carries the component allow-list scoping the agent).
       dsYaml: (await readDesignSystemBody(ctx, ds!)).yaml,
       dsName: ds!.name,
       components,
@@ -409,14 +316,9 @@ export const getBuildContextForRun = query({
 });
 
 /**
- * yjs reads for a preview run. Unlike every other run family these take an
- * explicit `projectId`, because one preview run reads N component projects.
- *
- * The `coveredComponents` membership check below is what makes that safe: the
- * run may read exactly the projects it was created to cover and nothing else.
- * Without it, a service token plus any run id would read any project in any
- * workspace, because the shared helpers scope bytes to whichever projectId they
- * are handed, leaving the caller to prove that id is legitimate.
+ * Assert `projectId` is in `run.coveredComponents`. Required because preview runs
+ * take an explicit `projectId` for multi-component Y.js reads; without this check
+ * a service token could read arbitrary projects in any workspace.
  */
 function assertCovers(
   run: PreviewRun,
@@ -432,17 +334,8 @@ function assertCovers(
 }
 
 /**
- * Least-privilege GitHub token for cloning the design system's repo.
- *
- * `contents: 'read'`. The preview build does write, but only into the worker's
- * own temp clone, which is thrown away after the bundle is built. Nothing is
- * ever pushed: the preview deliberately stops one step before `open_pr`, so
- * write access would be ambient authority with no use, which is what
- * agent-security.md exists to prevent.
- *
- * Returns null for a folder-served design system (issue #244), where there is
- * no repo and no installation and the worker materializes the tree over the
- * #223 relay instead of cloning.
+ * Least-privilege read-only repo credential (`contents: 'read'`, repo-scoped);
+ * previews never push. Returns null for folder-served design systems.
  */
 export const getRepoCredentialForRun = action({
   args: { serviceToken: v.string(), runId: runIdArg },
@@ -463,8 +356,7 @@ export const _resolveRunForRepoCredential = internalQuery({
   handler: async (ctx, { serviceToken, runId }) => {
     await peekLiveRunToken(ctx, serviceToken, runId, 'journey:run');
     const run = await requireRunOfKind(ctx, runId, KIND);
-    // Null for the folder arm, where the tree comes over the #223 relay rather
-    // than from a clone.
+    // Null for folder-served design systems (materialized over the folder relay).
     return { userId: run.userId, repoRef: toRepoRef(run.repoSource) };
   },
 });
@@ -499,16 +391,9 @@ export const getYjsBytesForRun = query({
 });
 
 /**
- * Mint the preview design-system row and a publish token bound to it.
- *
- * The publish target is resolved server-side from the run's own
- * `designSystemId`, never from anything the worker or agent can set. That is
- * `pr-review.md`'s token-binding model, and it stops a compromised worker from
- * redirecting a build onto a real design system.
- *
- * Reusing one preview row across rebuilds is deliberate: every client cache
- * layer keys on `updatedAt` / `bundleContentHash`, so replacing the bundle in
- * place on a stable id propagates everywhere without cache-busting.
+ * Mint (or reuse) the preview design-system row and a `bundle:publish` token
+ * bound to it. The target is derived server-side from `run.designSystemId` so
+ * the worker cannot redirect a publish onto a live design system.
  */
 export const mintPreviewPublishTokenForRun = mutation({
   args: { serviceToken: v.string(), runId: runIdArg },
@@ -535,18 +420,10 @@ export const mintPreviewPublishTokenForRun = mutation({
         createdBy: run.userId,
         updatedAt: now,
         framework: parent!.framework,
-        // Sweep discriminator only; this does not hide the row. Hiding is
-        // carried by `previewOfDesignSystemId` via `isSelectableDesignSystem`.
-        // The two jobs were fused when there was only one kind of
-        // non-canonical row, and preview rows separated them.
+        // Sweep discriminator only; hiding is driven by `previewOfDesignSystemId`.
         isEphemeral: true,
         previewOfDesignSystemId: run.designSystemId,
-        // `previewCoveredComponents` is deliberately left unset here, and a
-        // rebuild deliberately doesn't refresh it here either. This runs before
-        // the tree is built, so writing the set now would claim a bundle that
-        // may never exist. The `preview_built` branch in `update` is the only
-        // place it's written. Absent reads as "unknown", which both consumers
-        // already handle with a generic caption.
+        // `previewCoveredComponents` is stamped in `update()` only once `preview_built` succeeds.
       });
       await writeDesignSystemBody(ctx, previewId, {
         yaml: 'source:\n  live: true\n',

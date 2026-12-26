@@ -1,13 +1,7 @@
-// AES-GCM encrypt-at-rest for small secrets (BYO Anthropic keys, third-party
-// integration tokens). The caller supplies the raw secret string, with each
-// consumer resolving its own env var and passing it in, and we derive a stable
-// 256-bit key from it via SHA-256, so the secret's length does not matter.
-// Encrypt and decrypt must run inside Backend actions: the IV comes from
-// non-deterministic randomness, which queries and mutations cannot produce.
-//
-// Shared by the user's own Anthropic key (`agentKeys.ts`) and integration
-// credentials (`integrations.ts`), so both use one audited crypto
-// implementation.
+// AES-GCM encrypt-at-rest for small secrets (BYO LLM keys and third-party
+// integration tokens). The caller supplies the raw secret string from its env
+// var, and we derive a stable 256-bit key via SHA-256. Shared by
+// `agentKeys.ts` and `integrations.ts`.
 
 function b64encode(bytes: Uint8Array): string {
   let s = '';

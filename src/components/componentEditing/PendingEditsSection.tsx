@@ -1,39 +1,11 @@
-// The design system's "what isn't in the repo yet" section (issue #164,
-// decisions 6 + 9).
+// Shared pending component edits and their preview build, grouped in one card
+// alongside Handoff.
 //
-// Two things live here because they're the same subject:
-//
-//  - **Pending edits** — the workspace's shared list of components that have
-//    been redesigned but not handed off. Shared, not personal (decision 9), so
-//    Revert is worded as something everyone sees.
-//  - **The preview build** — one named build per design system covering all of
-//    those edits, which any project can then *view* against instead of Live. It
-//    keeps the name "Preview" because that's what the canvas Live⇄Preview
-//    switcher calls the thing it produces. To free the word up here, the live
-//    component render further down the page (PreviewSection) is the section that
-//    was renamed — to "Viewer".
-//
-// All of this lives in ONE card — heading, the pending-edit rows, then the
-// preview state and Handoff as their own rows beneath. Both actions scope the
-// whole set, so they sit at the foot of the card that holds it.
-//
-// **The card is a queue.** A pending edit is either in the built preview or
-// waiting for one, and each row says which. That comparison is a fact, not an
-// inference: `coveredComponents` is the set the build actually consumed, so a
-// component missing from it demonstrably isn't previewable yet. The footer row
-// is the state of the build itself rather than a standing description of what
-// building is — see `describePreviewState` in ./previewPhases.
-//
-// The copy deliberately never implies the preview is live. It costs a full
-// agent run plus install and build, and rebuilds are manual — a designer who
-// thinks it auto-updates will review the wrong thing.
-//
-// There is still deliberately no "out of date" flag, and the queue is not one.
-// Set membership ("this component isn't in the bundle") is knowable; CONTENT
-// staleness ("the frames changed since the build") isn't — frame content lives
-// in the Y.Doc, which leaves `projects.updatedAt` untouched, so the digest
-// behind the old flag never moved. The copy carries that caveat statically
-// instead: always true, and it needs no mechanism to stay that way.
+// Each pending edit is marked "In preview" or "Waiting for preview" by set
+// membership against `preview.coveredComponents`. We intentionally do not show
+// a content-staleness flag: frame edits live in Y.Doc (leaving
+// `projects.updatedAt` unchanged), so the copy notes statically that previews
+// are manual snapshots rather than live builds.
 
 import { Fragment, useState } from 'react'
 import { CollectiveHandoffButton } from './CollectiveHandoffButton'
@@ -105,7 +77,7 @@ export function PendingEditsSection({
   designSystemId: Id<'designSystems'>
   /** Named in the copy that says where to go and look at a built preview. */
   designSystemName: string
-  /** `folder` ⇒ the build reads the repo from this machine (issue #244). */
+  /** `folder` ⇒ the build reads the repo from this machine. */
   repoSourceKind?: RepoSourceKind
   /** What that folder is called, for the confirm dialog's copy. */
   folderLabel?: string
@@ -229,13 +201,9 @@ export function PendingEditsSection({
   }
 
   /**
-   * Start a build, and — for a folder-served design system — get the daemon to
-   * the relay first (issue #244).
-   *
-   * The preview build MATERIALIZES the whole repo rather than streaming reads,
-   * because it has to install and compile. Without this the worker reaches
-   * `connecting_folder`, finds nobody at the relay, and fails on the pairing
-   * timeout: the same serve-then-go ordering the inline and handoff paths use.
+   * Starts a preview build. For folder-served design systems, connects the
+   * daemon to the relay first so the worker doesn't time out at
+   * `connecting_folder`.
    */
   const startBuild = async () => {
     await run(async () => {
@@ -258,18 +226,8 @@ export function PendingEditsSection({
           }
         }
       }
-      // Go to the run page, like every other agent run does (the two Handoff
-      // destinations both navigate on create). A preview build takes minutes
-      // and can fail in ways only its transcript explains, which is why it has
-      // a run page at all — leaving the user on the design-system page hides
-      // that behind a status line and gives them nothing to cancel from.
-      //
-      // AFTER the serve, never before: navigating unmounts this component, and
-      // for a folder-served system the serve above is what puts the daemon on
-      // the relay. Jumping first strands the run at `connecting_folder` until
-      // it fails on the pairing timeout. Unconditional past that point — if the
-      // user dismissed the folder picker the run is already doomed, and the run
-      // page is where that becomes visible and cancellable.
+      // Navigate only after serving the folder: navigating unmounts this
+      // component and would strand folder-served runs at `connecting_folder`.
       navigate({ to: '/w/$workspaceId/preview-build/$runId', params: { workspaceId, runId } })
     })
   }
@@ -281,13 +239,7 @@ export function PendingEditsSection({
             the card rather than inside it. */}
         {err.error && <ErrorBanner error={err.error} onDismiss={err.clearError} />}
 
-        {/* ONE card: heading, the rows, and the actions that operate on them.
-            These were three fragments stacked loose on the page background, which
-            left the rows visually divorced from everything you could do to them.
-
-            NO overflow: hidden. The Handoff button lives at the foot of this card
-            and its menu opens downwards; a clipping card would eat the menu. (It
-            is a portalled popover now, but the card still must not clip.) */}
+        {/* Do not add overflow: hidden — the Handoff menu opens downward from the footer. */}
         <Card tone="plain" padding={0}>
           {/* --- Header band ----------------------------------------------- */}
           <Row align="start" justify="between" gap={4} paddingY={4} paddingX={4.5}>
@@ -356,15 +308,6 @@ export function PendingEditsSection({
           ))}
 
           {/* --- Action rows ------------------------------------------------ */}
-          {/* Build and Handoff are each their OWN row of the card — left-hand
-              title + description, button pinned right — so they read the same way
-              as the component rows above (label left, action right) rather than as
-              a detached box.
-
-              The build is still called "Preview" here — it's what feeds the
-              canvas Live⇄Preview switcher, a real product interaction. The live
-              component render further down the page is the one renamed (to
-              "Viewer"), so the word means exactly one thing on this page. */}
           {localMachine ? (
             <>
               <Divider />

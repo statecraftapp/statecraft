@@ -1,38 +1,10 @@
-//! Folder-import file server (issue #223) — the trust boundary.
+//! Folder-import file server — trust boundary between the worker and the local tree.
 //!
-//! When a user picks a local folder to import, the journey-import agent still
-//! runs on the Fly worker; this module serves that folder's files to the agent
-//! on demand over the relay socket. The worker asks and the daemon decides.
-//! Because the worker runs a potentially prompt-injected LLM loop (see
-//! `SECURITY.md`), enforcement lives here and is
-//! non-bypassable by the agent. Every requested path passes, in order:
-//!
-//!   1. **Canonicalize** the agent-supplied relative path (strip `./`, drop
-//!      `.`/empty segments, reject `..` and absolute paths), mirroring
-//!      `export/writeGuard.ts:canonicalizeRel`.
-//!   2. **Confinement** to the chosen root via `fs::canonicalize` (realpath),
-//!      requiring the result to stay under the canonical root. This defeats
-//!      symlink escape (a live working tree can contain a symlink pointing at
-//!      `~/.ssh`, which a shallow clone never would).
-//!   3. **Secret deny-list** — `.env*`, `*.pem/.key/.p12/.pfx`, `id_rsa*`,
-//!      `.npmrc`/`.netrc`, `.git/`, and `secret`/`credential`/`password`
-//!      substrings — ported from `src/untrusted.ts:SENSITIVE_FILE_PATTERNS`.
-//!      This matters more here than for a clone: a working tree carries
-//!      gitignored, uncommitted `.env` files a clone never had.
-//!   4. **`.gitignore` prune** (+ the hardcoded deny-list, [`is_pruned_rel`])
-//!      via the `ignore` crate, so `node_modules`/build output/gitignored
-//!      files never appear in the manifest and can't be read.
-//!   5. **Size cap** — refuse files over [`MAX_FILE_BYTES`] (text) or
-//!      [`MAX_BINARY_FILE_BYTES`] (base64); the manifest ships sizes so the
-//!      agent can avoid a 5 MB lockfile before asking.
-//!
-//! The manifest is produced through the same filter, and the read path serves
-//! only paths in that filtered allow-set (see [`build_manifest`] /
-//! [`resolve_confined`]). A path the agent can never read never appears in the
-//! tree, and a path that isn't in the tree (a gitignored `terraform.tfstate`, a
-//! secret with a non-obvious name) cannot be read by guessing its name either.
-//! `.gitignore` enforcement therefore holds on the read path as well as in the
-//! manifest.
+//! Enforces path normalization (no `..` or absolute paths), `fs::canonicalize`
+//! confinement under root, secret deny-list, `.gitignore` + [`is_pruned_rel`],
+//! and size caps ([`MAX_FILE_BYTES`] / [`MAX_BINARY_FILE_BYTES`]).
+//! [`build_manifest`] and [`resolve_confined`] share the same filtered allow-set
+//! so unmanifested paths cannot be read by guessing their names.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -61,14 +33,9 @@ const MAX_GREP_LINE: usize = 240;
 // generated bundle / lockfile the agent stumbles into) rather than streaming
 // megabytes just to truncate at 12k chars.
 const MAX_FILE_BYTES: u64 = 2_000_000;
-// The ceiling for the binary (base64) read path, used by the DS-import
-// materializer, which downloads the whole filtered tree to build against. It is
-// much higher than the text ceiling because these bytes do not go into anyone's
-// context; they go onto disk to be compiled. A repo's committed package-manager
-// binary (Yarn Berry's `.yarn/releases/yarn-4.x.cjs` is ~5.8 MB), a >2 MB font
-// or a large icon sprite are all build inputs whose absence fails the build,
-// and under the old shared 2 MB cap every one of them was silently dropped.
-// Reads above this are still refused (`too_large`).
+// Ceiling for binary (base64) reads used by the DS-import materializer: higher
+// than text because bytes go to disk to be compiled (e.g. Yarn Berry releases,
+// large fonts/sprites). Reads above this are refused (`too_large`).
 const MAX_BINARY_FILE_BYTES: u64 = 16_000_000;
 // Raw bytes returned per base64 read frame. The relay caps a frame at 8 MB
 // (`services/relay/src/index.ts`) and base64 inflates ~1.33×, so a whole-file
@@ -117,14 +84,10 @@ pub fn is_dangerous_import_root(path: &Path) -> bool {
     BLOCKED.iter().any(|b| path == Path::new(b))
 }
 
-/// Entry point invoked by the tray command. Authorizes the serve grant, builds
-/// the filtered manifest, dials the relay, and answers file requests until the
-/// run ends or the socket drops. `folder` is the user-picked directory.
-///
-/// `run_kind` selects which run table the id lives in: `"journey"` (journey
-/// import) or `"designSystem"` (DS import, issue #223). It only steers which
-/// `authorizeFolderServe` mutation the daemon calls; the serve loop + the whole
-/// enforcement boundary are identical for both.
+/// Authorize the serve grant, build the filtered manifest, dial the relay, and
+/// answer file requests until the run ends or the socket drops.
+/// `run_kind` (`"journey"` or `"designSystem"`) selects the `authorizeFolderServe`
+/// mutation; the serve loop and enforcement boundary are identical.
 pub async fn serve_folder_run(
     client: &BackendHttpClient,
     run_id: &str,
@@ -134,13 +97,10 @@ pub async fn serve_folder_run(
     serve_folder_run_with_mode(client, run_id, run_kind, folder, ServeMode::ReadOnly).await
 }
 
-/// As [`serve_folder_run`], but with an explicit mode.
-///
-/// The `mode` parameter carries the write authorization (issue #244). Import
-/// callers use [`serve_folder_run`], which passes [`ServeMode::ReadOnly`] as a
-/// literal, so the apply frames below are unreachable for them rather than
-/// merely rejected. Only the tray's apply command constructs
-/// [`ServeMode::Apply`], and only after a native confirmation.
+/// As [`serve_folder_run`], with an explicit [`ServeMode`].
+/// Import callers pass [`ServeMode::ReadOnly`] so apply frames are unreachable;
+/// only the tray's apply command constructs [`ServeMode::Apply`] after native
+/// confirmation.
 pub async fn serve_folder_run_with_mode(
     client: &BackendHttpClient,
     run_id: &str,
@@ -224,19 +184,9 @@ async fn serve_inner(
         "folder-serve: manifest built"
     );
 
-    // In apply mode the worker connects twice for one run: once to materialize
-    // the tree, then again minutes later, after the agent has written and
-    // verified, to apply the result. `materializeFolderToTemp` closes the
-    // socket as soon as the download finishes, which would end this loop and
-    // leave nobody at the relay for the second connection.
-    //
-    // So an apply session re-dials and waits instead of returning. Having the
-    // editor re-serve when it notices the run reach the applying phase races a
-    // 90-second pairing window for no benefit, and it would make a single user
-    // gesture ("apply this") depend on the editor still being open at the right
-    // moment.
-    //
-    // Read-only sessions keep the old behaviour: one connection, then done.
+    // In apply mode the worker connects twice: once to materialize the tree
+    // (closing the socket when done), then again minutes later to apply edits.
+    // Re-dial and wait rather than returning; read-only sessions do one connection.
     let mut attempts_left = if matches!(mode, ServeMode::Apply(_)) { 3 } else { 1 };
     let mut applied = false;
     loop {
@@ -330,11 +280,9 @@ async fn serve_inner(
                     break;
                 }
             }
-            // ---- apply (issue #244) ------------------------------------
-            // Every arm is inside `if let ServeMode::Apply`, so on a read-only
-            // socket these frames fall through to the ignore arm below exactly
-            // like any unknown verb. There is no "apply is disabled" branch to
-            // get inverted by a later edit.
+            // ---- apply -------------------------------------------------
+            // Guarded by `if let ServeMode::Apply` so read-only sockets fall
+            // through to the ignore arm below.
             "apply_plan" => {
                 let id = frame.get("id").cloned().unwrap_or(Value::Null);
                 if let ServeMode::Apply(session) = &mut mode {
@@ -385,26 +333,11 @@ async fn serve_inner(
 }
 
 // ---- Local mode -------------------------------------------------------------
-//
-// In Local mode the worker runs on this machine. It reads the chosen folder
-// directly, so nothing is served over the relay. The daemon records the
-// folder's canonical path on the run, and that is the only fact the worker
-// uses to find it.
-//
-// Write-back still goes through the daemon, because the daemon is what vets
-// the paths and asks the user. The two sides talk through a mailbox directory
-// the daemon owns (`apply_state_dir("apply-mailbox", run_id)`), recorded on the
-// run next to the path. Every file is written to `<name>.tmp` and renamed:
-//
-//   1. The daemon clears the mailbox and keeps `daemon.json` fresh
-//      (`{"pid", "updatedAt"}`, every 2 s) while it waits.
-//   2. The worker writes `plan.json`: `{"summary", "files": [PlannedFile]}`.
-//   3. The daemon claims it (renames it to `plan.claimed.json`), runs the same
-//      vetting, staleness check and confirmation as the relay path, with no
-//      size caps, and writes `plan-result.json`.
-//   4. On `accepted`, the worker writes each body to `staging/<rel>` and then
-//      `commit.json`. The daemon re-hashes the staged bodies, commits them, and
-//      writes `result.json`. On anything else the exchange ends there.
+// Local worker reads the folder directly; write-back goes through the daemon's
+// atomic-rename mailbox (`apply_state_dir("apply-mailbox", run_id)`):
+// daemon refreshes `daemon.json` → worker writes `plan.json` → daemon claims,
+// vets/confirms, writes `plan-result.json` → worker stages + `commit.json` →
+// daemon re-hashes, commits, writes `result.json`.
 
 /// Local mode: record `folder` on the run so the worker on this machine reads
 /// it directly. Returns `false` on a team server. Nothing is recorded there and
@@ -756,8 +689,8 @@ fn build_manifest_with(root: &Path, require_git: bool, climb_parents: bool) -> F
         // IGNORED_DIR_NAMES handle the dangerous ones explicitly.
         .hidden(false)
         .parents(climb_parents)
-        // Prune the hardcoded deny-list directories (node_modules, .git, build
-        // output, …) regardless of .gitignore, as belt and suspenders.
+        // Always prune hardcoded deny-list directories (node_modules, .git, build output)
+        // regardless of .gitignore.
         .filter_entry({
             let root = root.to_path_buf();
             move |entry| keep_walk_entry(&root, entry)
@@ -817,17 +750,9 @@ fn build_manifest_with(root: &Path, require_git: bool, climb_parents: bool) -> F
 
 /// Rank, then cap, then sort.
 ///
-/// Repo metadata is never dropped, everything else is ordered by depth then
-/// path (shallower files are the navigable ones), and whatever still doesn't
-/// fit is reported per directory. Capping before sorting (issue #249) instead
-/// took whatever the walker reached first, so a repo bigger than the cap
-/// advertised a tidy, alphabetical list while thousands of files were missing
-/// by walk order: Twenty CRM has 26,668 eligible files against a 20,000 cap,
-/// and whether its design-system package survived was luck, since it landed
-/// at walk position 62. A repo whose DS package fell late in the walk would
-/// fail to build with no visible cause, because the materializer copies only
-/// what the manifest lists, and a file that isn't advertised isn't in the
-/// tree the build compiles.
+/// Keeps all repo metadata, orders remaining files by depth then path, and
+/// reports dropped counts per directory. Ranking before capping ensures
+/// deterministic truncation rather than dropping arbitrary files by walk order.
 fn cap_manifest(all: Vec<(String, u64)>) -> (Vec<(String, u64)>, bool, Vec<(String, usize)>) {
     let total = all.len();
     // Decorate-sort-undecorate: (tier, depth, path) as one comparable tuple, so
@@ -1099,9 +1024,7 @@ fn has_code_extension(lower_rel: &str) -> bool {
     )
 }
 
-/// Public wrapper so the apply path (issue #244) canonicalizes identically to
-/// the read path. One implementation, so the two gates can't disagree about
-/// what a path is.
+/// Public wrapper so the apply path canonicalizes identically to the read path.
 pub fn normalize_rel_pub(rel: &str) -> Option<String> {
     normalize_rel(rel)
 }
@@ -1116,17 +1039,9 @@ pub(crate) fn is_sensitive_rel(rel: &str) -> bool {
     if lower.contains(".tfstate") {
         return true;
     }
-    // Fuzzy name hints: a bare substring anywhere in the path. These earn
-    // their keep on data/config files (`credentials.json`) but produce false
-    // positives on source, where the same words name ordinary UI. The false
-    // positive is expensive in both directions: the agent cannot read
-    // `PasswordField.tsx`, and on the apply path it cannot write it either, so
-    // a component the designer edited becomes one that can never ship.
-    //
-    // Residual risk accepted deliberately: a credential in a file named
-    // `secrets.ts` inside a component library is already far outside any
-    // practice this guard could rescue, while `.env`, the case that actually
-    // happens, is matched precisely below, as is the `.gitignore` prune.
+    // Fuzzy name hints apply only to non-code files (data/config like
+    // `credentials.json`), avoiding false positives on UI components such as
+    // `PasswordField.tsx`. `.env` and `.gitignore` are enforced separately.
     if !has_code_extension(&lower)
         && (lower.contains("secret")
             || lower.contains("credential")
@@ -1167,56 +1082,24 @@ pub(crate) fn is_sensitive_rel(rel: &str) -> bool {
     false
 }
 
-/// Subdirectories of `.yarn/` that are committed and needed for an install, so
-/// they must be served even though the watcher ignores `.yarn` wholesale.
-///
-/// - `releases/` holds the package-manager binary itself. A Yarn Berry repo
-///   pins it with `yarnPath: .yarn/releases/yarn-4.x.cjs` in `.yarnrc.yml`;
-///   without the file, install dies with `ENOENT` before resolving anything.
-/// - `patches/` is required by any `resolutions` entry using the `patch:`
-///   protocol, `plugins/` by any repo with a custom Berry plugin. Both are
-///   committed for the same reason and fail the same way.
-/// - `versions/` is Berry's release-notes folder, and is small enough to
-///   serve.
-///
-/// Everything else under `.yarn/` (`cache/`, `unplugged/`, `install-state.gz`,
-/// `build-state.yml`) is large and regenerable; it stays pruned.
+/// Committed `.yarn/` subdirectories required for Yarn Berry installs
+/// (`releases/` for `yarnPath`, `patches/` for `patch:` resolutions,
+/// `plugins/`, `versions/`). Other `.yarn/` entries (`cache/`, `unplugged/`,
+/// `install-state.gz`, `build-state.yml`) are regenerable and stay pruned.
 const YARN_SERVED_SUBDIRS: &[&str] = &["releases", "patches", "plugins", "versions"];
 
-/// The children of `.nx/` that are pure derived state, and the only ones we
-/// prune. The inverse shape of [`YARN_SERVED_SUBDIRS`] — there the served
-/// children are named, here the pruned ones are, because that is the way round
-/// each tool documents its own `.gitignore`.
-///
-/// `.nx` is in [`crate::workspace_watcher::IGNORED_DIR_NAMES`] because nx
-/// rewrites `workspace-data/` on every invocation and a repo whose
-/// `install.workspaceBuildCommand` runs nx rebuilds forever (#277). Inheriting
-/// that here wholesale would be the `.yarn/releases` mistake of #249 in a new
-/// costume: when `nx.json` carries an `"installation"` key — the nx *wrapper*
-/// shape, as dialpad/dialtone does — `.nx/nxw.js` and the root `nx` shim are
-/// **committed**, and pruning them fails the install on the very wrapper it was
-/// told to run. That is also why such a repo enumerates three sub-paths in its
-/// `.gitignore` instead of writing `.nx/`.
-///
-/// Nothing else under `.nx/` is needed to serve a folder import: the caches are
-/// derived (118 MB on dialtone, a large slice of the `MAX_MANIFEST_FILES`
-/// budget), and `installation/` is npm-installed on demand by `nxw.js`.
+/// Derived `.nx/` subdirectories to prune (inverse of [`YARN_SERVED_SUBDIRS`]).
+/// `.nx` is ignored wholesale by [`crate::workspace_watcher::IGNORED_DIR_NAMES`],
+/// but nx wrapper repos commit `.nx/nxw.js` which installs require, so only
+/// these derived/on-demand subdirs are pruned.
 const NX_PRUNED_SUBDIRS: &[&str] = &["cache", "workspace-data", "installation"];
 
-/// Should this repo-relative path be pruned from the served tree?
+/// Whether this repo-relative path should be pruned from the served tree.
 ///
-/// The folder server used to share [`crate::workspace_watcher::IGNORED_DIR_NAMES`]
-/// verbatim. That list is right for the watcher and wrong here: its `.yarn` entry
-/// exists because Yarn's cache and install-state churn during every install, and
-/// a burst of events mid-install used to pile up parallel installs. This module
-/// has no watcher and no debounce, so the justification does not apply, and
-/// inheriting it meant no Yarn Berry repo could be folder-imported at all
-/// (issue #249).
-///
-/// So this is the same base list with two path-level exceptions (`.yarn`, and
-/// `.nx` for the same reason — see [`NX_PRUNED_SUBDIRS`]). It takes the whole
-/// relative path rather than a single name, which makes "prune `.yarn/cache`
-/// but serve `.yarn/releases`" expressible.
+/// Uses [`crate::workspace_watcher::IGNORED_DIR_NAMES`] with path-level
+/// exceptions for `.yarn` ([`YARN_SERVED_SUBDIRS`]) and `.nx`
+/// ([`NX_PRUNED_SUBDIRS`]), which the watcher ignores wholesale to avoid
+/// churn during installs but the folder server must partially serve.
 pub(crate) fn is_pruned_rel(rel: &Path) -> bool {
     let segs: Vec<&str> = rel
         .components()
@@ -1373,7 +1256,7 @@ fn build_globset(glob: &str) -> Result<GlobSet> {
     b.build().context("building globset")
 }
 
-// ---- apply handlers (issue #244) ------------------------------------------
+// ---- apply handlers -------------------------------------------------------
 
 /// Vet a proposed set of writes, then ask the user.
 ///
@@ -1725,10 +1608,8 @@ mod tests {
         ));
     }
 
-    /// Issue #249: a Yarn Berry repo pins its package manager at
-    /// `.yarn/releases/yarn-4.x.cjs`. Pruning all of `.yarn/` (the watcher's
-    /// rule, inherited here) meant install died with ENOENT on the very binary
-    /// it was told to run, so no Berry repo could be folder-imported.
+    /// Yarn Berry pins its binary at `.yarn/releases/yarn-4.x.cjs`; serve
+    /// releases/patches/plugins while still pruning `.yarn/cache` and state files.
     #[test]
     fn yarn_releases_are_served_but_the_cache_is_not() {
         for served in [
@@ -1770,10 +1651,8 @@ mod tests {
 
     #[test]
     fn nx_caches_are_pruned_but_the_wrapper_is_served() {
-        // #277 put `.nx` in IGNORED_DIR_NAMES for the watcher's sake. Inheriting
-        // that here wholesale would repeat #249: when `nx.json` sets an
-        // `"installation"` key, `.nx/nxw.js` and the root `nx` shim are
-        // committed, and pruning them fails the install on its own wrapper.
+        // Serve committed `.nx/nxw.js` wrapper while pruning `.nx/cache` and
+        // workspace-data so Nx repos with an `"installation"` block can install.
         for served in [".nx/nxw.js", "nx.json", "nx", "packages/ui/.nx/nxw.js"] {
             assert!(
                 !is_pruned_rel(Path::new(served)),
@@ -1886,9 +1765,8 @@ mod tests {
         assert_eq!(assembled, raw);
     }
 
-    /// Truncation must be deterministic and metadata-preserving. Before issue
-    /// #249 the cap took walk order and the sort ran after, so the list looked
-    /// complete while arbitrary files were missing.
+    /// Truncation must be deterministic and metadata-preserving (ranking runs
+    /// before capping rather than taking arbitrary walk order).
     #[test]
     fn cap_keeps_metadata_and_reports_what_it_dropped() {
         let mut all: Vec<(String, u64)> = Vec::new();
@@ -1923,10 +1801,8 @@ mod tests {
 
     #[test]
     fn read_base64_roundtrips_raw_bytes() {
-        // Binary-safety regression (issue #223, DS import): the materializer
-        // reads with encoding:'base64' so fonts/images survive. A utf8-lossy read
-        // would corrupt these bytes (0xFF/0xFE aren't valid UTF-8); base64 must
-        // return them intact.
+        // Binary-safety regression: base64 reads must return non-UTF8 bytes
+        // (fonts/images) intact without lossy UTF-8 decoding.
         let dir = tempfile::tempdir().unwrap();
         let root = fs::canonicalize(dir.path()).unwrap();
         let raw: Vec<u8> = vec![0x00, 0xFF, 0xFE, 0x01, 0x80, b'h', b'i', 0x7F];

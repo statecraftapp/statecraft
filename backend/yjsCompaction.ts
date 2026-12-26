@@ -1,38 +1,11 @@
-// Server-side compaction of a project's yjs update log.
+// Server-side bounded-window compaction of a project's yjs update log.
 //
-// Why this exists (issue #266): the log grew unbounded. Compaction lived only in
-// the browser (`src/collab/useProjectYDoc.ts`), gated on the tab being solo,
-// and `hasCollaborators` deliberately counts the desktop daemon, so it never ran
-// for the exact population with the largest logs. The daemon never compacted at
-// all (`daemon/README.md`: "log grows forever until a browser session compacts.
-// Add before shipping."). And when it did run it collapsed the whole log into a
-// single row via `Y.encodeStateAsUpdate` with no size cap, so any doc over
-// Backend's ~1 MiB document limit failed the insert forever, with the error
-// reaching only a console log.
-//
-// This runs regardless of who is attached, merges a bounded window at a time,
-// and can never produce an oversized row.
-//
-// The key decision is to merge a window in place: patch the window's oldest row
-// with the merged bytes and delete the rest, rather than inserting a new
-// snapshot and deleting the originals.
-//
-//   * It removes the mid-flight race outright. A reader that listed
-//     `[.., w0, w1, w2, ..]` before the transaction and calls `getBytes` after
-//     receives `w0`, now holding `merge(w0,w1,w2)`, and simply does not get
-//     `w1,w2`. Applying what it got yields exactly the state it would have had.
-//     Under insert-and-delete that reader is short of content until its next
-//     poll, and a truly solo browser subscribes to nothing and never polls.
-//   * `_creationTime` is preserved (verified: `ctx.db.patch` does not alter it),
-//     so every `since`-bounded poller keeps its watermark instead of
-//     re-downloading the merged snapshot after each compaction.
-//   * Creation order is preserved, so no client starts depending on Yjs
-//     `pendingStructs` buffering to converge. `backend/lib/yjsRunReads.ts` calls
-//     creation order critical, and three independent client implementations
-//     rely on it.
-//
-// Backend mutations are serializable transactions, so no reader ever observes an
-// intermediate state within a merge.
+// Merges each window in place (patches the oldest row and deletes the rest)
+// inside a serializable transaction so:
+//   - in-flight readers that listed ids pre-merge still reconstruct full state
+//     from the patched head row without observing an intermediate state;
+//   - `_creationTime` and creation order are preserved for `since`-bounded
+//     pollers and CRDT replay.
 
 import { v } from '../server/runtime/values';
 import * as Y from 'yjs';
@@ -58,13 +31,9 @@ import {
 export { COMPACT_TARGET_ROWS, COMPACT_TRIGGER_ROWS, MAX_ROW_BYTES };
 
 /**
- * Merges per invocation: one. The binding constraint is CPU, not reads.
- * `Y.mergeUpdates` over a ~700 KB window is expensive, and Backend caps a
- * mutation at 1 second of execution. Eight merges per run timed out on a real
- * 265-row log, and a timed-out mutation aborts its transaction, so the run
- * accomplishes nothing and never even reaches the line that reschedules it.
- * Doing one merge and rescheduling is slower in wall-clock time, but far more
- * likely to finish.
+ * One merge per invocation: `Y.mergeUpdates` over a ~700 KB window is CPU-heavy,
+ * and an aborted mutation rolls back the merge and its reschedule. Doing one
+ * merge and rescheduling is slower in wall-clock time but completes reliably.
  */
 const MERGES_PER_RUN = 1;
 

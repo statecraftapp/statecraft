@@ -1,41 +1,20 @@
-//! Poison-tolerant `std::sync::Mutex` access.
+//! Poison-tolerant `std::sync::Mutex` helpers.
 //!
-//! A `std::sync::Mutex` poisons when a thread panics while holding it, and
-//! `.lock().unwrap()` then panics for every later caller, forever. In a
-//! long-lived daemon that turns one transient panic into permanently dead
-//! sync, which is the failure mode this crate kept shipping: a single panic
-//! on the notify-debouncer thread poisoned a lock, every subsequent
-//! filesystem event panicked on it, and the only cure was relaunching the app.
+//! A panicked thread poisons a `std::sync::Mutex`, causing `.lock().unwrap()`
+//! to panic for all subsequent callers. Every `Mutex` in this daemon guards a
+//! cache, de-dup set, status snapshot, or routing map where recovering from a
+//! torn write is safer than permanently halting sync.
 //!
-//! Poisoning means some thread panicked while holding the lock. It does not
-//! mean the data is unusable. Every `Mutex` in this daemon guards a cache, a
-//! de-dup set, or a queue, all of which tolerate a torn write far better than
-//! they tolerate the process losing the ability to lock at all:
-//!
-//! | Guarded data | Worst case after a torn write |
-//! |---|---|
-//! | `written_paths` (self-echo TTL list) | one spurious re-ingest of a file we wrote; ingest is an idempotent CRDT op |
-//! | `applied_ids` (de-dup set) | one re-applied update, a CRDT no-op that carries `ORIGIN_REMOTE` so it doesn't re-flush |
-//! | `last_creation_time` (poll high-water mark) | one wider range scan |
-//! | `runtime_status` (UI/telemetry snapshot) | a stale status line |
-//! | `routes` (folder → engine map) | none: every holder only inserts/removes/clears/clones |
-//!
-//! Scope: `std::sync::Mutex` only. `tokio::sync::Mutex` doesn't poison and its
-//! `.lock().await` sites are deliberately left alone.
-//!
-//! `scripts/check-repo-guards.ts` forbids new `.lock().unwrap()` under
-//! `daemon/**` so this doesn't silently regrow.
+//! Applies to `std::sync::Mutex` only (`tokio::sync::Mutex` does not poison).
+//! `scripts/check-repo-guards.ts` forbids new `.lock().unwrap()` under `daemon/**`.
 
 use std::sync::{Mutex, MutexGuard};
 
 /// Lock `m`, recovering from poisoning instead of panicking.
 ///
-/// On a poisoned lock this logs once (with the caller's location, the
-/// interesting frame, via `#[track_caller]`), clears the poison flag so the
-/// next caller doesn't re-log the same incident, and hands back the guard.
-///
-/// The panic that caused the poisoning was already reported in full by
-/// `panic_log`'s hook, so this deliberately doesn't try to re-describe it.
+/// Logs once with the caller's location (`#[track_caller]`) and clears the
+/// poison flag so subsequent callers do not re-log. The originating panic is
+/// already logged by `panic_log`.
 #[track_caller]
 pub fn lock_recover<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     match m.lock() {
@@ -52,14 +31,9 @@ pub fn lock_recover<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     }
 }
 
-/// Like [`lock_recover`], but resets the guarded value to `Default` when the
-/// lock was poisoned.
+/// Like [`lock_recover`], but resets the guarded value to `Default` on poison.
 ///
-/// For a `Mutex` whose invariant spans several fields, where a torn write is
-/// genuinely unusable and starting over is cheaper than reasoning about what
-/// survived. No current call site needs this, since every existing `Mutex`
-/// here is a container that stays sound. It exists so that data which really
-/// is interdependent has an alternative to `lock_recover`.
+/// Use for multi-field state where a torn write would break cross-field invariants.
 #[track_caller]
 pub fn lock_reset<T: Default>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     match m.lock() {

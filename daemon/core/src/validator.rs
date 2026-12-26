@@ -1,26 +1,9 @@
-//! Design-system YAML validator, Rust side.
+//! Design-system YAML validator (Rust side).
 //!
-//! The heavy lifting (Zod schema validation, eventually resolver test-load)
-//! lives in a Node bundle produced by `npm run build:validator`. The .mjs
-//! output is `include_str!`-ed here so the daemon ships as a single binary
-//! with no external file dependency. At runtime we spill the bundle to
-//! `$TMPDIR/statecraft-validator-<hash>.mjs` (content-addressed so we don't
-//! rewrite on every call) and invoke `node <path>`.
-//!
-//! Three call sites: the CLI `import` flow (pre-upload gate), the tray
-//! watcher (after a local YAML edit lands in Backend), and the periodic
-//! health check. Each interprets the output the same way: the `validate`
-//! function returns a `ValidationOutcome` that already maps to
-//! [`DesignSystemStatus`] for publishing to Backend.
-//!
-//! Failure taxonomy:
-//! - `Outcome::Ok(result)`: Node ran, we got JSON back. `result.ok`
-//!   distinguishes pass from fail. Always publish.
-//! - `Outcome::InfraError { reason }`: Node couldn't run, bundle output
-//!   wasn't JSON, or the 60s deadline was hit. We deliberately don't publish
-//!   this as `status: { ok: false }`, because an infra failure is not a DS
-//!   failure. The prior status is left untouched and `_status.md` notes the
-//!   staleness.
+//! Embeds the Node validator bundle (`npm run build:validator`) via `include_str!`,
+//! spills it to a content-addressed path under `$TMPDIR`, and runs `node <path>`.
+//! `Outcome::Ok` is always published to Backend; `Outcome::InfraError` (spawn
+//! failure, non-JSON output, or timeout) leaves prior status untouched.
 
 use std::path::PathBuf;
 use std::process::Stdio;
@@ -50,9 +33,7 @@ const VALIDATOR_LOADER: &str =
 /// automatically with `daemon/Cargo.toml` workspace version.
 const THIS_BINARY_VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// How long we wait for `node` to finish before giving up. esm.sh can stall
-/// in Phase 2 when the resolver test-load is added; until then the YAML
-/// parse is milliseconds and this is a generous upper bound.
+/// Upper bound on `node` execution (generous because esm.sh fetches can stall).
 const VALIDATOR_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Source tag written into the published `DesignSystemStatus`. Matches the
@@ -77,11 +58,7 @@ impl ValidatorSource {
 /// Knobs the Node bundle accepts on stdin alongside the YAML body.
 #[derive(Debug, Default, Clone)]
 pub struct ValidateOptions {
-    /// Set when validating a `source: { local: true }` YAML whose bundle
-    /// hasn't been uploaded yet, because the CLI import path runs validation
-    /// before the upload step. Phase 1 doesn't exercise the resolver, so the
-    /// flag is a no-op today; it is forwarded to the Node side so Phase 2 has
-    /// it available.
+    /// Skip bundle fetch when validating a `source: { local: true }` YAML before upload.
     pub skip_bundle_fetch: bool,
 }
 
@@ -133,20 +110,14 @@ pub struct ValidationResult {
     pub ok: bool,
     pub phase: String,
     pub errors: Vec<DesignSystemStatusError>,
-    /// Things the validator noticed that do not make the document invalid.
-    /// Deserialized since the schema shipped and dropped on the floor until
-    /// issue #301 needed one: a self-referential `tokens:` entry cannot be an
-    /// error (refusing the document blanks every frame in the workspace) but
-    /// must not be silent either, because it deletes the token it names.
+    /// Non-fatal findings (e.g. a self-referential `tokens:` entry that drops
+    /// a token without making the document invalid).
     pub warnings: Vec<DesignSystemStatusError>,
 }
 
 impl ValidationResult {
-    /// Convert this result into a [`DesignSystemStatus`] suitable for
-    /// publishing via `BackendHttpClient::update_design_system_status`.
-    /// The caller supplies `checked_at` and `source`. We deliberately don't
-    /// infer them, so the Phase 1, Phase 2 and periodic-check paths all stamp
-    /// the same result correctly.
+    /// Convert to [`DesignSystemStatus`] for `update_design_system_status`
+    /// with caller-supplied `source` and `checked_at_ms`.
     pub fn into_status(self, source: ValidatorSource, checked_at_ms: f64) -> DesignSystemStatus {
         DesignSystemStatus {
             warnings: Vec::new(),
@@ -374,13 +345,8 @@ mod tests {
         }
     }
 
-    /// End-to-end Phase 2 test: the validator fetches lucide-react from
-    /// esm.sh, checks the declared `scope` entries, and reports
-    /// `ThisDoesNotExist` as missing with the right hint.
-    ///
-    /// Network-dependent: it runs against real esm.sh. Marked `#[ignore]`
-    /// so `cargo test` in air-gapped CI doesn't fail; run with
-    /// `cargo test -- --include-ignored` to exercise.
+    /// Network test: fetches lucide-react from esm.sh and verifies a missing
+    /// `scope` export is reported with a hint. Run with `--include-ignored`.
     #[tokio::test]
     #[ignore = "network: hits https://esm.sh — run with --include-ignored"]
     async fn phase2_detects_missing_named_export() {

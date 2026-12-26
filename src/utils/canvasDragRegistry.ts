@@ -46,18 +46,9 @@ export interface StateFrameDragAPI {
      */
     getElementRect?: (pid: string) => { left: number; top: number; width: number; height: number } | null;
     /**
-     * Read style facts out of this frame's own document: computed values for
-     * one element, and/or what a set of class names resolves to.
-     *
-     * The editor cannot do either itself. The Properties inspector runs
-     * editor-side while the elements live in a cross-origin frame, so
-     * `getComputedStyle` is out of reach and the frame's stylesheet is opaque
-     * (`sheet.cssRules` throws on a cross-origin `<link>`). Both answers come
-     * from inside, over the bridge.
-     *
-     * `found` is false when `elementId` isn't in this frame's DOM. That is a
-     * routine, benign case while a frame is still rendering. Callers must not
-     * read it as "the element has no styles".
+     * Read computed styles and probed class rules from inside this frame's
+     * document over the bridge (cross-origin frames block direct inspection).
+     * `found: false` is benign while a frame is still rendering.
      */
     readStyle?: (req: {
         elementId: string | null;
@@ -73,16 +64,9 @@ export interface StateFrameDragAPI {
     commit: (code: string) => void;
     suppressNextClick: () => void;
     /**
-     * Resolve a drop slot in this frame for an external drag (i.e. from
-     * another state frame, or from a floating canvas element). Coordinates
-     * are host-viewport. Skips sticky-parent and hover-to-descend, which are
-     * source-frame drag-context concepts that don't apply when a drag enters
-     * from outside. Returns null if no valid drop slot under the cursor.
-     *
-     * `kind: 'replace-empty'` is returned when the target frame has no JSX
-     * yet, so the dropped snippet becomes the entire content of the frame.
-     * In that case `targetId` and `position` are ignored on commit; the
-     * indicator covers the full frame rect.
+     * Resolve a drop slot in host-viewport coords for an external drag
+     * (skips source-frame sticky-parent and hover-to-descend heuristics).
+     * Returns `kind: 'replace-empty'` when the frame has no JSX yet.
      */
     resolveExternalDropSlot?: (
         clientX: number,
@@ -169,12 +153,9 @@ export const getStateFrame = (id: string): StateFrameDragAPI | null => registry.
 export const newFrameId = (): string =>
     `cel-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
 
-// Coordination flag for the image-paste vs element-paste race (issue #198).
-// A Cmd-V fires both the canvas keydown element-paste (ref-based) and, on
-// parent focus, the `paste` event that useImageDrop turns into an image insert.
-// `onPaste` stamps this the instant it decides to handle an image; the keydown
-// element-paste (deferred one animation frame) checks it and bails, so an image
-// paste never also re-pastes a stale copied element. See Canvas.tsx / useImageDrop.
+// Coordination flag for the image-paste vs element-paste race. `onPaste` stamps
+// this when handling an image; the deferred keydown element-paste checks it and
+// bails so an image paste never also re-pastes a stale copied element.
 let lastImagePasteHandledAt = 0;
 export const markImagePasteHandled = (): void => {
     lastImagePasteHandledAt = Date.now();
@@ -204,18 +185,10 @@ export interface CommitSnippetArgs {
 }
 
 /**
- * Shared drop-commit helper: insert `snippet` at a resolved drop target. It
- * holds the framework dispatch and slot resolution, so the palette drag and
- * the image drop/paste path (issue #198) commit through the same machinery.
- *
- *   - frame + `replace-empty` slot → the snippet becomes the frame's content.
- *   - frame + `normal` slot → insert before/after/inside the target element
- *     (React multi-root results are Fragment-wrapped; Vue passes through).
- *   - no frame + canvas point → spawn a fresh frame containing the snippet.
- *
- * Clears the frame's indicator and suppresses the post-drop click. Returns
- * `true` when it committed something, `false` when there was nothing to commit,
- * which lets callers surface a hint or fall back.
+ * Insert `snippet` at a resolved drop target (shared by palette drag and image
+ * drop/paste): replaces empty frames, inserts before/after/inside normal slots,
+ * or spawns a new frame on empty canvas. Clears the indicator, suppresses the
+ * post-drop click, and returns whether anything was committed.
  */
 export const commitSnippetAtTarget = (args: CommitSnippetArgs): boolean => {
     const { snippet, isVue, frame, target, canvasTarget, addFrame } = args;
@@ -237,7 +210,7 @@ export const commitSnippetAtTarget = (args: CommitSnippetArgs): boolean => {
         if (!result) return false;
         frame.suppressNextClick();
         // A before/after drop on a top-level root yields multi-root source;
-        // React stored source stays single-root (Fragment-wrapped, issue #91).
+        // React stored source stays single-root (Fragment-wrapped).
         // wrapMultiRootJsx no-ops on a single root; Vue source passes through.
         frame.commit(isVue ? result : wrapMultiRootJsx(result));
         return true;

@@ -67,25 +67,9 @@ export default defineSchema({
     .index('by_workspace', ['workspaceId'])
     .index('by_invited_by', ['invitedBy']),
 
-  // The reusable team join links, as distinct from the single-use per-email
-  // `workspaceInvites` row above. At most one row per (workspace, role): a
-  // workspace has an editor link and a viewer link side by side, so an owner
-  // can hand out either without re-roling the other. Revoking deletes the row;
-  // refreshing replaces it.
-  //
-  // A row holds the link and nothing else: no counter, and no timestamps beyond
-  // `_creationTime`. An owner only creates, copies, refreshes or revokes, and
-  // none of those need to know how many people came through. There is no
-  // `expiresAt`, `maxUses` or `revokedAt`, because a link has no expiry and no
-  // use cap.
-  //
-  // The role belongs to the link rather than being toggled on one. Having two
-  // links means a role never has to change, which let the `setJoinLinkRole`
-  // mutation and its "this only affects future joins" caveat be deleted.
-  //
-  // `token` is stored in plaintext, unlike `workspaceApiTokens.tokenHash`. The
-  // Members page has to re-display these links months after they were minted,
-  // and hashing would force "copy it now or regenerate".
+  // Reusable team join links (at most one per workspace + role: editor/viewer).
+  // No expiry or use cap; revoking deletes the row and refreshing replaces it.
+  // `token` is stored in plaintext so the Members page can re-display active links.
   workspaceJoinLinks: defineTable({
     workspaceId: v.id('workspaces'),
     token: v.string(),
@@ -102,23 +86,17 @@ export default defineSchema({
     slug: v.string(),
     name: v.string(),
     goal: v.string(),
-    // Free-text project description (formerly `constraints`). Both fields are
-    // optional during the transition: existing rows have `constraints` only,
-    // new rows have `description` only. Readers fall back to constraints when
-    // description is absent. Run `backend run projects:migrateConstraintsToDescription`
-    // to copy across, then drop `constraints` from this schema in a follow-up.
+    // Free-text project description (formerly `constraints`). Readers fall back
+    // to `constraints` when `description` is absent.
     description: v.optional(v.string()),
     constraints: v.optional(v.string()),
     designSystemId: v.string(),
     version: v.number(),
-    // Denormalized state/transition counts for the Home list summary, so
-    // `listForWorkspace` / `listAllAccessible` never materialize a project just
-    // to count. Kept fresh by `create`, the editor checkpoint (`update`),
-    // `rebaseFramework`, each run table's `flushProjectBody`, and — since
-    // issue #288 — `yjsUpdates.append`, which is the daemon's only content
-    // write and so the only thing that can correct a project authored
-    // through the sync folder. Optional for back-compat with rows that
-    // predate the columns; readers default to 0.
+    // Denormalized state/transition counts for Home list summaries so list
+    // queries never materialize a project just to count. Updated by `create`,
+    // editor checkpoints (`update`), `rebaseFramework`, `flushProjectBody`,
+    // and `yjsUpdates.append` (the daemon's content write). Optional for
+    // back-compat; readers default to 0.
     statesCount: v.optional(v.number()),
     transitionsCount: v.optional(v.number()),
     createdBy: v.id('users'),
@@ -147,18 +125,14 @@ export default defineSchema({
         v.literal('manual'),
         v.literal('journey-import'),
         v.literal('pr-review'),
-        // Frames recreated from a Figma file via Import-from-Figma (issue #243).
+        // Frames recreated from a Figma file via Import-from-Figma.
         v.literal('figma-import'),
-        // Rebuilt from a live web page captured via Trace (issue #225),
-        // re-expressed in this workspace's design system rather than cloned
-        // from the source's look. Readers render a neutral badge (no PR link).
+        // Rebuilt from a live web page captured via Trace in the workspace's DS.
         v.literal('trace'),
-        // A design-system component opened for editing (issue #164). The
-        // frames are that component's variants, and the project is the
-        // component's pending edit: deleting it is what "Revert to Live"
-        // means. Hidden from Home but not from `listAllAccessible`, so the
-        // sync daemon still materializes the folder (decision 3), visible to
-        // the daemon and hidden from people.
+        // Design-system component opened for editing. Its frames are variants and
+        // the project itself is the pending edit (deleting it = Revert to Live).
+        // Hidden from Home but kept in `listAllAccessible` so the sync daemon
+        // materializes its folder.
         v.literal('component-import'),
       ),
     ),
@@ -170,23 +144,14 @@ export default defineSchema({
       v.object({
         repo: v.string(),
         prNumber: v.number(),
-        // Issue #207 Phase 3. Absent means github.com, which the editor's PR
-        // badge used to hardcode into its href.
+        // Absent defaults to github.com.
         provider: v.optional(v.union(v.literal('github'), v.literal('gitlab'))),
         host: v.optional(v.string()),
       }),
     ),
-    // Only set when `source === 'component-import'` (issue #164). Binds the
-    // project to the design-system component it is the pending edit for.
-    //
-    // A component either has a pending edit or it does not, and this row's
-    // existence is the status. There is no status field, no `stale` and no
-    // `handed off`. An earlier draft carried all three; each needed a mechanism
-    // to keep it true (a repo read Backend cannot perform, a PR lifecycle we do
-    // not track), and each was accurate only some of the time. Keeping
-    // designers and engineers in sync about a component under active
-    // development is their job; the tool owes them one unambiguous fact and a
-    // way to clear it.
+    // Only set when `source === 'component-import'`. Binds the project to the
+    // design-system component it is the pending edit for (row existence is the
+    // sole pending-edit state; there is no separate status enum).
     componentContext: v.optional(
       v.object({
         designSystemId: v.id('designSystems'),
@@ -212,10 +177,7 @@ export default defineSchema({
     .index('by_workspace_trashed', ['workspaceId', 'trashedAt'])
     .index('by_workspace_slug', ['workspaceId', 'slug'])
     .index('by_share_slug', ['shareSlug'])
-    // Enforces "one component, one project" (decision 4) and backs the entry
-    // point's Edit-vs-Open branch. Nothing else stops two people — or one
-    // double-click — minting two projects for the same component and leaving
-    // the Components list to pick a winner.
+    // Enforces one project per component and backs the Edit-vs-Open lookup.
     .index('by_component', ['componentContext.designSystemId', 'componentContext.componentName']),
 
 
@@ -326,20 +288,10 @@ export default defineSchema({
     workspaceId: v.id('workspaces'),
     name: v.string(),
     slug: v.string(),
-    // Deprecated, and always absent on a migrated deployment. The YAML bodies
-    // live in `designSystemBodies`. They were 85-92% of this document, and
-    // `listForWorkspace`'s `.collect()` materialises whole documents before its
-    // projection drops them, so every reactive re-fire read every body of every
-    // row. Read via `readDesignSystemBody`, write via `writeDesignSystemBody`,
-    // and never put a manifest field back on this row.
-    //
-    // These three stay declared as optional because Backend validates stored
-    // documents against the schema: a deployment that has not yet run
-    // `migrations/clearDesignSystemYamlColumns` still has rows carrying them,
-    // and removing the declarations would reject the schema push. They can be
-    // deleted once every deployment, dev and prod, reports `remaining: 0`.
-    // Keeping them costs nothing, since an absent optional field occupies no
-    // bytes and the size win came from clearing the data.
+    // Deprecated; YAML bodies now live in `designSystemBodies` (read/write via
+    // `readDesignSystemBody` / `writeDesignSystemBody`). Kept optional until
+    // `migrations/clearDesignSystemYamlColumns` reports `remaining: 0` on all
+    // deployments so schema validation accepts unmigrated rows.
     yaml: v.optional(v.string()),
     manifestYaml: v.optional(v.string()),
     generatedStatecraftYaml: v.optional(v.string()),
@@ -354,16 +306,9 @@ export default defineSchema({
     // of how to write complex design systems in YAML. Users can still edit
     // the body to customize tokens/components in their own workspace.
     builtinKey: v.optional(v.string()),
-    // Where a row came from: 'plain-html', or the key of a template from the
-    // gallery that earlier versions had, such as 'grommet'. Classification only, never used for adapter
-    // resolution (installs still resolve by row `_id`; this does not
-    // reintroduce the `builtinKey` resolution path #157 removed). The
-    // new-project DS picker keys off this to tell an installed clone
-    // ("Grommet (Jun 2026)") apart from an honest import literally named
-    // "Grommet", which the old name heuristic couldn't (issue #182). Absent
-    // for genuinely user-authored/imported rows, builtins seeded before this
-    // column shipped (backfilled by `migrations/backfillInstalledFromBuiltin`),
-    // and non-clone rows.
+    // Template provenance (`'plain-html'` or a gallery template key). Used only
+    // by the DS picker to distinguish installed clones from user imports with
+    // the same name; never used for adapter resolution (installs resolve by `_id`).
     installedFromBuiltinKey: v.optional(v.string()),
     // Workspace-uploaded component bundle blobs, continuously updated by the
     // daemon (or CI publish) when `source: { live: true }`. The YAML carries
@@ -471,33 +416,17 @@ export default defineSchema({
     // them. Set on each bundle publish. Absent for rows published before the
     // daemon sent it.
     packageExports: v.optional(v.array(v.object({ name: v.string(), package: v.string() }))),
-    // Sticky pointer to *who owns the manifest* for this row. `'ci'` and
-    // `'desktop'` both mean the design system's YAML is authored in a repo
-    // file (`statecraft.yaml` next to the bundle entry) and pushed by a
-    // build pipeline — `'ci'` by `statecraft publish`, `'desktop'` by the
-    // local daemon mirroring the manifest on every rebuild (issue #49
-    // follow-up). For both, the web editor flips read-only and the `update`
-    // mutation rejects YAML writes so a stale browser session can't race the
-    // file. `'web'` (or absent) means the YAML is edited through the web
-    // editor as before. Stamped server-side by `publishLiveManifestViaToken`
-    // (ci) / `publishLiveBundle` + `pushLiveManifest` (desktop); never
-    // trusted from a client arg. Why a separate column rather than deriving
-    // from `publishedBundle.publisherKind`: that field flips per-publish, so
-    // a stray publish on a manifest-managed row would silently re-enable the
-    // editor. `manifestSource` is sticky and explicit.
+    // Sticky manifest owner: `'ci'` (from `statecraft publish`) or `'desktop'`
+    // (daemon-mirrored `statecraft.yaml`) locks the web editor read-only and
+    // rejects `update` YAML writes; `'web'` or absent allows web editing.
+    // Stamped server-side and kept separate from `publishedBundle.publisherKind`
+    // so an unrelated publish cannot silently flip editability.
     manifestSource: v.optional(
       v.union(v.literal('web'), v.literal('ci'), v.literal('desktop')),
     ),
-    // Validation status published by one of four writers — the frontend
-    // resolver when it actually loads the DS, the CLI import flow, the tray
-    // watcher after a file edit, or the daemon's periodic health check.
-    // Agents read this via `_design-systems/_status.md` so they can tell
-    // when a DS they just wrote is actually usable in the canvas.
-    //
-    // `checkedAt` is the ordering key — `updateStatus` drops writes older
-    // than the current row to stop a stale poll from clobbering a fresh
-    // resolve. Optional because existing rows predate the field and
-    // brand-new rows start unchecked.
+    // Validation status published by the frontend resolver, CLI import, tray
+    // watcher, or health checks (surfaced in `_design-systems/_status.md`).
+    // `checkedAt` is the ordering key — `updateStatus` drops older writes.
     status: v.optional(
       v.object({
         ok: v.boolean(),
@@ -531,11 +460,7 @@ export default defineSchema({
             ),
           }),
         ),
-        // Non-fatal findings (issue #256). Optional and independent of `ok`: a
-        // row can be `ok: true` and still carry these, which is the point — the
-        // build worked and the manifest, or the bundle it produced, is likely
-        // not what the author meant. Absent on rows written by a binary that
-        // predates the field.
+        // Non-fatal findings; independent of `ok` (`ok: true` may still carry warnings).
         warnings: v.optional(
           v.array(v.object({ code: v.string(), message: v.string() })),
         ),
@@ -550,32 +475,9 @@ export default defineSchema({
         writerVersion: v.optional(v.string()),
       }),
     ),
-    // Build-progress surface for live design systems. Written by the
-    // daemon's build loop at phase boundaries via `recordBuildState`. Read by
-    // the CLI's `live status --wait` / `import --wait` / `live build --wait`
-    // verbs as the polling target so users (and coding agents) can block on
-    // the actual build outcome instead of grepping `_status.md`.
-    //
-    // `attemptId` is server-minted on each new build (Starting transition) and
-    // preserved on within-build phase updates so a polling client can tell
-    // "still in this build" from "build A finished, build B is now in flight"
-    // — without it the watcher's rapid-save debounce + backoff would conflate
-    // back-to-back attempts. The CLI tracks the id it first saw and treats a
-    // change as "new build started" rather than terminal.
-    //
-    // Phase tokens are `'build' | 'publish'` only, matching what the build
-    // loop currently emits via `mark_build_phase`. Finer granularity (install
-    // / workspace-build / vite split) can land later — for now agents care
-    // about terminal state and "is it still moving" more than the exact phase.
-    //
-    // Absent for any DS that isn't live and for live rows that
-    // haven't had a build since the column shipped.
-    // The repo's own Vite dev server that the team server runs for this
-    // design system, for everyone in the workspace. Frames load components,
-    // React and CSS from it, so a new class shows without a build. Only the
-    // team server's worker writes it. A desktop app records its own dev
-    // server in `personalDevServers`. Paths are relative to `origin`. Absent
-    // when no dev server is running.
+    // Shared Vite dev server run by the team server's worker for this design
+    // system (desktop apps use `personalDevServers`). Paths are relative to
+    // `origin`; absent when no dev server is running.
     devServer: v.optional(
       v.object({
         // Absent on rows written before status existed, which were always running.
@@ -681,55 +583,19 @@ export default defineSchema({
     // Direct `get` / `getBySlug` queries are intentionally not filtered so the
     // journey-import worker's `getDsForRun` resolves the row at render time.
     prReviewRunId: v.optional(v.id('runs')),
-    // Component-editing preview row (issue #164, decision 6). Set on the one
-    // preview row belonging to a parent design system; it holds that system's
-    // pending component edits, built from the tree the pull request would
-    // carry. Points up at the parent so the editor can answer "does the
-    // project's design system have a preview?" from the adapter list it already
-    // has, without a second query.
-    //
-    // Deliberately not the same thing as `prReviewRunId`: preview rows are
-    // long-lived relative to a run and are explicitly excluded from
-    // `_cleanupEphemeralDsSweep`. Three things remove one, all of them in
-    // `lib/pendingEdits.ts`: an explicit `designSystemPreviewRuns.discard`, the
-    // parent-DS delete cascade, and `reapPreviewIfNoPendingEdits` when the last
-    // pending edit is reverted or cleared. That third one is not housekeeping:
-    // the Discard button lives inside a section that renders nothing at zero
-    // edits, so without it a surviving preview row is unreachable while the
-    // Live ⇄ Preview switcher still offers it. They are meant to be
-    // *resolvable* by the editor, so they must stay visible to
-    // `listForWorkspace` — which already includes ephemerals for exactly this
-    // reason. Picker UIs filter client-side.
+    // Component-editing preview row pointing to its parent design system.
+    // Distinct from `prReviewRunId` and excluded from `_cleanupEphemeralDsSweep`;
+    // removed only via `designSystemPreviewRuns.discard`, parent-DS delete cascade,
+    // or `reapPreviewIfNoPendingEdits` (`lib/pendingEdits.ts`). Kept visible to
+    // `listForWorkspace` so the editor can resolve it; pickers filter client-side.
     previewOfDesignSystemId: v.optional(v.id('designSystems')),
-    // Which components this preview bundle was built from. Set only on a
-    // preview row, alongside `previewOfDesignSystemId`.
-    //
-    // Stored on the row rather than read back through the build run, because
-    // the row is the artifact and the run is only its history. Answering "what
-    // does the current preview cover" by joining to a run goes stale the moment
-    // another run starts. It also means anything already resolving the adapter
-    // knows the covered set for free, which lets a comment written while
-    // previewing record what was in view (decision 6).
-    //
-    // Component names rather than project ids: the component projects can be
-    // reverted away, and the note should still read a year later.
+    // Component names covered by this preview bundle (stored on the row rather
+    // than joined through the build run so it stays accurate across runs and
+    // survives component-project reverts for historical comments).
     previewCoveredComponents: v.optional(v.array(v.string())),
-    // Repo identity for this design system (issue #164, decision 8).
-    //
-    // The row stored no repo/ref for any load kind before this. Live systems
-    // recorded repo identity only machine-locally (`~/.statecraft/
-    // live-sources.json`, which holds
-    // an absolute folder path and nothing else) and CI publish tokens
-    // carry no repo either — so "open a PR against the design system's repo"
-    // had nothing to fill in. Both halves of component editing need it: the
-    // handoff opens the PR there, and the preview is an export-agent run
-    // against a clone of it.
-    //
-    // Which repo, not which commit. No ref, no SHA: Statecraft makes no git
-    // calls in this path and staleness is content-based (decision 10). Mirrors
-    // the shape already on a DS-import run's `repoSource`, including
-    // `kind: 'folder'` — which deliberately carries no recoverable path, so
-    // folder-imported systems can do the editing half but not the PR half.
+    // Repo identity for this design system (used by component-editing previews
+    // and PR handoff). Stores repo coordinates rather than a commit/SHA.
+    // `kind: 'folder'` carries no recoverable path.
     repoSource: v.optional(
       v.object({
         kind: v.union(v.literal('github'), v.literal('git'), v.literal('folder')),
@@ -788,19 +654,9 @@ export default defineSchema({
     .index('by_is_ephemeral', ['isEphemeral']),
 
   /**
-   * The YAML bodies of a design system, held off the `designSystems` row.
-   *
-   * These three fields were 85-92% of a `designSystems` document (~97 KB/row
-   * measured), and `listForWorkspace`'s `.collect()` materialises whole
-   * documents before its projection drops them, so every reactive re-fire of
-   * the workspace DS list read every body of every row. At 33 rows that is
-   * ~1.5 MB per execution, over Backend's 1s query budget. Splitting them out
-   * makes every read of `designSystems` cheap: this query, the `remove`
-   * cascade, the ephemeral sweep, and any future `by_workspace` scan.
-   *
-   * Read via `backend/lib/designSystemBodies.ts`, never directly. Writes must go
-   * through `writeDesignSystemBody` so the ~16 sites that set `yaml` cannot
-   * drift from the body row.
+   * YAML bodies split off `designSystems` so list queries (`listForWorkspace`),
+   * delete cascades, and ephemeral sweeps do not materialize large YAML blobs.
+   * Always read/write via `backend/lib/designSystemBodies.ts`.
    */
   designSystemBodies: defineTable({
     designSystemId: v.id('designSystems'),
@@ -811,43 +667,26 @@ export default defineSchema({
     generatedStatecraftYaml: v.optional(v.string()),
   }).index('by_design_system', ['designSystemId']),
 
-  // The collaborative-doc update log. This row is metadata only, the update
-  // bytes live in `yjsUpdateBodies`, one row each. See `backend/lib/yjsLog.ts`.
-  //
-  // Why the split (issue #266): `listIdsForProject` returns metadata but its
-  // handler `.collect()`s whole documents, and Backend charges bytes *read*, not
-  // bytes returned. With the blob inline, listing a project's update ids read
-  // its entire history — so one heavily-edited project crossed the 16 MB
-  // per-execution cap and became unopenable in the editor, unsyncable by the
-  // daemon, and undeletable (`deleteProjectCascade` collects the log too).
-  // The optional `since` bound fixed steady-state bandwidth but every cold path
-  // passes no `since`, which is exactly where the whole history is wanted.
-  // Trimming the projection could never fix that; the bytes had to leave the row.
+  // Collaborative-doc update log (metadata only; update bytes live in
+  // `yjsUpdateBodies` so listing update IDs avoids loading every blob).
+  // See `backend/lib/yjsLog.ts`.
   yjsUpdates: defineTable({
     projectId: v.id('projects'),
     clientId: v.string(),
     kind: v.union(v.literal('update'), v.literal('snapshot')),
-    // Byte length of the matching `yjsUpdateBodies` row. Lets `getBytes`
-    // enforce its budget before reading a blob, and lets compaction choose a
-    // merge window without reading any bytes at all. Optional forever —
-    // `undefined` means "unknown", which compaction treats as not-mergeable
-    // rather than guessing.
+    // Byte length of the matching `yjsUpdateBodies` row; used by `getBytes`
+    // chunking and compaction windowing without reading blobs. `undefined`
+    // means unknown (compaction skips it).
     byteLength: v.optional(v.number()),
   })
-    // Backend appends `_creationTime` to every index automatically, so this
-    // single `by_project` index doubles as a (projectId, _creationTime)
-    // range-scan index. `listIdsForProject` uses it with `.gt(...)` to
-    // read only rows newer than the caller's `since`.
+    // Indexes append `_creationTime`, so `by_project` supports range scans
+    // newer than a caller's `since` cursor.
     .index('by_project', ['projectId']),
 
-  // Update bytes for one `yjsUpdates` row. Split out so the metadata table can
-  // be scanned without paying for the blobs — see the note above.
+  // Update bytes for one `yjsUpdates` row, stored separately from metadata.
   yjsUpdateBodies: defineTable({
     updateId: v.id('yjsUpdates'),
-    // Denormalised so the project-wide delete sweep can page this table
-    // directly instead of re-reading every parent row first. Deleting a body
-    // still requires reading it (Backend has no id-only scan), so that sweep is
-    // batched and self-rescheduling.
+    // Denormalised so project delete sweeps can page bodies directly.
     projectId: v.id('projects'),
     bytes: v.bytes(),
   })
@@ -855,13 +694,9 @@ export default defineSchema({
     .index('by_project', ['projectId']),
 
   // Externalized version-snapshot bodies. The synced Y.Doc keeps only snapshot
-  // metadata (id, version, timestamp, name, source, phase, dataHash) in its
-  // `snapshots` array; the full project copy (`{ states, transitions, goal,
-  // description, canvasElements }`) lives here as a `_storage` blob, keyed by
-  // the snapshot's `snap-<ts>` id. This keeps the synced doc small no matter
-  // how many agent chat turns run — each turn used to embed two full project
-  // copies inline, which pushed heavily-edited projects past Backend's 16 MB
-  // per-query read limit and made them un-loadable.
+  // metadata (`id`, `version`, `timestamp`, `name`, `source`, `phase`, `dataHash`);
+  // the full project copy lives in `_storage` keyed by `snap-<ts>` to keep the
+  // Y.Doc compact.
   projectSnapshots: defineTable({
     projectId: v.id('projects'),
     snapshotId: v.string(),
@@ -873,14 +708,10 @@ export default defineSchema({
     .index('by_project', ['projectId'])
     .index('by_storage', ['dataStorageId']),
 
-  // Images dropped or pasted onto the canvas (issue #198). The blob lives in
-  // Backend `_storage`; this row is the durable record and its byte size. The
-  // `<img>` source baked into a state's JSX/`<template>` carries the stable
-  // `getUrl` serving URL (not base64, that would bloat the 16 MB-capped Y.Doc
-  // and the daemon's on-disk `states/` files) plus a `data-sc-image-id` =
-  // `storageId`. A code handoff uses that id to copy the image into the
-  // repository (`lib/handoffImages.ts`), and a future mark-and-sweep GC can use
-  // it to match references back to these rows. `by_storage` supports both.
+  // Images dropped or pasted onto the canvas (blob stored in `_storage`).
+  // State JSX/`<template>` references the `getUrl` serving URL plus
+  // `data-sc-image-id` = `storageId` so code handoff can copy the asset into
+  // the repository (`lib/handoffImages.ts`).
   projectImages: defineTable({
     projectId: v.id('projects'),
     workspaceId: v.id('workspaces'),
@@ -897,26 +728,11 @@ export default defineSchema({
     .index('by_workspace', ['workspaceId'])
     .index('by_storage', ['storageId']),
 
-  // Cached screenshots of a design system's palette components.
-  //
-  // The Components dock panel used to render every component as a live iframe,
-  // each evaluating the whole design-system bundle in its own realm. The editor
-  // now captures each component once (one offscreen frame renders them all in
-  // turn) and shows a PNG. Storing them here rather than per-browser means a
-  // second machine, a teammate, or a cleared cache pays nothing.
-  //
-  // `ns` is the unit of invalidation: it encodes the bundle generation, the
-  // frame's CSS/tokens/fonts, the framework, the theme, the device pixel ratio
-  // and the slot size (see src/components/palette/previewShotKey.ts). Anything
-  // that could change what a component looks like lands every shot in a fresh
-  // namespace at once, and the previous one is swept. A shot is therefore never
-  // updated in place, only superseded — which is also why there is no
-  // `updatedAt`.
-  //
-  // A side table rather than an array column on `designSystems`: a hundred-
-  // component catalog is a hundred rows and Backend charges for documents read,
-  // so folding them into the row would make every unrelated read of a design
-  // system pay for its screenshots.
+  // Cached PNG screenshots of a design system's palette components, kept in a
+  // side table so unrelated `designSystems` reads do not load screenshot metadata.
+  // `ns` encodes bundle generation, CSS/tokens/fonts, framework, theme, DPR, and
+  // slot size (`src/components/palette/previewShotKey.ts`); visual changes land
+  // in a new namespace and supersede the previous one (never updated in place).
   designSystemComponentShots: defineTable({
     designSystemId: v.id('designSystems'),
     workspaceId: v.id('workspaces'),
@@ -1005,22 +821,11 @@ export default defineSchema({
     .index('by_user_created', ['userId'])
     .index('by_user_read', ['userId', 'read']),
 
-  // Long-lived workspace-scoped API tokens. Minted by a workspace editor
-  // (typically via `statecraft tokens mint` or the workspace settings UI) so
-  // a CI runner can publish `kind: live` design-system bundle rotations
-  // without holding a JWT + refresh token. The plaintext token (`sck_<32B
-  // base64url>`) is shown to the minter exactly once and never stored — only
-  // `tokenHash = sha256(plaintext)` lands here. Auth lookup happens via the
-  // `by_token_hash` index from the `CiToken` BackendCredentials provider; the
-  // resulting session inherits `createdBy`'s identity, so downstream
-  // `requireMembership` / `assertWorkspaceWritable` work unchanged.
-  //
-  // `scopes` is intentionally an array — `bundle:publish` gates CI design-
-  // system bundle rotations, `pr-review:run` gates the GitHub Action that
-  // queues a PR-review run. A single minted token can carry both scopes if
-  // the user opts in; the editor-side mint UI surfaces a checkbox per scope.
-  // `revokedAt` and `expiresAt` are both optional; `expiresAt: undefined`
-  // means never auto-expires.
+  // Workspace-scoped API tokens (`sck_<32B base64url>`) for CI bundle publishing
+  // (`bundle:publish`) and PR-review triggers (`pr-review:run`). Plaintext is
+  // shown once at mint; only `sha256(plaintext)` is stored. Auth via `CiToken`
+  // inherits `createdBy`'s identity for downstream membership checks.
+  // `expiresAt: undefined` means no auto-expiry.
   workspaceApiTokens: defineTable({
     workspaceId: v.id('workspaces'),
     createdBy: v.id('users'),
@@ -1064,20 +869,10 @@ export default defineSchema({
     .index('by_ticket', ['ticketId'])
     .index('by_expires_at', ['expiresAt']),
 
-  // Canvas-reported render status per (project, state). Written by an open
-  // browser whenever react-live throws during a state render (or whenever
-  // the client's local Babel parse fails). Read by the daemon to merge into
-  // each project's `_status.md` so coding agents can see whether their JSX
-  // edits actually rendered, not just whether they parsed.
-  //
-  // One row per (projectId, stateId), upserted by the latest writer to see
-  // the error. Cleared (row deleted) when both error fields go null. Rows
-  // persist across browser refreshes; daemon callers treat rows older than
-  // ~60s as stale (no canvas currently watching).
-  //
-  // Presence-as-heartbeat: the daemon also reads `presence` for the project
-  // to distinguish "no row because no error" (presence fresh) from "no row
-  // because no canvas open" (presence stale).
+  // Render/parse error status per `(projectId, stateId)`, written by browsers,
+  // the daemon, or the worker render harness and merged into `_status.md`.
+  // Deleted when both error fields clear; daemon treats rows >60s old as stale
+  // and uses `presence` to distinguish "clean" from "no canvas open".
   stateRenderStatus: defineTable({
     projectId: v.id('projects'),
     stateId: v.string(),
@@ -1288,18 +1083,10 @@ export default defineSchema({
     .index('by_user_installation', ['userId', 'installationId'])
     .index('by_account_login_lower', ['accountLoginLower']),
 
-  // Cached installation access tokens. GitHub installation tokens expire in
-  // 1 hour; we reuse them across runs that fall inside the window to avoid a
-  // JWT->install-token exchange on every clone. Encrypted with the existing
-  // JOURNEY_GH_TOKEN_KEY.
-  //
-  // Tokens are now minted least-privilege (issue #210 Finding 4): a token
-  // scoped to repo A with {contents,pull_requests}:write must never be reused
-  // for repo B or for a read-only caller. So the cache key is
-  // (installationId, repoId, permissionsKey) — `repoId` undefined = install-
-  // wide (the repo-picker list call), `permissionsKey` a stable serialization
-  // of the requested permission set. Rows predating this change carry neither
-  // and simply miss the new lookup (harmless — they expire within the hour).
+  // Cached 1-hour GitHub installation access tokens (encrypted with
+  // JOURNEY_GH_TOKEN_KEY). Keyed by `(installationId, repoId, permissionsKey)`
+  // so least-privilege tokens are never reused across repos or permission sets
+  // (`repoId: undefined` = install-wide for repo-picker listing).
   githubInstallationTokens: defineTable({
     installationId: v.number(),
     // Absent = an install-wide token (all repos the install can reach). Present
@@ -1316,14 +1103,9 @@ export default defineSchema({
     .index('by_installation_repo', ['installationId', 'repoId', 'permissionsKey'])
     .index('by_expiry', ['expiresAt']),
 
-  // Short-lived state rows for the user-to-server OAuth dance, used only by
-  // the manage-repos UI (PUT /user/installations/{id}/repositories/{id}
-  // requires a user-to-server token, distinct from the sign-in OAuth). Rows
-  // are consumed on callback or expire after ~10 minutes.
-  // Single-use OAuth CSRF nonces. Named for GitHub because it was the only
-  // provider when the table was created; issue #207 Phase 2 added GitLab rather
-  // than renaming it, since a migration to fix a name is a bad trade. The DB
-  // half lives in `backend/oauthStates.ts`.
+  // Single-use OAuth CSRF nonces (~10 min TTL) for GitHub manage-repos and
+  // GitLab OAuth callbacks (`backend/oauthStates.ts`). Table retains its
+  // original GitHub-prefixed name to avoid a rename migration.
   githubUserOAuthStates: defineTable({
     state: v.string(),
     userId: v.id('users'),
@@ -1396,14 +1178,10 @@ export default defineSchema({
     createdAt: v.number(),
   }).index('by_user', ['userId']),
 
-  // Third-party publish-destination credentials (issue #208 Phase 2). A user
-  // pastes an API token for a tool their team plans in (Linear, Notion, …); the
-  // token is AES-GCM encrypted at rest (lib/secretBox, under INTEGRATION_ENC_
-  // SECRET) exactly like userAnthropicKeys, only `label`/`last4` reach the
-  // browser, and the plaintext travels to the worker only over the service-token
-  // channel (getIntegrationTokenForRun). User-scoped, matching githubInstallations
-  // + userAnthropicKeys, a proposal resolves its owner's credential at run time.
-  // One row per (user, provider).
+  // Third-party publish-destination credentials (Linear, Notion, etc.), one row
+  // per `(user, provider)`. AES-GCM encrypted via `lib/secretBox`
+  // (`INTEGRATION_ENC_SECRET`); only `label`/`last4` reach the browser, and
+  // plaintext travels to the worker over the service-token channel only.
   integrationCredentials: defineTable({
     userId: v.id('users'),
     provider: v.union(v.literal('linear'), v.literal('notion')),
@@ -1492,20 +1270,11 @@ export default defineSchema({
     .index('by_status', ['status', 'createdAt'])
     .index('by_created', ['createdAt']),
 
-  // Credentials for git hosts other than GitHub (issue #207): gitlab.com,
-  // self-hosted GitLab, Gitea, Bitbucket, any HTTPS remote.
-  //
-  // This isn't `githubInstallations` because a GitHub App is structurally a
-  // different animal: nothing is held at rest, tokens are minted on demand
-  // from a private key, live ~1h, and are scoped per-repo per-permission.
-  // Folding that into a credential store would mean giving up its security
-  // model to win a table. It isn't `integrationCredentials` either, because
-  // that table is unique on `by_user_provider` (one Linear connection, one
-  // Notion connection), whereas a user can reasonably hold credentials for
-  // gitlab.com, their company's self-hosted instance, and a single
-  // repo-scoped token for a client's Gitea at the same time. So this is its
-  // own table, reusing that one's crypto (lib/secretBox), its
-  // verify-before-persist discipline, and its service-token worker channel.
+  // Stored credentials for non-GitHub git hosts (gitlab.com, self-hosted GitLab,
+  // Gitea, Bitbucket, any HTTPS remote) plus the fallback GitHub PAT. Separate
+  // from `githubInstallations` (on-demand tokens) and `integrationCredentials`
+  // (one row per provider), using `lib/secretBox` encryption and worker-only
+  // service-token delivery.
   gitConnections: defineTable({
     userId: v.id('users'),
     // 'gitlab' unlocks the native API paths (project autocomplete, merge
@@ -1539,38 +1308,17 @@ export default defineSchema({
     refreshCiphertext: v.optional(v.string()),
     refreshIv: v.optional(v.string()),
     accessTokenExpiresAt: v.optional(v.number()),
-    // Refresh lease (issue #207 Phase 2). GitLab access tokens live ~2h and
-    // refresh tokens rotate on use: spending one invalidates it. Two runs
-    // refreshing concurrently would therefore invalidate each other and leave
-    // the connection dead, an intermittent failure with no obvious cause.
-    //
-    // A refresh is claimed before the network call rather than reconciled
-    // after it. A claimant holds this lease while it talks to GitLab; anyone
-    // else waits and re-reads rather than spending the same refresh token.
-    // Expiring rather than releasing means a worker that dies mid-refresh
-    // unblocks itself.
+    // Expiring lease claimed before refreshing a rotating GitLab refresh token,
+    // so concurrent runs wait and re-read instead of invalidating each other's
+    // single-use refresh token.
     refreshLeaseUntil: v.optional(v.number()),
-    // What the user actually consented to, coarsely. GitLab has no
-    // fine-grained OAuth scopes: the narrowest OAuth grant that can open a
-    // merge request is `api`, which is account-wide read/write. So an OAuth
-    // connection starts 'read' (read_api + read_repository, enough for every
-    // import and every plan) and only escalates on an explicit, separate
-    // re-authorization. The credential resolver refuses a write against a
-    // 'read' connection rather than letting it fail as an opaque 403 mid-run.
+    // Coarse consent tier: `'read'` (`read_api read_repository`) by default;
+    // `'write'` (`api`) requires explicit re-authorization. Resolver rejects
+    // writes against `'read'` connections at run start.
     grantedScope: v.optional(v.union(v.literal('read'), v.literal('write'))),
-    // The same question answered precisely, when the host can answer it.
-    //
-    // GitLab's fine-grained personal access tokens (beta 18.10, GA 19.2) grant
-    // named `resource: action` permissions, and
-    // `GET /personal_access_tokens/self` reports them back. When we could read
-    // them, this holds the exact list and the resolver gates on the specific
-    // permission an operation needs, so a refusal can say which one is
-    // missing.
-    //
-    // Absent does not mean empty. Introspection is itself permission-gated
-    // (`Personal Access Token: Read`), returns nothing on a pre-19.2 instance,
-    // and doesn't exist off GitLab. Unset therefore means "unknown", and the
-    // resolver falls back to the coarse `grantedScope` rather than refusing.
+    // Exact `resource: action` permissions from `GET /personal_access_tokens/self`
+    // for fine-grained GitLab PATs. Unset means "unknown" (not empty), so the
+    // resolver falls back to `grantedScope`.
     grantedPermissions: v.optional(v.array(v.string())),
     externalUserId: v.optional(v.string()),
     externalUsername: v.optional(v.string()),

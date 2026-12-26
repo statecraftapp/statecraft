@@ -3,23 +3,13 @@
 
 use super::*;
 
-/// What the working tree looked like before the install, so anything the
-/// install wrote can be named afterwards.
+/// Snapshot of the working tree before an install or build so any files
+/// written into the repo can be reported afterwards.
 ///
-/// Issue #294. `LockfileGuard` restores `LOCKFILE_NAMES` and nothing else, and
-/// a package manager writes more than a lockfile: Yarn Berry reordered
-/// `package.json`'s `bin:` keys, chmod'd `tailwind/migrate-tokens-v2.js` to
-/// 755, and created `.yarnrc.yml` and `.yarn/cache/` in two real repos, on
-/// every build. Widening `LOCKFILE_NAMES` would be a guess at a list;
-/// `git status --porcelain` is exact and open-ended, which is what a promise
-/// not to modify someone's repo needs.
-///
-/// **Reports rather than restores.** Putting an arbitrary tracked file back is
-/// a much bigger promise than putting a lockfile back — a repo's own
-/// `postinstall` may legitimately generate into the tree, and
-/// `install.runInstallScripts` exists to let it. Naming what changed lets the
-/// author decide; silently modifying their checkout is the failure we least
-/// want, and until now nothing said it had happened.
+/// Uses `git status --porcelain` rather than a fixed filename list because
+/// package managers and plugins can touch arbitrary files. Reports rather than
+/// restores: legitimate `postinstall` scripts (`install.runInstallScripts`)
+/// may intentionally generate into the tree.
 pub(crate) struct RepoWriteProbe {
     repo_root: PathBuf,
     /// `None` when this is not a git checkout, or `git` is not on PATH. Both
@@ -145,19 +135,13 @@ pub(super) fn git_dirty_paths(repo_root: &Path) -> Option<std::collections::BTre
     Some(parse_git_status_z(&String::from_utf8_lossy(&out.stdout)))
 }
 
-/// The dirty paths in one `git status --porcelain -z` output.
+/// Parse `git status --porcelain -z` output into dirty paths (excluding
+/// `node_modules/`).
 ///
-/// An entry is `XY <path>`. A rename or copy emits a SECOND, NUL-separated
-/// entry holding the source path with no status prefix — so the records have to
-/// be consumed **in order**, and the source dropped by position rather than by
-/// recognising it. Testing each record independently for "does it have a status
-/// prefix?" is what the first version did, and a source path whose third byte
-/// happens to be a space (`ab cd/x.js`) passes that test: it was then reported
-/// as `cd/x.js`, a file that does not exist, inside a warning whose whole value
-/// is naming real files.
-///
-/// The destination is kept and the source dropped, because the destination is
-/// the file that now exists.
+/// Entries have the form `XY <path>`. Renames and copies (`R`/`C`) emit a
+/// second NUL-separated record with the source path and no status prefix, so
+/// records must be consumed in order and the source dropped by position while
+/// keeping the destination.
 pub(super) fn parse_git_status_z(stdout: &str) -> std::collections::BTreeSet<String> {
     let mut out = std::collections::BTreeSet::new();
     let mut entries = stdout.split('\0');
@@ -403,29 +387,18 @@ pub(super) fn strip_ansi(input: &str) -> String {
     out
 }
 
-// =====================================================================
-// Local-source bundle path (Phase 3 of the `kind: live` proposal).
-//
-// Re-uses the same scratch + Vite + install machinery as `build_bundle`,
-// but driven by an explicit entry file (the engineer's barrel) plus an
-// optional `frameComponent` wrapper, instead of the importer's auto-walk
-// of components dirs. The scratch dir is `<repo>/.statecraft-live-build/<slug>/`.
-// The daemon builds there, then moves the results out of the repo and removes
-// the rest (`move_live_build_out_of_repo`).
-// =====================================================================
+// Local-source live bundle scratch helpers (`<repo>/.statecraft-live-build/<slug>/`).
+// Builds run inside the repo/install folder so generated modules resolve local
+// `node_modules`, then `move_live_build_out_of_repo` moves outputs out and cleans up.
 
 pub const LIVE_SCRATCH_DIR: &str = ".statecraft-live-build";
-/// Scratch base for `statecraft publish` (CI). Was a bare literal in
-/// `publish.rs` until the scratch location became a computed thing.
+/// Scratch base for `statecraft publish` (CI).
 pub const CI_SCRATCH_DIR: &str = ".statecraft-ci-build";
 
 /// Resolve the manifest's `install.installCwd` against the repo root.
 ///
-/// `None` means the repo root itself. The value may walk up via `../`, which
-/// is a legitimate monorepo shape: a subpackage manifest makes `repo_root`
-/// the subpackage, and `..` reaches the workspace root where the lockfile
-/// lives. Existence was validated at init time; if it's gone now, surface a
-/// clean error rather than letting `Command::current_dir` fail obscurely.
+/// `None` means the repo root itself. May walk up via `../` for monorepo
+/// subpackages whose lockfile lives at the workspace root.
 pub fn resolve_install_cwd(repo_root: &Path, rel: Option<&str>) -> Result<PathBuf, ImportError> {
     match rel {
         Some(rel) => {
@@ -450,46 +423,18 @@ pub fn resolve_install_cwd(repo_root: &Path, rel: Option<&str>) -> Result<PathBu
     }
 }
 
-/// Where the scratch build directory lives for one slug.
+/// Scratch build directory for one slug.
 ///
-/// The scratch nests under `install_cwd` when that differs from the repo root.
-/// The three modules we synthesise from inline manifest source —
-/// `import-frame.vue` (`frameSource`), `import-frame-install.ts`
-/// (`frameInstallSource`) and `statecraft.plugins.mjs` (`pluginsSource`) —
-/// resolve their bare imports by walking up from wherever they are written. At
-/// the repo root that walk finds `<repo>/node_modules` and never
-/// `<install_cwd>/node_modules`, so an app in `client/` or `frontend/` (four of
-/// ten repos in the 2026-09-01 Vue batch) could not
-/// `import { createVuetify } from 'vuetify'` at all. `frameInstallSource` is
-/// hit hardest, since it imports the plugins it installs. Nesting makes the
-/// walk hit the app's own tree on its first hop and still reach the repo root
-/// afterwards, so resolution only gains paths.
+/// Nests under `install_cwd_rel` when it lies inside `repo_root` so inline
+/// synthesised modules (`frameSource`, `frameInstallSource`, `pluginsSource`)
+/// resolve bare imports from `<install_cwd>/node_modules` before walking up to
+/// `<repo>/node_modules`. Falls back to `repo_root` when `install_cwd_rel`
+/// escapes `repo_root` (e.g. `..`) so Vite never turns scratch sources into
+/// `/@fs/<abs>` URLs.
 ///
-/// Everything the scratch emits is anchored through `pathdiff_from(scratch, …)`
-/// and `resolve(__dirname, …)`, so a deeper scratch changes no import
-/// specifier, only the number of `..` components in already-computed paths.
-///
-/// Two rules keep this from being a migration:
-///
-/// 1. `install_cwd == repo_root` keeps the old path, so every repo that builds
-///    today keeps its warm scratch, its `node_modules` and its toolchain
-///    marker. Only the repos broken today move.
-/// 2. An `install_cwd` that escapes the repo root falls back to the repo root.
-///    Vite's `root` is the repo root, which `@vanilla-extract/compiler` depends
-///    on (issue #43): sources outside `root` come back as `/@fs/<abs>` URLs and
-///    produce malformed module IDs. `installCwd: ..` is a legitimate shape that
-///    works today, so it degrades rather than erroring.
-///
-/// This function does no I/O and deliberately does not canonicalise. It takes
-/// the manifest's raw `installCwd` string rather than the canonical
-/// `install_cwd` path, and resolves it lexically against `repo_root`, which
-/// keeps the containment test correct. `install_cwd` elsewhere in the build is
-/// canonicalised, and on macOS a temp dir canonicalises `/var/...` to
-/// `/private/var/...`, so comparing it against an un-canonicalised `repo_root`
-/// answers "not contained" for a properly nested directory. Building the path
-/// from the canonical form instead would put the scratch outside Vite's `root`
-/// and reintroduce the `/@fs/` bug. Both halves stay lexical, in the same
-/// namespace as the `repo_root` the caller holds.
+/// Resolves lexically without canonicalising (no I/O) so the containment check
+/// stays in the same path namespace as `repo_root` (avoiding `/var` vs
+/// `/private/var` mismatches on macOS).
 pub fn scratch_dir_for(
     repo_root: &Path,
     install_cwd_rel: Option<&str>,
@@ -710,16 +655,9 @@ pub(super) fn normalise_join(base: &Path, rel: &str) -> PathBuf {
     out
 }
 
-/// Delete the repo-root scratch this slug used to build in, once its scratch
-/// has moved under `install.installCwd`.
-///
-/// Best-effort and deliberately timid. It only fires when the active scratch is
-/// genuinely nested, it reconstructs the legacy path from the active one rather
-/// than being told it, and it refuses to delete anything that doesn't carry
-/// `.toolchain-pkg-json.cache` — the marker only our own installer writes. A
-/// user directory that happens to collide with the name is left alone, and a
-/// failure is swallowed: a leftover scratch is untidy, a green build turned red
-/// by a cleanup is not.
+/// Best-effort cleanup of a legacy repo-root scratch once a slug builds under
+/// `install.installCwd`. Only deletes if the active scratch is nested and the
+/// legacy directory contains our `.toolchain-pkg-json.cache` marker.
 pub(super) fn remove_orphaned_root_scratch(repo_root: &Path, scratch: &Path) {
     let (Some(slug), Some(base)) = (
         scratch.file_name(),
@@ -728,7 +666,7 @@ pub(super) fn remove_orphaned_root_scratch(repo_root: &Path, scratch: &Path) {
         return;
     };
     // A scratch outside the repo (`statecraft publish --scratch-dir`) has no
-    // repo-root predecessor. Only the two named scratch bases ever did.
+    // repo-root predecessor.
     if base != LIVE_SCRATCH_DIR && base != CI_SCRATCH_DIR {
         return;
     }
@@ -755,21 +693,11 @@ pub(in crate::importer) fn ensure_local_scratch_dir(scratch: &Path) -> std::io::
     create_build_folder(scratch)
 }
 
-/// Create a folder that Statecraft builds in. When the folder is inside
-/// Statecraft's own `.statecraft-live-build` or `.statecraft-ci-build`
-/// folder, that folder gets a `.gitignore` holding `*` before anything is
-/// made in it, so the repo's `git status` never shows it. This covers a
-/// build's `<base>/<slug>/` folder and a dev server's
-/// `<base>/<slug>/serve/` folder. Every path that makes such a folder comes
-/// through here.
-///
-/// A build that finishes at the same moment removes the `.gitignore` and its
-/// folder when they hold nothing else (see [`remove_empty_scratch`]), so the
-/// `.gitignore` is checked again once `dir` exists. Git does not list empty
-/// folders, so the repo looks unchanged throughout.
-///
-/// A folder outside those, such as `--scratch-dir /tmp/out`, gets no
-/// `.gitignore`, and nothing is written into its parent.
+/// Create a build or dev-server folder. When `dir` sits inside
+/// `.statecraft-live-build` or `.statecraft-ci-build`, writes a `*` `.gitignore`
+/// in that base folder before and after creating `dir` (re-checking after avoids
+/// a race with a concurrent [`remove_empty_scratch`]). External scratch dirs
+/// (e.g. `--scratch-dir /tmp/out`) are left untouched.
 pub fn create_build_folder(dir: &Path) -> std::io::Result<()> {
     let base = dir.ancestors().take(3).find(|p| {
         p.file_name()

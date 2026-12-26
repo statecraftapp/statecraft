@@ -35,18 +35,10 @@ impl TailwindMode {
 
 
 
-/// Does any provided globals file already carry the Tailwind entry directive
-/// for `mode`? v3 keys on `@tailwind utilities` (base and components without
-/// utilities emit almost no useful CSS); v4 keys on `@import "tailwindcss"`
-/// (either quote style).
-///
-/// The motivating case: a monorepo component package (`@dub/ui`) whose
-/// `globalsCss` points at the package's token/theme CSS, while the `@import
-/// "tailwindcss";` (v4) lives in the app's globals
-/// (`apps/web/.../globals.css`). Without the directive Tailwind emits theme
-/// vars and zero utilities, so the bundle succeeds but every component renders
-/// unstyled. When this returns false the caller injects the directive
-/// defensively. Missing or unreadable files count as absent.
+/// Whether any globals file already contains the Tailwind entry directive
+/// (`@tailwind utilities` for v3, `@import "tailwindcss"` for v4).
+/// When false (e.g. monorepo package globals with tokens only), the caller
+/// injects the directive so utility classes are emitted.
 pub(super) fn globals_contain_tw_directives(globals_css: &[PathBuf], mode: TailwindMode) -> bool {
     for p in globals_css {
         let Ok(src) = fs::read_to_string(p) else {
@@ -72,18 +64,12 @@ pub(super) fn globals_contain_tw_directives(globals_css: &[PathBuf], mode: Tailw
 }
 
 
-/// PostCSS config combining Tailwind v3 (when active) with any CSS-in-JS
-/// engine PostCSS plugin contributions (e.g. Panda's `@pandacss/postcss`).
-/// Panda recommends running before Tailwind, so engine plugins are
-/// emitted first when both are present.
+/// Generate ESM `postcss.config.js` combining CSS-in-JS engine plugins (emitted
+/// first, as Panda recommends) and Tailwind v3 when active.
 ///
-/// Emits explicit `import` statements plus an array-shape plugins list of
-/// invoked factories (e.g. `pandacss()`). The object-shape form (`plugins:
-/// { '@pandacss/postcss': {} }`) does not work for Panda: postcss-load-config
-/// passes the module's default export through without invoking it, and
-/// PostCSS then rejects it with "[object Object] is not a PostCSS plugin".
-/// Calling the factory in user-space sidesteps that. The scratch
-/// package.json declares `"type": "module"`, so ESM `import` works.
+/// Uses explicit `import`s and an array of invoked plugin factories rather than
+/// object-shape config so postcss-load-config does not pass uninvoked default
+/// exports (e.g. `@pandacss/postcss`) directly to PostCSS.
 pub(super) fn synthesise_postcss_config_combined(
     repo_root: &Path,
     tailwind_config: Option<&Path>,
@@ -122,23 +108,11 @@ pub(super) fn synthesise_postcss_config_combined(
     out
 }
 
-/// Preflight: shell `npm view pkg@range version` for each devDep pin we're
-/// about to write into the scratch's `package.json`, and abort before
-/// `npm install` if any range matches zero published versions. Catches
-/// regressions like `@pigment-css/vite-plugin@^0.0.32` (caret-on-0.0.x
-/// requires an exact patch; that range matches no published version) at
-/// config-emission time rather than after a multi-minute install run.
-///
-/// Cold cost: ~100 ms per pin (one round-trip to the npm registry).
-/// Warm cost: ~free; npm caches the registry response. `npm` is already
-/// guaranteed on PATH at this point, since the daemon shells `npm install`
-/// two steps later. Sync `std::process::Command` because both call sites
-/// (`build_bundle`, `write_local_scratch_files`) sit in sync code and a
-/// sub-second registry round-trip is acceptable in those contexts.
+/// Preflight: run `npm view pkg@range version` for each scratch devDep pin
+/// before `npm install`, failing fast if any range matches zero published versions.
 pub(super) fn assert_devdep_ranges_resolvable<'a, I>(
     pins: I,
-    // `build.extraPackages` names. A pin in this set is the author's, so its
-    // remediation is their manifest rather than our source tree (issue #263).
+    // `build.extraPackages` names: remediation points at the user's manifest.
     extra_packages: &std::collections::BTreeMap<String, String>,
 ) -> Result<(), ImportError>
 where
@@ -186,15 +160,9 @@ where
 }
 
 
-/// The repo's own PostCSS config file, when it has one at the repo root in a
-/// form Node can import without a TypeScript loader.
-///
-/// Vite and Next.js read this file differently. Next.js accepts a plugins
-/// array of package names (`plugins: ["@tailwindcss/postcss"]`, the shape
-/// `create-next-app` writes) and `[name, options]` pairs. Vite reads it with
-/// postcss-load-config, which accepts only an object keyed by package name
-/// or an array of plugin functions, and fails the whole build on a string
-/// with "Invalid PostCSS Plugin found at: plugins[0]".
+/// Locate the repo's own JS/MJS/CJS PostCSS config at `repo_root`.
+/// Needed because Next.js accepts string plugin names in `plugins: [...]`,
+/// which Vite's `postcss-load-config` rejects.
 pub(super) fn find_repo_postcss_config(repo_root: &Path) -> Option<PathBuf> {
     ["postcss.config.mjs", "postcss.config.js", "postcss.config.cjs"]
         .iter()
@@ -202,20 +170,12 @@ pub(super) fn find_repo_postcss_config(repo_root: &Path) -> Option<PathBuf> {
         .find(|p| p.is_file())
 }
 
-/// A scratch `postcss.config.js` that loads the repo's own PostCSS config and
-/// hands Vite a plugins array it accepts.
+/// Generate a scratch `postcss.config.js` that loads `repo_config`, resolves
+/// plugins relative to the repo config's directory, normalises string/tuple/object
+/// plugin entries into instances, and passes function exports through unchanged.
 ///
-/// Every plugin is resolved from the repo config's own directory, so a
-/// scratch outside the repo's `node_modules` tree still finds it. Package
-/// names, `[name, options]` pairs and the object form all become plugin
-/// instances. An option of `false` disables a plugin, as it does in both
-/// Next.js and postcss-load-config. A config that exports a function is
-/// passed through unchanged, because only the repo knows what it returns.
-///
-/// In Tailwind v4 mode the scratch build already runs `@tailwindcss/vite`,
-/// so the repo's own Tailwind PostCSS plugin is left out. Running both would
-/// compile Tailwind twice, and only the Vite plugin's run carries the
-/// utility safelist.
+/// In Tailwind v4 mode, strips `@tailwindcss/postcss`/`tailwindcss` because
+/// `@tailwindcss/vite` already compiles Tailwind with the utility safelist.
 pub(super) fn synthesise_repo_postcss_wrapper(repo_config: &Path, tailwind_mode: TailwindMode) -> String {
     let path = repo_config.to_string_lossy().replace('\\', "/");
     let skipped: &[&str] = if matches!(tailwind_mode, TailwindMode::V4) {
@@ -284,26 +244,14 @@ pub(super) fn postcss_plugin_ident(pkg: &str) -> String {
     ident
 }
 
-/// Filename of the wrapper Tailwind config the bundler writes alongside
-/// `postcss.config.js` when the manifest's `tailwind.build.content` array is
-/// non-empty. Wraps the user's config as a preset + adds the
-/// agent-supplied content globs. PostCSS then points at this wrapper
-/// instead of the user's config directly. Only emitted in V3 mode;
-/// V4 uses a Vite plugin (separate code path).
+/// Wrapper Tailwind v3 config written alongside `postcss.config.js` when
+/// `tailwind.build.content` is non-empty.
 pub(super) const TAILWIND_V3_WRAPPER_FILENAME: &str = "_statecraft_tailwind.config.ts";
 
-/// Body of the wrapper tailwind config. Uses the user's config as a
-/// preset (Tailwind merges presets recursively) and supplements
-/// `content:` with the agent-supplied absolute globs. The user's own
-/// `content:` array still applies, because preset content stacks with
-/// config content per Tailwind's merge semantics. Monorepo shared-preset
-/// configs that resolve to empty directories therefore lose nothing, and
-/// the agent's paths catch the real source tree on top.
-///
-/// Written as TypeScript so Tailwind v3.4+'s built-in jiti loader
-/// handles the `.ts` user-config `import` automatically. PostCSS itself
-/// doesn't transpile TS, only Tailwind's own config loader does, so
-/// we keep this file in the loader's hands.
+/// Generate a Tailwind v3 wrapper config that includes `user_tailwind_config`
+/// as a preset (preserving its `content:` via preset merging) and appends
+/// `content_globs` plus the canvas utility safelist. Written as `.ts` so
+/// Tailwind v3.4+'s built-in jiti loader handles TS user configs.
 pub(super) fn synthesise_tailwind_v3_wrapper_config(
     user_tailwind_config: &Path,
     content_globs: &[String],
@@ -362,13 +310,8 @@ pub(super) fn write_tailwind_v3_wrapper(
 }
 
 
-/// Detect Tailwind's preflight reset in built CSS output, the canonical
-/// "Tailwind actually ran" signal. The base layer always emits the
-/// universal `box-sizing: border-box` reset whenever the framework
-/// processed the entry (even on a zero-match content scan), so its
-/// presence rules out the "Tailwind never ran" failure regardless of
-/// any leftover duplicate `@tailwind` directives the inlined globals
-/// contributed. v3 and v4 preflight both carry this rule.
+/// Detect Tailwind's preflight reset (`box-sizing: border-box`) in built CSS
+/// (v3 and v4), confirming Tailwind processed the entry.
 pub(super) fn css_has_tailwind_preflight(css: &[u8]) -> bool {
     let text = match std::str::from_utf8(css) {
         Ok(t) => t,
@@ -378,17 +321,9 @@ pub(super) fn css_has_tailwind_preflight(css: &[u8]) -> bool {
     text.contains("box-sizing:border-box") || text.contains("box-sizing: border-box")
 }
 
-/// Detect the unexpanded Tailwind entry directive surviving in built
-/// CSS output. On its own this does not prove Tailwind failed: in v3 the
-/// bundler injects `@tailwind base/components/utilities` and inlines the
-/// user's `globalsCss`, which often carries the same directives, so a
-/// successful build expands one copy and the duplicate passes through
-/// verbatim. The guard therefore pairs this with
-/// [`css_has_tailwind_preflight`]:
-/// a surviving directive plus no preflight means PostCSS (v3) / the
-/// `@tailwindcss/vite` plugin (v4) never processed the entry at all, so
-/// only the inlined plain CSS survived. See the guard in
-/// `process_local_inputs`.
+/// Detect an unexpanded Tailwind entry directive in built CSS. Paired with
+/// [`css_has_tailwind_preflight`] because duplicate `@tailwind` rules from
+/// inlined v3 globals can survive a valid build.
 pub(super) fn css_has_unprocessed_tailwind_directive(css: &[u8], mode: TailwindMode) -> bool {
     let text = match std::str::from_utf8(css) {
         Ok(t) => t,
@@ -409,27 +344,14 @@ pub(super) fn css_has_unprocessed_tailwind_directive(css: &[u8], mode: TailwindM
     }
 }
 
-/// Tailwind input-only at-rules that a successful Tailwind run always
-/// expands away. If any survive in the built CSS, Tailwind never ran on
-/// that source. Unlike [`css_has_unprocessed_tailwind_directive`] (which
-/// is entry-directive-only and paired with a preflight check to tolerate
-/// duplicate `@tailwind`s from inlined globals), these never appear in
-/// valid expanded output, so they're an unambiguous "directives shipped
-/// raw" signal. The unconditional post-build guard uses them to catch
-/// the #179 C1 case: a repo with no `tailwind:` block ships
-/// `@theme`/`@utility`/`@apply`/… verbatim and renders silently unstyled.
+/// Tailwind input-only at-rules that never appear in valid expanded CSS.
+/// Used by the unconditional post-build guard to catch repos with no
+/// `tailwind:` block shipping raw Tailwind directives.
 pub(super) const TAILWIND_INPUT_DIRECTIVES: &[&str] =
     &["@tailwind", "@apply", "@theme", "@utility", "@custom-variant"];
 
-/// Colour token names declared by the design system's own theme, used to
-/// safelist `text-*` / `bg-*` / `border-*` for the DS's semantic palette.
-///
-/// Best-effort by design: a globals.css that `@import`s its theme from another
-/// file yields nothing here, and that's an acceptable partial result: the
-/// built-in palette in the surface still applies, and the repo scan still
-/// catches whatever the DS's own components use. Reading the file is allowed
-/// to fail silently for the same reason; a missing colour costs one utility,
-/// not the build.
+/// Best-effort harvest of theme colour token names from `globals_css` for
+/// safelisting semantic palette utilities. Unreadable files are ignored.
 pub(super) fn harvest_theme_colors(globals_css: &[PathBuf]) -> Vec<String> {
     let mut all: Vec<String> = Vec::new();
     for path in globals_css {
@@ -452,17 +374,9 @@ pub(super) fn synthesise_index_css_inner(
     let mut out = String::new();
     match tailwind_mode {
         TailwindMode::V4 => {
-            // If none of the provided globals carry the v4 entry directive,
-            // inject it first (before the user globals) so utilities actually
-            // generate. In a monorepo the `@import "tailwindcss";` lives in
-            // the app's globals, not in the component package, so a DS
-            // import pointing globalsCss at the package's token/theme CSS
-            // would otherwise emit theme vars and zero utilities. Injecting
-            // first lets any user `@theme` / `@layer` in the globals extend
-            // the framework layers rather than be shadowed. Skipped when the
-            // directive is already present (a real app globals.css) to avoid
-            // a redundant double import. Mirrors the v3 branch's defensive
-            // directive emission below.
+            // Inject `@import "tailwindcss";` first if no globals file has it
+            // (e.g. monorepo package globals with tokens only) so utilities
+            // generate and user `@theme`/`@layer` blocks extend them.
             if !globals_contain_tw_directives(globals_css, TailwindMode::V4) {
                 out.push_str("@import \"tailwindcss\";\n");
             }
@@ -502,17 +416,9 @@ pub(super) fn synthesise_index_css_inner(
             ));
         }
         TailwindMode::V3 => {
-            // v3: the user's globals.css usually starts with `@tailwind base`
-            // already, but a bare-primitives repo might not. Emit them
-            // defensively: duplicate directives are harmless.
-            //
-            // The globals are inlined rather than `@import`ed the way v4 does
-            // it, because these three directives have to come first and CSS
-            // requires `@import` to precede every other rule. Inlining moves
-            // the bytes to the scratch, so every relative reference inside them
-            // is re-rooted by `rebase_css_relative_urls` — see issue #296,
-            // where an unrebased `@import './fonts/Inter/inter.css'` was
-            // silently dropped and the build stayed green.
+            // Emit `@tailwind` directives defensively, then inline globals (cannot
+            // `@import` after `@tailwind` in CSS), rebasing relative URLs from the
+            // original file location into the scratch directory.
             out.push_str("@tailwind base;\n");
             out.push_str("@tailwind components;\n");
             out.push_str("@tailwind utilities;\n\n");
@@ -543,36 +449,11 @@ pub(super) fn synthesise_index_css_inner(
     out
 }
 
-/// Render the engineer's `--define` entries as the indented body of a
-/// Vite `define:` block. Each line:
+/// Render `--define` entries as the indented body of a Vite `define:` block.
 ///
-/// ```text
-///       "BUILD_CONFIG": "{\"branch\":\"main\",\"sha\":\"abc\"}",
-/// ```
-///
-/// A Vite define value is a string of JS source rather than a value. Vite hands
-/// it to esbuild, which splices the characters in at each use site, so the
-/// manifest's `value:` text needs one more layer of quoting than it looks like
-/// it needs. That is why the value is JS-quoted here rather than pasted in raw:
-///
-/// | manifest `value:` | emitted            | reaches esbuild as |
-/// |-------------------|--------------------|--------------------|
-/// | `"1.0.0"`         | `"\"1.0.0\""`      | `"1.0.0"`          |
-/// | `true`            | `"true"`           | `true`             |
-/// | `globalThis.foo`  | `"globalThis.foo"` | `globalThis.foo`   |
-///
-/// Pasting raw was the previous behaviour and it broke two cases. A string
-/// define emitted as `"1.0.0"` is a JS string whose content is `1.0.0`, so
-/// esbuild sees a bare version number and dies with `Invalid define value (must
-/// be an entity name or JS literal)`, minutes into the build, naming a file in
-/// `node_modules` rather than the manifest. An entity-name define emitted as
-/// `globalThis.foo` is a JS expression, evaluated in the config module's own
-/// scope at config-load time, which does not substitute that name at the use
-/// site. Only the bare literals (`true`, `42`, an object) survived, because
-/// Vite `JSON.stringify`s a non-string define back into source.
-///
-/// Returns an empty string when there are no user defines, so the
-/// surrounding `define:` block stays minimal for the common case.
+/// Vite passes define values to esbuild as raw JS source strings, so each
+/// manifest value is JS-quoted here (e.g. `"1.0.0"` -> `"\"1.0.0\""`,
+/// `globalThis.foo` -> `"globalThis.foo"`). Returns empty when `defines` is empty.
 pub(super) fn render_user_defines(defines: &[(String, String)]) -> String {
     if defines.is_empty() {
         return String::new();
@@ -619,10 +500,8 @@ pub(super) async fn run_vite_build(
     // Needed only so a missing-export report can name an inline shim by the
     // alias the author wrote (`#imports`) rather than by our scratch filename.
     aliases: &[BundleAlias],
-    // `build.extraPackages` names. Threaded for the same reason `aliases` is:
-    // so an unresolved-import report can tell "the repo is missing this" from
-    // "you declared it, the scratch has it, and it still didn't resolve"
-    // (issue #263).
+    // `build.extraPackages` names so error classification distinguishes missing
+    // repo deps from scratch-installed extra packages.
     extra_packages: &std::collections::BTreeSet<String>,
     // `LiveBundleSpec::sourcemap`. Passed to the generated config through the
     // environment rather than baked into its text, so the config bytes stay
@@ -657,22 +536,11 @@ pub(super) async fn run_vite_build(
     if sourcemap {
         cmd.env("STATECRAFT_EMIT_SOURCEMAP", "1");
     }
-    // Wire `Module.globalPaths` to include pnpm's hoisted-transitives layer at
-    // `<install_cwd>/node_modules/.pnpm/node_modules`. Any build-time tool that
-    // uses `require()` anchored at a demo-source path needs this: the eval
-    // fallback chain walks up from the source file's location and then consults
-    // `Module.globalPaths` for unresolved bare specifiers. Standalone pnpm
-    // builds get it for free, because Node's entry-script walk-up adds the
-    // demo's `.pnpm/node_modules` to `globalPaths` automatically when the entry
-    // script (`<demo>/node_modules/.bin/vite`) lives under that tree.
-    // Statecraft runs the scratch's vite, so the entry script's walk-up points
-    // at the scratch's node_modules and the demo's hoist layer is invisible.
-    // Without this, macaron's vanilla-extract eval fails to resolve
-    // `@vanilla-extract/css/adapter` from
-    // `<demo>/src/components/extracted_*.css.ts` (surfaced 2026-05 by
-    // demo-stripe-macaron). For npm-style installs the path doesn't exist and
-    // Node ignores it. NODE_PATH supports multiple entries separated by `:`
-    // (Unix) or `;` (Windows).
+    // Add pnpm's hoisted transitives (`<install_cwd>/node_modules/.pnpm/node_modules`)
+    // to `NODE_PATH`. Standalone pnpm builds get this via Node's entry-script
+    // walk-up from `<repo>/node_modules/.bin/vite`, whereas running the scratch's
+    // Vite skips the repo's hoist layer (needed by eval-based plugins like
+    // Macaron/vanilla-extract). Harmlessly ignored on npm installs.
     let pnpm_hoist = install_cwd.join("node_modules/.pnpm/node_modules");
     if let Some(existing) = std::env::var_os("NODE_PATH") {
         let mut combined = std::ffi::OsString::from(pnpm_hoist);
@@ -685,14 +553,8 @@ pub(super) async fn run_vite_build(
     } else {
         cmd.env("NODE_PATH", pnpm_hoist);
     }
-    // Wall-clock cap on the vite build. Round-3 excalidraw trial saw a
-    // vite child silently OOM on a 27 MB bundle transformation; the
-    // parent's `wait_with_output` then waited forever on the dead
-    // child's pipe and the daemon's "Building (build · 0s)" marker
-    // never advanced. 10 min is generous enough for any realistic
-    // first-time bundle (Excalidraw published in 7s, even huge
-    // monorepos finish in a couple of minutes); a hang past that is
-    // almost certainly a dead child rather than a slow one.
+    // Wall-clock cap on the vite build (prevents hanging indefinitely if a child
+    // OOMs mid-bundle and leaves its pipe open).
     const VITE_BUILD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10 * 60);
     let output = crate::process_registry::output_grouped_with_timeout(
         cmd,
@@ -751,17 +613,8 @@ pub(super) async fn run_vite_build(
         let classified = build_errors::missing_exports(&log, aliases, scratch)
             .or_else(|| build_errors::classify(&log, workspace.as_ref(), extra_packages))
             .unwrap_or_else(|| {
-            // Fallback: surface the actual error inline so `_status.md` is
-            // self-sufficient. Without this, agents see `Vite exited with
-            // status Some(1)` and have to open the log file at `log_path`
-            // themselves, which breaks the contract that `_status.md` says what
-            // failed.
-            //
-            // No pattern matched, so this excerpt is the whole message the
-            // agent gets, and the 25-line/2KB cap that suits a classified error
-            // is too small. Widen it, and when the excerpt finder matched
-            // nothing at all (the bare `Vite exited with status Some(1)` case),
-            // fall back to the raw tail.
+            // Fallback: surface a wider excerpt (or raw tail) inline so `_status.md`
+            // is self-sufficient when no classifier pattern matched.
             let excerpt = {
                 let e = extract_error_excerpt_capped(&log, 60, 8192);
                 if e.is_empty() {
@@ -795,10 +648,8 @@ pub(super) async fn run_vite_build(
         });
     }
 
-    // The build succeeded, which is when an ambiguous star re-export does its
-    // damage: the name is gone from the bundle and nothing else will mention it
-    // (issue #261). Everything above this line runs only on failure, so this is
-    // the one place a green-build rollup warning reaches the author.
+    // Surface Rollup namespace-conflict warnings on green builds (otherwise
+    // an ambiguous star re-export silently drops the symbol).
     Ok(build_errors::namespace_conflict_warning(&log)
         .into_iter()
         .collect())
@@ -1039,24 +890,11 @@ pub(super) async fn build_legacy_bundle(
         )
     })?;
 
-    // Install path. Three modes, in priority order:
-    //   1. `skip_install` set → don't install, trust the user's existing
-    //      node_modules. (Common when the engineer runs install via their
-    //      monorepo's `pnpm dev` script and just wants Statecraft to
-    //      bundle the result.)
-    //   2. `install_command` set → shell out to it verbatim from the
-    //      install cwd. Suppresses the declared PM completely.
-    //   3. Default → run the declared package manager's install at
-    //      `install_cwd`. See `declared_package_manager`.
-    // When `--workspace-build-cmd` is set, the user is opting into a
-    // monorepo flow whose subpackage state we can't trust by inspecting
-    // workspace-root `node_modules` alone (round-3 supabase/langfuse/
-    // plane/dify all hit "tsc/next/react-router not found" mid-workspace-
-    // build because subpackage node_modules were stale or never populated).
-    // Force a fresh install in that path. Skipped when the user explicitly
-    // set `--skip-install` (they're managing node_modules themselves) or
-    // when they passed a verbatim `--install-command` (which is its own
-    // owner of install behaviour).
+    // Install priority: (1) `skip_install` trusts existing node_modules;
+    // (2) `install_command` runs verbatim from `install_cwd`; (3) default runs
+    // the declared package manager at `install_cwd`. When `--workspace-build-cmd`
+    // is set without `--skip-install`/`--install-command`, force a fresh install
+    // because workspace-root `node_modules` doesn't guarantee subpackage bins exist.
     let mut install_warnings =
         install_phase(&spec, &install_cwd, run_install_scripts, registry).await?;
 
@@ -1170,28 +1008,11 @@ pub(super) async fn build_legacy_bundle(
         _ => None,
     };
 
-    // When Tailwind mode is active, a build that contributes no real CSS means
-    // the framework never ran over the sources, and shipping it gives a
-    // tokens-only, unstyled bundle. Two shapes are caught:
-    //
-    //   1. Empty CSS output. We inject the entry directives (`@tailwind
-    //      base` for v3, `@import "tailwindcss"` for v4), so even a
-    //      zero-match content scan still emits the preflight reset. A
-    //      truly empty result means Tailwind didn't run at all.
-    //
-    //   2. Non-empty CSS that still carries the literal, unexpanded
-    //      entry directive. A processed build never leaves those in the
-    //      output; their presence means PostCSS (v3) / the Vite plugin
-    //      (v4) never processed the entry, so all that survived is the
-    //      plain CSS the globals inlined. The dub import hit exactly this:
-    //      Vite resolved its postcss config from `root` (the repo root)
-    //      and never found the scratch's `postcss.config.js`, so only
-    //      `themes.css`'s ~1.3 KB of token variables shipped, padding the byte
-    //      count just above zero and slipping past shape (1). Byte count is
-    //      the wrong signal; the surviving directive identifies it instead.
-    //
-    // This is the "validates and builds but renders unstyled" class that
-    // DS-import is meant to catch in-loop.
+    // Fail fast when Tailwind mode is active but Tailwind didn't actually run:
+    // 1. Empty CSS (we inject entry directives, so even zero matches emit preflight).
+    // 2. Non-empty CSS with no preflight and a surviving raw entry directive
+    //    (e.g. only inlined plain token CSS survived because PostCSS/Vite missed
+    //    the scratch config).
     if matches!(tailwind_mode, TailwindMode::V3 | TailwindMode::V4) {
         let mode_label = match tailwind_mode {
             TailwindMode::V3 => "v3",
@@ -1245,12 +1066,8 @@ pub(super) async fn build_legacy_bundle(
         }
     }
 
-    // #179 C1: unconditional guard against shipping raw Tailwind directives.
-    // The block above tolerates a duplicate entry directive on an otherwise-good
-    // configured build; this catches the cases it can't: a repo with no
-    // `tailwind:` block at all (so the block above never runs) that ships
-    // `@theme`/`@utility`/`@apply`/`@tailwind` verbatim. CSS bytes are non-zero,
-    // so the "0 KB" check never fires, yet every utility class is missing.
+    // Unconditional guard against raw Tailwind directives (e.g. `@theme`, `@apply`,
+    // `@utility`) surviving in built CSS when no `tailwind:` block is configured.
     if let Some(css) = css_bytes.as_deref() {
         let survived = scan_unprocessed_tailwind_directives(css);
         let relevant: Vec<&str> = if matches!(tailwind_mode, TailwindMode::None) {
@@ -1297,26 +1114,10 @@ pub(super) async fn build_legacy_bundle(
         }
     }
 
-    // #179 C2, rewritten for #275: does the bundle we just built actually
-    // evaluate?
-    //
-    // `BUILD_TIME_SENTINEL_GLOBALS` stood here before: a lexical scan for
-    // eight hardcoded names over the entry file's bytes. Its own comment said
-    // a hardcoded list was the wrong shape and that the complete answer
-    // needed a parser we already had, one that ran only under the DS-import
-    // agent. `__VUETIFY_VERSION__` was not one of the eight, so Vuetify built
-    // green, published, reported OK, and every frame on the canvas was blank.
-    //
-    // That parser now runs here, from the same TypeScript the agent calls
-    // (`services/journey-worker/src/dsImport/freeIdentifiers.ts`, embedded via
-    // `npm run build:bundle-load-check`), so the two paths give the same
-    // answer. Running a parser rather than a byte scan buys two things: it
-    // survives minified single-line files and `/*#__PURE__*/` annotations
-    // (494 in one real bundle), and it walks the chunk graph, so a code-split
-    // design system is covered. The scan it replaces only ever saw `js_bytes`.
-    //
-    // `dist/` is fully on disk here. `collect_bundle_assets` below has not run
-    // yet, but the Vite build wrote the tree before it returned.
+    // Verify the built bundle evaluates cleanly via the embedded parser shared
+    // with `services/journey-worker/src/dsImport/freeIdentifiers.ts` (built via
+    // `npm run build:bundle-load-check`). Walks the full `dist/` chunk graph
+    // already on disk and handles minified/annotated output.
     let define_keys: Vec<String> = spec.defines.iter().map(|(k, _)| k.clone()).collect();
     let load_check_entry = spec.scratch.join("dist/bundle.js");
     let load_check_warnings = match crate::bundle_load_check::check_bundle(
@@ -1329,12 +1130,7 @@ pub(super) async fn build_legacy_bundle(
     .await
     {
         crate::bundle_load_check::Outcome::Ok(report) => {
-            // One line per build, at INFO. In #273 both scheduling paths for
-            // the build loop logged at `debug!` and the daemon log carries no
-            // DEBUG, which is why 9,738 builds in 8.5 hours appeared to have no
-            // cause. A check that refuses builds has to record what it saw
-            // every time, or an intermittent verdict cannot be diagnosed from a
-            // user's log.
+            // Log one summary line per build at INFO so load-check verdicts are visible in daemon logs.
             tracing::info!(
                 "[bundle-load-check] {} chunks={} defines={} fatal={} warn={} other={} missing={}{}",
                 load_check_entry.display(),
@@ -1358,79 +1154,34 @@ pub(super) async fn build_legacy_bundle(
             );
             crate::bundle_load_check::classify(&report, &build_log).map_err(|e| *e)?
         }
-        // A check that cannot run must never fail a build that otherwise
-        // succeeded, but it must not be silent either: an unreported no-op is
-        // what #275 cost.
+        // Infra errors never fail an otherwise successful build, but emit a warning.
         crate::bundle_load_check::Outcome::InfraError { reason } => {
             vec![crate::bundle_load_check::scan_unavailable_warning(&reason)]
         }
     };
 
-    // #256: three measurements on the artifact we just produced, none of which
-    // can fail a build.
-    //
-    // The four checks above this point all hard-fail and were written against a
-    // build that broke. These cover a different case: the build worked exactly
-    // as configured and the configuration was wrong. They warn and the bundle
-    // ships.
-    //
-    // All three read only the bytes in hand. Nothing here knows what a utility
-    // class means, which library emitted it, or what a token should resolve to.
-    // There is deliberately no table of "real" class names or "expected"
-    // tokens, because one would be wrong for the first design system that
-    // customises its theme (`ARCHITECTURE.md`).
+    // Non-fatal post-build artifact warnings (CSS, skipped public/, external
+    // default imports, Rollup dropped names, ignored install registries).
     let mut warnings = scan_css_warnings(
         &js_bytes,
         css_bytes.as_deref(),
         spec.runtime_style_cache || spec.css_engine.map(|e| e.runtime).unwrap_or(false),
     );
 
-    // #259, same rule as the three above: report when the build ignored
-    // something. We now set `build.copyPublicDir: false`, which is correct (those files
-    // were never addressable from a frame), but a repo that keeps its images
-    // in `public/` deserves to be told they are not in the bundle rather than
-    // to find out from a broken `<img>`.
     if let Some(w) = scan_skipped_public_dir(spec.repo_root) {
         warnings.push(w);
     }
 
-    // #262. The bundle cannot load, and until now only the browser console
-    // reported it. `esmExternals: true` stops the bundler making one of
-    // these; this catches the repo's own source writing one by hand.
-    //
-    // Reads `js_bytes` only. Measured: 0 of the 62 bundles on disk emit an
-    // `assets/` tree, because that needs a lazy `import()` or a Web Worker and
-    // none of them has one. If that changes, union the specifier sets over
-    // `assets` after `collect_bundle_assets` rather than guessing now.
+    // Catches hand-written default imports of external peers that have no default export.
     if let Some(w) = scan_external_default_imports(&js_bytes, spec.user_peers) {
         warnings.push(w);
     }
 
-    // #275. The parser-based check above already covers this case (`default` is
-    // a name the pinned module either exports or does not) and covers it across
-    // every chunk, where the byte scan sees only the entry's first 64 kB. The
-    // byte scan stays: it is cheap, independently calibrated, and keyed off
-    // `EXTERNALS_WITHOUT_DEFAULT_EXPORT`, which `check-peer-parity.ts` verifies
-    // against the live pins in both directions. Two checks for one failure is
-    // not the drift #275 was about, which was two different answers on two
-    // different paths. Folding them into one is a follow-up.
     warnings.extend(load_check_warnings);
-
-    // #261. Rollup reports that it dropped a name and nothing else listens.
-    // Collected inside `run_vite_build`, which is where the log is.
     warnings.extend(build_warnings);
-
-    // #278 follow-up. An `install.registry` entry the chosen package manager
-    // was never given. Collected at the install branch above, where the
-    // manager is known.
     warnings.extend(install_warnings);
 
-    // Collect the full dist/ tree. For a single-file build this is just
-    // bundle.js (+ bundle.css); for a code-split build (lazy import / Web
-    // Worker) it also includes the worker chunk and every assets/ chunk.
-    // The entry + css are re-read here so `assets` is the complete set the
-    // multi-asset upload path iterates; `js_bytes`/`css_bytes` above stay the
-    // authoritative copies for the single-file path and the scans.
+    // Collect the full dist/ tree for multi-asset upload (entry + CSS + lazy/worker chunks).
     let dist_dir = spec.scratch.join("dist");
     let mut assets: Vec<BundleAsset> = Vec::new();
     collect_bundle_assets(&dist_dir, &dist_dir, &mut assets).map_err(|e| ImportError {
@@ -1456,14 +1207,7 @@ pub(super) async fn build_legacy_bundle(
     })
 }
 
-/// Conventional paths the CLI / tray surface as hint text when asking
-/// the user where their Tailwind globals CSS lives. The list never feeds
-/// a default — `probe_local_tailwind` (the old silent-decision form)
-/// was deleted, and even seeding the prompt's default with a scanned hit
-/// turned out to bite (users Enter through and ship the auto-picked path
-/// even when it's wrong for a monorepo subpackage). The list survives
-/// only so the prompt can print "Conventional locations checked: …" as
-/// orientation.
+/// Conventional globals CSS paths shown as CLI hint text only (never auto-selected).
 pub const TAILWIND_GLOBALS_CSS_CONVENTIONS: &[&str] = &[
     "src/index.css",
     "src/styles/globals.css",
@@ -1472,9 +1216,7 @@ pub const TAILWIND_GLOBALS_CSS_CONVENTIONS: &[&str] = &[
     "styles/globals.css",
 ];
 
-/// Conventional paths the CLI / tray surface as hint text for the
-/// `tailwind.config.*` location. Same hint-only semantics as
-/// [`TAILWIND_GLOBALS_CSS_CONVENTIONS`].
+/// Conventional `tailwind.config.*` paths shown as CLI hint text only.
 pub const TAILWIND_CONFIG_CONVENTIONS: &[&str] = &[
     "tailwind.config.js",
     "tailwind.config.ts",
@@ -1484,11 +1226,7 @@ pub const TAILWIND_CONFIG_CONVENTIONS: &[&str] = &[
     "tailwind.config.cts",
 ];
 
-/// Collect every conventional globals-CSS path that exists on disk
-/// inside `repo_root`. Used by the CLI to compose a hint line above the
-/// prompt — e.g. "Conventional globals locations found: src/index.css,
-/// app/globals.css". The empty case is the caller's signal to print the
-/// full conventional list as "checked but not found" orientation.
+/// Collect existing conventional globals-CSS paths inside `repo_root` for CLI hints.
 pub fn existing_tailwind_globals(repo_root: &Path) -> Vec<&'static str> {
     TAILWIND_GLOBALS_CSS_CONVENTIONS
         .iter()
@@ -1497,9 +1235,7 @@ pub fn existing_tailwind_globals(repo_root: &Path) -> Vec<&'static str> {
         .collect()
 }
 
-/// Collect every conventional tailwind.config.* path that exists on
-/// disk inside `repo_root`. Hint-text-only — see
-/// [`existing_tailwind_globals`].
+/// Collect existing conventional `tailwind.config.*` paths inside `repo_root` for CLI hints.
 pub fn existing_tailwind_config(repo_root: &Path) -> Vec<&'static str> {
     TAILWIND_CONFIG_CONVENTIONS
         .iter()
@@ -1540,22 +1276,10 @@ pub(super) fn write_local_scratch_files(
     plugins_source: Option<&str>,
     extra_packages: &std::collections::BTreeMap<String, String>,
 ) -> Result<(), ImportError> {
-    // Extra Vite plugins. Two mutually-exclusive routes to one import
-    // specifier, mirroring `frame` / `frameSource` (the manifest loader
-    // rejects both at once).
-    //
-    // The inline form is written to its own scratch module. Its bare imports
-    // (`unplugin-auto-import/vite`) resolve by walking up from the scratch dir,
-    // which sits inside the repo, so they find the version the repo's own
-    // config was written against, with no pinning or guessing. A missing
-    // package fails the build and names it. A subdirectory app resolves too:
-    // the scratch nests under `install.installCwd` (see `scratch_dir_for`), so
-    // the walk hits `<installCwd>/node_modules` on its first hop and the repo
-    // root after it.
-    // Inline alias shims. Swept before writing so a removed or reordered alias
-    // cannot leave a stale file behind. The scratch must describe the current
-    // config exactly, which is what `verify_scratch_snapshot_or_rewrite` also
-    // protects.
+    // Sweep stale inline alias shims before writing the current set so removed
+    // or reordered aliases don't linger in the scratch. Inline `pluginsSource`
+    // below is also written to the scratch (nested under `install.installCwd`)
+    // so bare imports walk `<installCwd>/node_modules` then repo root.
     if let Ok(entries) = fs::read_dir(scratch) {
         for entry in entries.flatten() {
             let name = entry.file_name();
@@ -1614,15 +1338,8 @@ pub(super) fn write_local_scratch_files(
             }
         })
     };
-    // True when UnoCSS is plausibly in the build, either from our own
-    // `unocss.build:` block or from an author-written plugin call in
-    // `build.pluginsSource:`. Both routes need the same two things from us.
-    // Until 2026-09-04 the safelist below was gated on this while
-    // `virtual:uno.css` was gated on the block alone, so a `pluginsSource`
-    // build ran the plugin, scanned the safelist and generated the CSS but
-    // imported none of it: the bundle shipped with every utility missing
-    // and no error anywhere. Measured on `elk-zone/elk`: 170 B against
-    // 146,408 B for the same config.
+    // Active when UnoCSS is configured via `unocss.build:` or imported in
+    // `build.pluginsSource:`; both routes need `virtual:uno.css` and the safelist.
     let unocss_active = unocss_build.is_some()
         || plugins_source.is_some_and(|src| plugins_source_imports_unocss(src));
     let entry_imports = compute_entry_imports(
@@ -1683,25 +1400,10 @@ pub(super) fn write_local_scratch_files(
     )
     .map_err(|e| ImportError::plain("Couldn't write process-shim.js", e.to_string()))?;
 
-    // Vite stays on the same major. The plugin chain swaps based on
-    // framework: React uses `@vitejs/plugin-react`; Vue uses
-    // `@vitejs/plugin-vue` + `@vue/compiler-sfc` (the SFC compiler is a
-    // peer of plugin-vue). The Tailwind v4 plugin stays the same either
-    // way, since Tailwind is CSS-side and framework-agnostic.
-    //
-    // sass-embedded is bundled unconditionally for both frameworks: SCSS
-    // sources are common in Vue (`<style lang="scss">`) and React
-    // (component-scoped `.scss` files in payload, focalboard, etc.), and
-    // Vite errors out with a confusing "sass-embedded not found" message
-    // when missing. It costs about 1 MB to install (cached after the first
-    // build), and omitting it fails every SCSS-using project on its first
-    // build, which costs far more. Round-2 onboarding hit this on
-    // payload-ui and focalboard despite round-1 already fixing Vue.
-    // Build the devDeps map programmatically so optional pieces
-    // (Tailwind v4 plugin, CSS-in-JS engine packages) compose cleanly.
-    // BTreeMap keeps the resulting JSON keys sorted for stable
-    // toolchain-marker hashing: any new addition (e.g. CSS engine flip)
-    // changes the bytes and triggers the marker-mismatch reinstall.
+    // Build scratch devDeps in a BTreeMap so JSON keys stay sorted for stable
+    // toolchain-marker hashing. `sass-embedded` is included unconditionally for
+    // both React and Vue so `.scss` / `<style lang="scss">` sources don't fail
+    // on missing Sass.
     let mut dev_deps: std::collections::BTreeMap<&str, &str> =
         std::collections::BTreeMap::new();
     // Vite 7, not 5 and not 8. Hook filters (the `transform: { filter, handler }`
@@ -1724,30 +1426,13 @@ pub(super) fn write_local_scratch_files(
         Framework::Vue => {
             // 6.x peers `^5 || ^6 || ^7 || ^8`; 5.x is Vite 5 only.
             dev_deps.insert("@vitejs/plugin-vue", "^6.0.0");
-            // Vue TSX/JSX components. `@vitejs/plugin-vue` compiles SFCs and
-            // nothing else, so a design system whose components are authored as
-            // `defineComponent` plus a JSX `render()` (Ant Design Vue's own
-            // source shape) got esbuild's React JSX factory and failed to
-            // build, with no useful cue.
-            //
-            // Added unconditionally rather than left to
-            // `build.pluginsSource`: deciding whether the module graph contains
-            // a `.tsx` requires the build that has not run yet, and the agent
-            // reaches for `pluginsSource` only when it sees a free identifier,
-            // while this failure is a build error. The plugin's transform
-            // filters `/\.[jt]sx$/`, so it is inert for a repo with no JSX.
-            //
-            // 5.x is current; there is no 6.x. Its peer range is
-            // `^5 || ^6 || ^7 || ^8`, so the current major already covers Vite
-            // 7 and the version does not track `@vitejs/plugin-vue`'s.
+            // Added unconditionally for Vue TSX/JSX components (`defineComponent`
+            // + JSX `render()`, which `@vitejs/plugin-vue` does not handle).
+            // Filters `/\.[jt]sx$/` so it is inert when no JSX is present;
+            // 5.x peers `^5 || ^6 || ^7 || ^8` (covers Vite 7).
             dev_deps.insert("@vitejs/plugin-vue-jsx", "^5.1.6");
-            // Exact pin (a bare version is exact in npm semver), not `^3.5.0`.
-            // The SFC compiler family (`@vue/compiler-core/-dom/-ssr`) releases
-            // in lockstep with `vue` at the same version, and `compiler-sfc`
-            // declares exact deps on its siblings, so an exact pin to the
-            // in-iframe runtime version pulls a long-published, fully-propagated
-            // set instead of floating to a just-published patch (#177). The
-            // value is `vue_version` (manifest override) or `DEFAULT_VUE_VERSION`.
+            // Exact pin to `vue_version` so `@vue/compiler-sfc` and its lockstep
+            // siblings match the in-iframe runtime rather than floating.
             dev_deps.insert("@vue/compiler-sfc", vue_version);
         }
     }
@@ -1759,16 +1444,8 @@ pub(super) fn write_local_scratch_files(
         dev_deps.insert("tailwindcss", "^4.0.0");
     }
     if matches!(tailwind_mode, TailwindMode::V3) {
-        // Same logic as V4: the scratch's postcss.config.js requires
-        // `tailwindcss` via Node's createRequire from the scratch's
-        // location, which walks parent dirs from /tmp/scratch-... and
-        // never reaches the user's repo node_modules. So we pin
-        // tailwindcss + autoprefixer + postcss in the scratch's own
-        // deps, rather than relying on the user's tailwindcss: that only
-        // works when the user's repo happens to be a parent of
-        // /tmp/scratch on disk, which is never true for CI publish
-        // (scratch is under /tmp, repo is wherever the daemon / agent
-        // clone landed).
+        // Pin Tailwind v3 + autoprefixer + postcss in scratch devDeps so
+        // `createRequire` resolves them even when scratch is outside the repo.
         dev_deps.insert("tailwindcss", "^3.4.0");
         dev_deps.insert("autoprefixer", "^10.4.0");
         dev_deps.insert("postcss", "^8.4.0");
@@ -1778,14 +1455,7 @@ pub(super) fn write_local_scratch_files(
             dev_deps.insert(pkg, version);
         }
     }
-    // UnoCSS dedicated-block wiring: when `unocss.build:` is present,
-    // add `unocss` + each declared preset package to scratch devDeps.
-    // The Vite plugin itself (`unocss/vite`) ships from the `unocss`
-    // package, so no separate `@unocss/vite` install is needed (mirrors
-    // how Tailwind v4 ships `@tailwindcss/vite` separately from
-    // `tailwindcss`). Presets are individually installed because
-    // UnoCSS's lazy resolution requires them at runtime; bundling
-    // every preset preemptively would inflate the scratch.
+    // Install `unocss` + declared `@unocss/preset-*` packages on demand.
     let mut unocss_preset_devdeps: Vec<(String, String)> = Vec::new();
     if let Some(uno) = unocss_build.filter(|u| u.wires_the_plugin()) {
         // 66.x, because `@unocss/vite@0.65.4`'s peer range stops at Vite 6.
@@ -1817,28 +1487,13 @@ pub(super) fn write_local_scratch_files(
     fs::write(scratch.join("package.json"), &pkg_json)
         .map_err(|e| ImportError::plain("Couldn't write scratch package.json", e.to_string()))?;
 
-    // PostCSS config: emitted whenever Tailwind v3 is wired, or the
-    // CSS-in-JS engine contributes plugins (Panda's `@pandacss/postcss`).
-    // Both paths can co-exist in the same file: when Panda is selected
-    // alongside Tailwind v3, the generated config lists both plugins.
+    // PostCSS config: emitted for Tailwind v3 and/or CSS engine plugins (e.g. Panda).
     let engine_postcss: &[&str] = css_engine
         .map(|e| e.postcss_plugins)
         .unwrap_or(&[]);
     if matches!(tailwind_mode, TailwindMode::V3) || !engine_postcss.is_empty() {
-        // When the agent supplied `tailwind.build.content` globs in the
-        // manifest (V3 + non-empty array), write a wrapper config in
-        // the scratch that uses the user's config as a preset and
-        // adds those globs. PostCSS points at the wrapper instead of
-        // the user's config directly. No filesystem-walk guessing on
-        // our end.
-        //
-        // The wrapper is written for every v3 build that has a config,
-        // not just ones with agent-supplied content globs, because it
-        // now also carries the utility safelist, and a state's classes
-        // need that whether or not the DS came with extra content paths.
-        // With no globs the `content: []` is inert: Tailwind stacks
-        // preset content over config content, so the user's own paths
-        // still apply exactly as they did before.
+        // Always wrap the user's v3 config as a preset so both `tailwind.build.content`
+        // globs and the canvas utility safelist apply alongside the user's own `content:`.
         let effective_tailwind_config: Option<PathBuf> =
             if matches!(tailwind_mode, TailwindMode::V3) && tailwind_config.is_some() {
                 Some(write_tailwind_v3_wrapper(
@@ -1904,26 +1559,10 @@ pub(super) fn write_local_scratch_files(
     Ok(())
 }
 
-/// In-memory snapshot of the scratch files that configure the build, captured
-/// right after `write_local_scratch_files` returned. Pairs with
-/// [`verify_scratch_snapshot_or_rewrite`] to detect (and recover from)
-/// any external mutation of the scratch between the initial write and
-/// the vite build kicking off.
-///
-/// Files captured:
-/// - `package.json` — drives the scratch's devDeps (including
-///   `@tailwindcss/vite` + `tailwindcss` in v4 mode).
-/// - `index.css` — the entry CSS vite pulls in (`@import "tailwindcss"`
-///   for v4, the user's `@tailwind` directives for v3).
-/// - `vite.config.mjs` — the resolved vite config (plugins, externals,
-///   resolve conditions, etc.).
-/// - `postcss.config.js` — present only when `tailwind_mode == V3`;
-///   embeds the user's `tailwind.config.*` path.
-///
-/// The other scratch files (`bundle-entry.tsx` / `.ts`,
-/// `process-shim.js`) aren't snapshotted: a bundle-entry corruption
-/// would surface as an unrelated build failure rather than the silent
-/// theme-tokens-only output the original Plane regression had.
+/// In-memory snapshot of `package.json`, `index.css`, `vite.config.mjs`, and
+/// (for Tailwind v3) `postcss.config.js` captured right after
+/// `write_local_scratch_files`. Paired with [`verify_scratch_snapshot_or_rewrite`]
+/// to detect and recover from external scratch mutation before `vite build`.
 pub(super) struct ScratchSnapshot {
     package_json: Option<(PathBuf, String)>,
     index_css: Option<(PathBuf, String)>,
@@ -1999,36 +1638,11 @@ pub(super) fn verify_scratch_snapshot_or_rewrite(snapshot: &ScratchSnapshot) {
     check("postcss.config.js", snapshot.postcss_config.as_ref());
 }
 
-/// Bundle entry for local sources. Far simpler than [`synthesise_entry`]:
-/// the engineer has named the entry file explicitly, so we just re-export
-/// from it. If they registered a wrapper module, surface its default
-/// export as the bundle's named `frameComponent` so the resolver picks it
-/// up via `extractFrameComponent`.
-///
-/// Additional `engine_entry_imports` are side-effect imports prepended
-/// to the entry so CSS-engine glue lands in the bundle even when the
-/// user's own entry doesn't import it (`virtual:stylex.css` for StyleX,
-/// user-declared `./styles/index.css` for Panda, `virtual:uno.css` for
-/// UnoCSS, etc.). The bundler classifies each entry:
-///
-///   - **Relative path** (starts with `./` or `../`): the user wrote
-///     it expecting resolution against the repo root, so we resolve
-///     against `repo_root` and re-emit as a path that Vite resolves
-///     correctly from the scratch dir.
-///   - **Virtual module** (`virtual:foo.css`) or **bare specifier**
-///     (`styled-system/styles.css`, `@scope/pkg/file.css`): emitted
-///     verbatim; Vite plugins / package resolution handle these.
-///   - **Absolute path** (starts with `/`): emitted verbatim, since it is
-///     already unambiguous.
 #[allow(clippy::too_many_arguments)]
-/// The scratch module whose only job is to be scanned.
-///
-/// UnoCSS extracts class names from the text of every module Vite transforms,
-/// so a file that lists them is indistinguishable, to the extractor, from a
-/// component that uses them. Written as an exported const rather than a comment
-/// because a minifier that strips comments would silently take the safelist
-/// with it, and as a `const` the worst case is one dead array rollup drops
-/// after the extractor has already read it.
+/// Synthesise a scratch module listing UnoCSS safelist classes as an exported
+/// `const` array so UnoCSS's extractor scans them (unlike comments, a `const`
+/// survives comment-stripping minifiers and is tree-shaken by Rollup after
+/// extraction).
 pub(super) fn synthesise_unocss_safelist_module(theme_colors: &[String], extra: &[String]) -> Option<String> {
     let entries = utility_surface::unocss_safelist_entries(theme_colors, extra);
     if entries.trim().is_empty() {
@@ -2039,6 +1653,11 @@ pub(super) fn synthesise_unocss_safelist_module(theme_colors: &[String], extra: 
     ))
 }
 
+/// Synthesise the scratch bundle entry for local sources: prepends
+/// `process-shim.js`, `index.css`, CSS-engine side-effect imports (rebasing
+/// `./`/`../` paths from `repo_root`, passing virtual/bare/absolute specifiers
+/// through verbatim), optional UnoCSS safelist, `installFrame`, `frameComponent`,
+/// and re-exports from `entry_abs` / `entry_source`.
 pub(super) fn synthesise_local_entry(
     scratch: &Path,
     repo_root: &Path,
@@ -2090,18 +1709,9 @@ pub(super) fn synthesise_local_entry(
         let resolved = resolve_engine_import_spec(scratch, repo_root, spec);
         out.push_str(&format!("import {:?};\n", resolved));
     }
-    // UnoCSS safelist, delivered through the scanner rather than the plugin's
-    // options (issue #267). UnoCSS reaches this build two ways: our own
-    // `Unocss()` call from `unocss.build:`, and the author's call inside
-    // `build.pluginsSource:`. Only the first is ours to add a `safelist:` to,
-    // but both scan whatever passes through Vite's transform, so a module that
-    // merely mentions the class names configures either one.
-    //
-    // The `.tsx` extension matters: UnoCSS's default `include` is
-    // `/\.(vue|svelte|[jt]sx|mdx?|astro|elm|php|phtml|html)($|\?)/`, so a `.ts`
-    // file is never scanned and a `.tsx` file always is, on a Vue build too,
-    // where esbuild will transpile a file containing nothing but a string
-    // array.
+    // Deliver the UnoCSS safelist via a scanned `.tsx` module so it works for both
+    // `unocss.build:` and author-supplied `build.pluginsSource:`. `.tsx` is required
+    // because UnoCSS's default include pattern skips `.ts` files (including on Vue builds).
     if let Some(safelist) = unocss_safelist {
         let filename = "statecraft-safelist.tsx";
         fs::write(scratch.join(filename), safelist).map_err(|e| {
@@ -2110,31 +1720,12 @@ pub(super) fn synthesise_local_entry(
         out.push_str(&format!("import './{filename}';\n"));
     }
     out.push('\n');
-    // App-install hook, re-exported as the bundle's `installFrame`. Same
-    // two mutually-exclusive sources as the frame wrapper below, and the
-    // same rejection in the manifest loader. Unlike the wrapper this is
-    // never an SFC: it's a plain module whose default export takes the Vue
-    // `app`, so the scratch file is always `.ts`.
-    //
-    // This line must be emitted before the entry re-export. ESM evaluates a
-    // module's dependencies in the source order of its import/export-from
-    // declarations, so emitting it first makes the install module's body the
-    // first design-system code the bundle runs, ahead of any component module.
-    // That is the only seam a bundle has for what an app gets from `main.ts`: a
-    // plugin whose instance is ambient (`setActivePinia(createPinia())`,
-    // `createI18n(...)`) can be set up here and will be in place when a
-    // component module calls `useAppStore()` at its own module scope. In issue
-    // #257, `useDevice.ts:4` in un-pany/v3-admin-vite did that and took the
-    // whole bundle down at load with "Cannot read properties of undefined
-    // (reading '_s')".
-    //
-    // The limit: a plugin with no ambient form, one that only exists per-`app`,
-    // is still unreachable from a module body, and no ordering changes that.
-    // Keep the offending component out of the entry instead.
-    //
-    // Cost: an install module that imports CSS now contributes it ahead of the
-    // entry's. The scratch reset and globals layer still comes first, and a
-    // `frameInstallSource` that imports a stylesheet is rare.
+    // Re-export the app-install hook as `installFrame` (plain `.ts`, never an
+    // SFC). Emitted BEFORE the entry re-export so ESM evaluates its module body
+    // ahead of any component module — allowing ambient setup (e.g.
+    // `setActivePinia(createPinia())`) to run before components call stores at
+    // module scope. Per-`app` plugins without an ambient form remain
+    // unreachable at module eval time.
     if let Some(frame_install) = frame_install_abs {
         let rel = pathdiff_from(scratch, frame_install);
         let no_ext = strip_module_ext(&rel);
@@ -2216,30 +1807,12 @@ pub(super) fn synthesise_local_entry(
     Ok(out)
 }
 
-/// Rewrite every `./` / `../` string literal in a source blob so it
-/// resolves from the scratch dir rather than the repo root. The
-/// DS-import agent authors inline `frameSource` with imports written
-/// relative to the repo root (`import '../src/styles/globals.css'`),
-/// but the synthesised frame file lands in the scratch dir, so a naive
-/// emit would have Vite look in the wrong place. This is the same problem
-/// `resolve_engine_import_spec` already solves for engine entry imports.
+/// Rewrite `./` and `../` string literals in an inline scratch module so they
+/// resolve from `scratch` rather than `repo_root`.
 ///
-/// Lexical rather than a parser, but it reads the same spans
-/// `export_shape::has_default_export` does, from `live_source::js_lex`. It used
-/// to walk the characters itself with **no comment handling and no escape
-/// handling** (issue #293), so an apostrophe in a `//` comment — "Vite's",
-/// "doesn't" — opened what it believed was a literal and consumed up to the
-/// opening quote of the next real specifier. Quote pairing was off by one from
-/// there on, every remaining `./…` path was written to the scratch unrewritten,
-/// and the build failed with `Could not resolve "./src/…"` under a hint blaming
-/// a skipped postinstall. Found on a `frappe-ui` manifest, where deleting one
-/// comment rewrote all 33 specifiers correctly.
-///
-/// A template literal is rewritten too, but only when it carries no `${…}`
-/// interpolation: `import(`./a.ts`)` is an ordinary specifier, while
-/// `import(`./locales/${lang}.json`)` is a path computed at runtime and is not
-/// ours to re-root. The old scanner rewrote neither and mis-paired quotes
-/// inside both.
+/// Uses `live_source::js_lex` so quotes inside comments or escaped strings
+/// don't desync literal spans. Template literals are rewritten only when they
+/// contain no `${...}` interpolation.
 pub(super) fn rewrite_relative_specifiers(source: &str, scratch: &Path, repo_root: &Path) -> String {
     let mut out = String::with_capacity(source.len());
     let mut cursor = 0usize;
@@ -2270,30 +1843,11 @@ pub(super) fn rewrite_relative_specifiers(source: &str, scratch: &Path, repo_roo
     out
 }
 
-/// Re-root every relative reference in a CSS file we are about to inline into
-/// the scratch `index.css`.
-///
-/// Issue #296. `synthesise_index_css_inner`'s v3 and no-Tailwind arms paste a
-/// `globalsCss:` file's text verbatim, and the scratch is a *sibling* of the
-/// repo — so `@import './fonts/Inter/inter.css'` in
-/// `packages/shared/src/style.css` resolved to nothing. The build stayed green
-/// and the only signal was `font_family_not_bundled` firing afterwards, which
-/// was correct and is the one reason it was caught at all. On a globals file
-/// that imports a theme layer the same silence would cost the theme.
-///
-/// The v4 arm never had this bug: it emits `@import "<absolute path>"` instead
-/// of inlining, precisely so `..` resolves against the original file. That is
-/// not available here because v3 has to emit `@tailwind base/components/
-/// utilities` first and CSS requires `@import` to precede every other rule, so
-/// this rebases the bytes in place and the cascade order is unchanged.
-///
-/// Three forms carry a path: `@import "x"` / `@import url(x)`, and a bare
-/// `url(x)` anywhere (backgrounds, masks, `@font-face`'s `src:`). What counts
-/// as relative differs between them — see `needs_rebase`.
-///
-/// Only the *top* level needs this. A file reached through a rewritten
-/// `@import` is resolved by postcss relative to its own location, so its own
-/// relative references already work.
+/// Rebase relative `@import` and `url()` references in a CSS file about to be
+/// inlined into `<scratch>/index.css` (v3 and no-Tailwind arms, where `@tailwind`
+/// must precede rules so `@import "<abs>"` isn't available). Only the top-level
+/// file needs this; files reached via a rewritten `@import` are resolved by
+/// PostCSS relative to their own path.
 pub(super) fn rebase_css_relative_urls(src: &str, css_path: &Path, scratch: &Path) -> String {
     let from_dir = css_path.parent().unwrap_or(css_path);
     let mut out = String::with_capacity(src.len());
@@ -2468,21 +2022,12 @@ pub(super) fn rebase_one_css_reference(
     }
 }
 
-/// Is this reference a repo-relative path we are responsible for?
+/// True when a CSS reference is repo-relative and must be rebased.
 ///
-/// Absolute paths, `http(s):`, protocol-relative `//`, `data:` URIs and bare
-/// `#fragment` references all resolve without our help, in either form.
-///
-/// **The two forms then diverge, and getting that wrong rewrites a stylesheet
-/// that works.** A bare `url(fonts/x.woff2)` can only be relative to the
-/// stylesheet — `url()` has no bare-specifier concept. A bare
-/// `@import 'tailwindcss/base'` is the opposite: `postcss-import` resolves it
-/// out of `node_modules`, and every Tailwind v3 globals file on disk opens with
-/// one. So `@import` is rebased only when the author wrote `./` or `../`
-/// explicitly, which is the same rule `resolve_engine_import_spec` applies to
-/// an ESM specifier and for the same reason. Found by the negative-control
-/// test, not by reasoning: the first version rewrote `tailwindcss/base` into a
-/// path inside the repo and would have broken every v3 build.
+/// Absolute paths, URLs (`http(s):`, `//`), `data:` URIs, and `#fragments` are
+/// never rebased. Bare `url(fonts/x.woff2)` is always stylesheet-relative,
+/// whereas bare `@import 'tailwindcss/base'` resolves from `node_modules`, so
+/// `@import` is only rebased when explicitly `./` or `../`.
 pub(super) fn needs_rebase(spec: &str, kind: CssRefKind) -> bool {
     if spec.is_empty() || spec.starts_with('/') || spec.starts_with('#') {
         return false;
@@ -2524,22 +2069,9 @@ pub(super) fn normalise_abs_path(path: &Path) -> PathBuf {
     result
 }
 
-/// Rewrite a user-supplied entry-import specifier so it resolves
-/// correctly from the scratch dir's `bundle-entry.tsx`. The user
-/// writes paths relative to their repo root in `statecraft.yaml`
-/// (`./src/styles/index.css`); the scratch lives at
-/// `<repo>/.statecraft-{ci,live}-build/[<slug>/]` so a naive emit
-/// would have Vite look in the scratch subdir instead of the repo.
-///
-/// Three branches:
-///   1. Starts with `./` or `../` → repo-relative; re-resolve against
-///      `repo_root` and emit a `pathdiff`-computed relative path
-///      from the scratch dir.
-///   2. Starts with `/` → absolute; pass through unchanged.
-///   3. Otherwise (virtual module like `virtual:stylex.css`, bare
-///      package specifier like `styled-system/styles.css`) → pass
-///      through unchanged. Vite's resolver / the engine's Vite plugin
-///      handles these.
+/// Rebase a repo-relative import specifier (`./` or `../`) so it resolves from
+/// the scratch dir instead of `repo_root`. Absolute paths (`/`), virtual
+/// modules (`virtual:*`), and bare package specifiers pass through unchanged.
 pub(super) fn resolve_engine_import_spec(scratch: &Path, repo_root: &Path, spec: &str) -> String {
     if spec.starts_with("./") || spec.starts_with("../") {
         let abs = repo_root.join(spec);
@@ -2560,21 +2092,10 @@ pub(super) fn resolve_engine_import_spec(scratch: &Path, repo_root: &Path, spec:
     }
 }
 
-/// Does this `build.pluginsSource:` module actually import UnoCSS?
-///
-/// Both things we contribute for UnoCSS (the `virtual:uno.css` entry import
-/// and the synthesised safelist module) are decided before the build runs,
-/// and the author's plugin call is the only evidence available. A bare
-/// `src.contains("unocss")` was enough while the safelist was the only
-/// consequence: a false positive left a dead file in the scratch and nothing
-/// else. It is not enough now that a false positive also adds `virtual:uno.css`
-/// to the entry, where with no plugin to serve it the specifier resolves to
-/// nothing and the build dies on an import the author never wrote.
-///
-/// This matches a module specifier rather than any occurrence, so a comment or
-/// an identifier does not count. Deliberately not a parser: this reads a config
-/// snippet we already execute, and being slightly too narrow (a specifier built
-/// at runtime, say) costs a missing safelist rather than a broken build.
+/// True when `build.pluginsSource:` imports UnoCSS (`unocss`, `unocss/*`, or
+/// `@unocss/*`). Strips comments and matches quoted specifiers rather than
+/// doing a raw substring match, because a false positive injects
+/// `virtual:uno.css` into the entry and breaks builds that don't load UnoCSS.
 pub(super) fn plugins_source_imports_unocss(src: &str) -> bool {
     strip_js_comments(src)
         .split(['\'', '"', '`'])
@@ -2632,27 +2153,12 @@ pub(super) fn strip_js_comments(src: &str) -> String {
     out
 }
 
-/// Compute the effective list of side-effect imports to prepend to the
-/// scratch bundle entry, by combining the CSS engine's registry-default
-/// `entry_imports` with any user-declared `cssEngineImports` plus the
-/// UnoCSS dedicated-block's contributions.
-///
-/// Semantics:
-///   - Without `replace_defaults`: `[engine_defaults] ++ [user_extras]`.
-///     This is the default: registry defaults are required for
-///     the engine to function, and user_extras add resets/globals.
-///   - With `replace_defaults`: `[user_extras]` only. Escape hatch for
-///     non-standard setups (custom Panda `outdir`, remapped StyleX
-///     virtual module, etc.).
-///   - UnoCSS contributes `virtual:uno.css` whenever `unocss_active`, that
-///     is, whoever built the plugin, ours or the author's in
-///     `build.pluginsSource:`. The import is what carries the generated CSS
-///     into the bundle, so gating it on the block alone left a
-///     `pluginsSource` build generating CSS and importing none of it.
-///     `unocss_build`'s own `globalsCss` entries follow, and have no
-///     `pluginsSource` equivalent; that route uses `cssEngineImports:`.
-///     Both are independent of the `cssEngine` field's replace_defaults
-///     flag; UnoCSS rides a separate block.
+/// Compute side-effect imports prepended to the scratch bundle entry:
+/// - `[engine_defaults] ++ [user_extras]` (or `[user_extras]` only when
+///   `replace_defaults` is true).
+/// - `virtual:uno.css` whenever `unocss_active` (whether wired via
+///   `unocss.build:` or `build.pluginsSource:`), followed by
+///   `unocss_build.globals_css` (independent of `replace_defaults`).
 pub(super) fn compute_entry_imports(
     css_engine: Option<&crate::importer::css_engines::CssEngineSpec>,
     user_extras: &[String],
@@ -2696,27 +2202,10 @@ pub(super) fn strip_module_ext(p: &Path) -> PathBuf {
     }
 }
 
-/// Vite config generator that threads user-declared peers into the
-/// externals list and the framework-specific Vite plugin into the plugin
-/// chain. Used by `init-live`'s persistent scratch dir.
-///
-/// The shape is identical between frameworks except for: (1) the plugin
-/// import + invocation (`@vitejs/plugin-react` vs `@vitejs/plugin-vue`),
-/// (2) the externals baseline, and (3) the entry filename
-/// (`bundle-entry.tsx` vs `bundle-entry.ts`: `.tsx` for React because
-/// the JSX transform is happiest seeing it, `.ts` for Vue because there's
-/// no JSX in the file).
-/// Walk up from `entry_abs` to `repo_root` (inclusive) looking for the
-/// closest `tsconfig.json`. Powers the `vite-tsconfig-paths` `projects: [..]`
-/// option below: when a tsconfig is found, the plugin only follows that
-/// file's own `extends` chain instead of recursively scanning the entire
-/// repo. Round-2 onboarding burned on this in 5/5 big monorepos: the
-/// plugin-default whole-repo scan choked on unrelated tsconfigs (e.g.
-/// `apps/admin/tsconfig.json` extending an unbuilt workspace-internal
-/// `@plane/typescript-config/...`) even though those tsconfigs had nothing
-/// to do with the entry being bundled. Returns `None` for JS-only or
-/// otherwise-tsconfig-less repos so the caller can fall back to the
-/// plugin's whole-repo default (preserves prior behaviour).
+/// Walk up from `entry_abs` to `repo_root` (inclusive) for the closest
+/// `tsconfig.json`. Used to scope `vite-tsconfig-paths` via `projects: [..]` so
+/// unrelated monorepo tsconfigs don't fail resolution; returns `None` to fall
+/// back to a repo-root scan.
 pub(super) fn find_entry_tsconfig(entry_abs: &Path, repo_root: &Path) -> Option<PathBuf> {
     let mut dir = entry_abs.parent()?;
     loop {
@@ -2778,11 +2267,8 @@ pub(super) fn synthesise_vite_config_with_peers(
         .filter(|name| !external_names.iter().any(|e| e == name))
         .collect();
     let repo_root_str = repo_root.to_string_lossy().replace('\\', "/");
-    // `commonjsOptions.include` as a regex anchored at the repo root (issue
-    // #286). Built rather than written as a glob because a real checkout path
-    // routinely carries characters picomatch reads as syntax — parentheses in
-    // "Application Support", brackets, braces — and one of those silently
-    // matches nothing, which is the failure this key exists to stop.
+    // Anchor `commonjsOptions.include` at `repo_root` via RegExp rather than a
+    // glob so path characters like parentheses ("Application Support") are literal.
     let repo_root_include = format!(
         "new RegExp({})",
         serde_json::to_string(&format!("^{}/", regex_escape(&repo_root_str)))
@@ -2952,18 +2438,8 @@ pub(super) fn synthesise_vite_config_with_peers(
         ),
     };
 
-    // `resolve` block: emitted only when at least one alias or one
-    // condition is supplied. Both live under the same Vite config key,
-    // so we build them as inner lines and wrap once below.
-    //
-    // - `alias`: each entry maps to `resolve(<repo_root>, '<rel>')` so
-    //   Vite (and Sass via Vite's CSS pipeline) treats relative paths
-    //   as repo-anchored regardless of where the scratch dir sits.
-    // - `conditions`: bare identifiers (`code`, `source`, `development`).
-    //   Vite merges these with its built-in defaults at config-resolve
-    //   time, so callers only list the *additional* conditions their
-    //   dependencies require (Storybook's `code`, MUI's `development`,
-    //   etc.).
+    // Emit `resolve` (`alias` anchored to `repo_root`, plus additional `conditions`
+    // merged with Vite's defaults).
     let alias_inner = if aliases.is_empty() {
         String::new()
     } else {
@@ -3016,18 +2492,9 @@ pub(super) fn synthesise_vite_config_with_peers(
             .collect();
         format!("\x20   conditions: [{}],\n", entries.join(", "))
     };
-    // `resolve.extensions`: Vite's defaults plus `.vue`, for Vue builds
-    // only. Vite deliberately omits `.vue` (it costs IDE and type support
-    // in the app itself), so a Vue app that writes
-    // `import DomainAliasForm from '@/components/DomainAliasForm'` has to
-    // add it back in its own config, as modoboa, KonomiTV and vikunja all do,
-    // 3 of the 22 repos in the hand-authoring pass. We emit our own config
-    // and never read theirs, so those imports died with
-    // `[vite:load-fallback] Could not load <path>: ENOENT`, naming a file
-    // the author never wrote and giving no hint that a missing extension is
-    // the cause. Appended last so `.js`/`.ts` still win when a directory
-    // holds both spellings; the whole default list is restated because
-    // setting `extensions` replaces it rather than extending it.
+    // For Vue builds, append `.vue` to Vite's default `resolve.extensions` so
+    // extensionless SFC imports resolve (full default list restated since setting
+    // `extensions` replaces it; `.vue` last so `.js`/`.ts` still win).
     let extensions_inner = match framework {
         Framework::Vue => "\x20   extensions: ['.mjs', '.js', '.mts', '.ts', '.jsx', '.tsx', '.json', '.vue'],\n"
             .to_string(),
@@ -3048,28 +2515,11 @@ pub(super) fn synthesise_vite_config_with_peers(
         )
     };
 
-    // `css.postcss`: points Vite at the scratch dir's own
-    // `postcss.config.js` whenever the scratch carries one (Tailwind v3,
-    // or a CSS-in-JS engine that contributes PostCSS plugins like
-    // Panda's `@pandacss/postcss`). This mirrors the write condition in
-    // `write_local_scratch_files` exactly.
-    //
-    // Without this, Vite resolves its PostCSS config by searching upward
-    // from `root`, which we set to the user's repo root above (for
-    // vanilla-extract, issue #43). In a monorepo whose postcss config
-    // lives in a sub-package (dub's `packages/ui/postcss.config.js`) or
-    // which has none at the repo root, that search never reaches the
-    // scratch's `postcss.config.js` sitting in a `.statecraft-*-build/`
-    // subdir. The Tailwind PostCSS plugin then never runs, `@tailwind`
-    // directives pass through verbatim, and the bundle ships with only
-    // the inlined token CSS: every component renders unstyled (the dub
-    // import that surfaced this). Passing the scratch dir as a string
-    // makes Vite load `<scratch>/postcss.config.js` regardless of
-    // `root`, and also guarantees v3 builds use our own wrapper config
-    // (with the agent's `content` globs) instead of whatever stray
-    // root-level postcss config the repo happens to have. The legacy
-    // `synthesise_vite_config` doesn't need this: it sets `root` to the
-    // scratch dir, so the upward search finds the config on its own.
+    // `css.postcss`: point Vite at the scratch dir whenever the scratch carries
+    // a `postcss.config.js` (mirrors `write_local_scratch_files`). Because
+    // `root` is set to the repo root, Vite's default upward search never sees
+    // `<scratch>/postcss.config.js` and could pick up a stray root config
+    // instead of our wrapper.
     let engine_postcss_plugins: &[&str] =
         css_engine.map(|e| e.postcss_plugins).unwrap_or(&[]);
     // A repo PostCSS config is loaded through the scratch wrapper too
@@ -3082,41 +2532,11 @@ pub(super) fn synthesise_vite_config_with_peers(
     } else {
         String::new()
     };
-    // css.preprocessorOptions.scss: `additionalData` (one `@use … as *` per
-    // `scssShared` entry, in the manifest's order) plus the load path.
-    //
-    // Paths are resolved absolutely here so a shared file's own relative
-    // imports (`@use "./colors" as *;`) resolve from its own directory, not
-    // the scratch dir. Vite passes additionalData as a literal string
-    // prepended to every SCSS block.
-    //
-    // Emitted as `@use` rather than `@import` (issue #249). Vite prepends this
-    // as line 1 of every SCSS file, and Sass requires `@use` to precede any
-    // other rule, so an injected `@import` made any file with its own `@use`
-    // fail to compile ("@use rules must be written before any other rules").
-    // That made `scssShared` unusable with any repo on the modern module
-    // system, and one such file kills a whole bundle: twenty-ui has 2 of 129
-    // (`@use 'sass:map'`), both re-exported through the barrel. `as *` keeps
-    // members global and unqualified, so shared files that define variables,
-    // mixins and functions resolve as they did under `@import`. One behaviour
-    // change: a shared file containing real CSS rules now emits them once per
-    // compilation rather than into every consumer.
-    //
-    // `scssShared` is a list for a separate reason (also #249): one directive
-    // can only satisfy one module, and real setups inject several (twenty-ui
-    // `@use`s functions, mixins and breakpoints). Multiple `@use` lines are
-    // legal as long as they all precede other rules, so the two compose. Order
-    // is preserved because Sass cares.
-    //
-    // Load paths are emitted as both `loadPaths` and `includePaths`. That
-    // predates the Vite 7 bump, when the scratch was on Vite 5.4 and Sass still
-    // defaulted to the legacy API (`includePaths`), with `modern-compiler`
-    // (`loadPaths`) available alongside. Vite 7 removed the legacy API, so only
-    // `loadPaths` is read now, but sass-embedded ignores the extra key rather
-    // than rejecting it (verified: a vue3-element-admin build with both emitted
-    // produces byte-identical CSS under Vite 7). Dropping `includePaths` would
-    // change compilation for every existing SCSS design system in order to
-    // remove a line that costs nothing.
+    // `css.preprocessorOptions.scss`: prepend `@use "<abs>" as *;` per
+    // `scssShared` entry (preserving order; `@use` must precede any `@use` in
+    // consumer files, whereas `@import` would fail under the modern Sass module
+    // system). Both `loadPaths` and `includePaths` are emitted for backwards
+    // compatibility (`sass-embedded` ignores the extra key under Vite 7).
     let scss_inner = if scss_shared.is_empty() && scss_load_paths.is_empty() {
         String::new()
     } else {
@@ -3165,31 +2585,12 @@ pub(super) fn synthesise_vite_config_with_peers(
         )
     };
 
-    // Scope tsconfig-paths to the entry's own tsconfig and its `extends` chain
-    // when possible, falling back to a whole-repo search when the entry has no
-    // tsconfig. See `find_entry_tsconfig` above for the reasoning.
-    //
-    // Known limitation, out of scope here: Vite's built-in esbuild plugin also
-    // walks up from each source file to find a tsconfig and parse its `extends`
-    // chain, independently of vite-tsconfig-paths. `esbuild.tsconfigRaw` only
-    // overrides what is passed to esbuild's transform; Vite still calls
-    // `loadTsconfigJsonForFile` for `.ts`/`.tsx` sources first. (Verified by
-    // inspection and by emitting `tsconfigRaw: { ... }` and observing the same
-    // `[vite:esbuild] failed to resolve "extends"` failure in plane-ui and
-    // dify-ui.) When the entry's own tsconfig extends an unbuilt
-    // workspace-internal config package (`@plane/typescript-config/...`,
-    // `@dify/tsconfig/...`), this does not help. That is the same shape as
-    // round-1's dub-ui (workspace `dist/` exports that do not exist until the
-    // workspace builds) and needs a separate `--workspace-build-cmd` flag.
-    //
-    // `ignoreConfigErrors` is set in both arms: an unparseable tsconfig
-    // somewhere in the tree is not a reason to fail a build that does not
-    // compile through it. baserow's `web-frontend/server/tsconfig.json` extends
-    // `../.nuxt/tsconfig.server.json`, a file Nuxt generates, so on a fresh
-    // clone the whole build died with `TSConfckParseError ... EXTENDS_RESOLVE`
-    // naming a directory nothing in the design system imports. Path mapping
-    // then degrades to that project contributing no paths, which the author can
-    // recover from by declaring the alias in `aliases:`.
+    // Scope `vite-tsconfig-paths` to the entry's own tsconfig when found,
+    // falling back to repo root otherwise. `ignoreConfigErrors: true` prevents
+    // unrelated broken tsconfigs (e.g. extending ungenerated `.nuxt/` files)
+    // from aborting the build. Note: Vite's built-in esbuild plugin still runs
+    // `loadTsconfigJsonForFile` independently, so an entry tsconfig extending
+    // an unbuilt workspace package still requires `--workspace-build-cmd`.
     let tsconfig_paths_arg = match find_entry_tsconfig(entry_abs, repo_root) {
         Some(tsconfig_path) => {
             let path_str = tsconfig_path.to_string_lossy().replace('\\', "/");
@@ -3197,28 +2598,12 @@ pub(super) fn synthesise_vite_config_with_peers(
         }
         None => format!("{{ root: {repo_root_str:?}, ignoreConfigErrors: true }}"),
     };
-    // --- `extraPackages` fallback resolver ---------------------------
-    //
-    // `extraPackages` installs into the build scratch, and node resolves a
-    // bare import by walking up from the importing file. So the key reaches
-    // modules we write into the scratch (entrySource / pluginsSource /
-    // frameSource / frameInstallSource) and nothing else. A repo-owned file
-    // that needs one of those packages (Nuxt's generated
-    // `<repo>/.nuxt/app.config.mjs` importing `defu`, issue #263) never
-    // looks in the scratch, because the scratch is its sibling, not its
-    // ancestor. Twelve correctly-installed packages changed nothing there.
-    //
-    // This plugin closes that gap as a fallback, never an override: normal
-    // resolution runs first and wins whenever it succeeds, so a package the
-    // repo can already resolve keeps the copy it was written against. Only a
-    // genuine resolution failure falls through to the scratch. The override
-    // shape was considered and rejected: it would force one version on every
-    // consumer in the graph, so a repo where two packages legitimately need
-    // different majors would break quietly, at render, on the canvas.
-    //
-    // Emitted only when `extraPackages` is non-empty, so a config for a build
-    // without the key is byte-identical to what it was before (the scratch
-    // re-verify snapshot compares these bytes).
+    // Fallback resolver for `extraPackages`: packages installed in the scratch
+    // aren't visible to repo-owned files via upward `node_modules` resolution
+    // (the scratch is a sibling, not an ancestor). Normal resolution runs first
+    // and wins whenever it succeeds so existing repo deps keep their own
+    // versions; only unresolved bare imports fall back to the scratch. Omitted
+    // when `extraPackages` is empty so the generated config stays unchanged.
     let (extra_package_fallback_block, extra_package_fallback_line) =
         if fallback_packages.is_empty() {
             (String::new(), String::new())

@@ -1,36 +1,11 @@
-// The Vue half of the post-flight render harness (issue #245).
+// Vue half of the in-process SSR render harness under jsdom:
+// `<template>` → `@vue/compiler-dom` → render fn → `renderToString`.
 //
-// Same shape as the React path in `renderHarness.ts`, with two substitutions:
-//
-//   React:  JSX → @babel/standalone → React.createElement → renderToStaticMarkup
-//   Vue:    <template> → @vue/compiler-dom → render fn → renderToString
-//
-// Both are in-process SSR under jsdom. Neither needs a browser and neither
-// needs an iframe. The comments this module replaced claimed a Vue harness
-// would need an "in-iframe Vue 3 runtime", a leftover assumption from the
-// canvas, where Vue does need one because it has no cross-realm portal
-// equivalent.
-//
-// Mount semantics deliberately mirror the canvas's Vue runtime
-// (`src/components/frameHost/buildVueFrameSrcdoc.ts`): extract the <template>
-// block, string-wrap it in the bundle's frame component, compile, register every
-// component-ish scope entry globally, and additionally return the scope from
-// `setup()` so non-component values (data, refs) resolve too. Anything the
-// harness renders differently from the canvas misleads the agent.
-//
-// What this catches that static validation can't:
-//   - Anything that throws in `setup()` or during render: an `inject()` with no
-//     matching `provide` in the frame, an import that resolved to `undefined`, a
-//     prop read in a shape the component didn't expect.
-//   - Components named in the YAML `scope:` but absent from the built bundle.
-//     Vue does not throw for these the way React's "element type is invalid"
-//     does; it warns and emits the tag as an unknown HTML element, so this
-//     module checks the compiled AST explicitly rather than waiting for a throw.
-//
-// What it does not catch (same blind spot as the React path):
-//   - `onMounted`, template refs and self-measurement, meaning anything that
-//     only runs once the component is on a real, laid-out page. Verified: a
-//     component throwing in `onMounted` renders clean here.
+// Mirrors the canvas Vue runtime (`src/components/frameHost/buildVueFrameSrcdoc.ts`):
+// extracts `<template>`, wraps in `frameComponent`, installs `installFrame`,
+// registers component-ish scope entries globally, and returns scope from `setup()`.
+// Catches `setup()`/render throws and unregistered component tags (via AST and
+// `warnHandler`); does not catch `onMounted`, template refs, or layout.
 
 import { compile, ElementTypes, NodeTypes } from '@vue/compiler-dom';
 import * as Vue from 'vue';
@@ -38,16 +13,11 @@ import { renderToString } from '@vue/server-renderer';
 import { classifyError, clampStack, type RenderError } from './renderErrors.js';
 
 /**
- * The single Vue module instance the harness renders with. `renderHarness.ts`'s
- * `requireShim` hands this same object to the DS bundle for `vue`,
- * `@vue/runtime-dom` and `@vue/runtime-core`.
- *
- * That sharing is required, for a stronger reason than on the React path.
- * Vue's internal vnode markers (`Fragment`, `Text`, …) are plain `Symbol()`
- * rather than `Symbol.for()`, so two copies of the runtime produce vnodes the
- * other copy silently refuses to render. `vue`'s dist build inlines runtime-dom
- * and runtime-core, so a bare `require('@vue/runtime-core')` would be a second
- * copy.
+ * Single Vue module instance shared with the DS bundle via `requireShim` for
+ * `vue`, `@vue/runtime-dom`, and `@vue/runtime-core`. Required because Vue's
+ * vnode markers (`Fragment`, `Text`, …) use plain `Symbol()` (not `Symbol.for()`),
+ * so a second copy silently refuses to render, and `vue`'s dist build inlines
+ * runtime-dom and runtime-core.
  */
 export const vueRuntime = Vue;
 
@@ -86,21 +56,12 @@ const VUE_BUILTIN_TAGS: ReadonlySet<string> = new Set([
 ]);
 
 /**
- * Extract the first `<template>…</template>` block, matching the canvas runtime's
- * `extractTemplate` (`buildVueFrameSrcdoc.ts`), including its SFC-block-must-be-
- * first rule. Re-authored rather than imported, because that runtime ships as a
- * TS template literal (see `VUE_SUPPORT.md`) and there is nothing importable
- * there. Keep the two in sync by hand.
- *
- * Sources arrive both ways. Journey/trace/component-edit state code is a full
- * `<template>` block; a DS component's palette snippet is bare markup
- * (`<Button>Click me</Button>`), which passes through untouched.
+ * Extract the leading `<template>…</template>` block, matching `extractTemplate`
+ * in `buildVueFrameSrcdoc.ts` (keep in sync by hand; canvas runtime is a TS
+ * template literal). Bare markup snippets pass through untouched.
  */
 function extractTemplate(source: string): string {
-  // The block must be the first thing in the source and must not be a named
-  // slot. See the long note on the canvas copy: matching "the first <template>
-  // anywhere" cut every state that used `<template #slot>` off at its first
-  // slot, discarding the whole layout above it.
+  // Must be the first block and not a named slot (`<template #slot>` / `v-slot`).
   const lead = /^(?:\s|<!--[\s\S]*?-->)*/.exec(source)![0];
   const rest = source.slice(lead.length);
   const open = /^<template(\s[^>]*)?>/i.exec(rest);
@@ -113,15 +74,8 @@ function extractTemplate(source: string): string {
 }
 
 /**
- * Vue's own component-name resolution, reproduced.
- *
- * `resolveComponent('v-btn')` does not require a registration literally named
- * `v-btn`. Vue tries the raw name, then `camelize` it, then `capitalize` that,
- * so a bundle exporting `VBtn` satisfies `<v-btn>`. Kebab-case tags are
- * idiomatic Vue and are what Vuetify's, PrimeVue's and Element Plus's own docs
- * use throughout, so a check that compares the raw tag against the registry
- * fails every one of them. That false failure blocks a legitimate run and sends
- * the agent refining code that was never broken.
+ * Reproduces Vue's `resolveComponent` lookup order: raw tag, camelCase, then
+ * PascalCase (so kebab-case tags like `<v-btn>` match `VBtn`).
  */
 function resolvesAgainst(tag: string, registered: ReadonlySet<string>): boolean {
   if (registered.has(tag)) return true;
@@ -262,23 +216,10 @@ export async function renderVueSnippet(
         /* already registered */
       }
     }
-    // Most warnings are noise. "Property X was accessed during render but is
-    // not defined" is normal for a palette snippet with an unbound prop, and
-    // the canvas tolerates it. Exactly one warning is not noise.
-    //
-    // "Failed to resolve component" is how Vue reports a tag it could not find
-    // a registration for, and it is the only signal for a component whose own
-    // template references something unregistered. The AST check above sees the
-    // source we were handed; it cannot see inside a compiled SFC in the bundle.
-    // Vue then emits the tag as an inert unknown element and renders on, so SSR
-    // "succeeds", the render check goes green, and the canvas shows a hollow
-    // shell.
-    //
-    // That is not hypothetical. A Quasar design system published with
-    // `app.use(Quasar, { plugins, config })`, with no `components` key, which
-    // Quasar's manual install requires, and every `<q-btn>`, `<q-item>` and
-    // `<q-list>` inside its own layout components reached the canvas as a bare
-    // unknown tag. Eleven of eleven components passed this check on the way in.
+    // Ignore benign render warnings (e.g. unbound props), but catch
+    // "Failed to resolve component": the top-level AST check cannot see inside
+    // compiled bundle SFCs, and Vue otherwise emits unregistered tags as inert
+    // unknown elements and lets SSR succeed.
     const unresolvedInComponents = new Set<string>();
     app.config.warnHandler = (msg) => {
       const m = /Failed to resolve component:\s*([\w.-]+)/.exec(msg);

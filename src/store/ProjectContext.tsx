@@ -188,10 +188,8 @@ export const ProjectProvider: React.FC<{ children: React.ReactNode }> = ({ child
   );
   const workspaceRole = useWorkspaceRole(activeWorkspaceId);
   const canEdit = canEditRole(workspaceRole);
-  // Preview is a way of looking, so it joins the existing read-only reasons
-  // rather than getting a parallel gate (issue #164, decision 6). You look at
-  // what breaks and switch back. You never edit, snapshot or hand off
-  // against a design-system state that doesn't exist in the repo.
+  // Preview joins the existing read-only gates: never edit, snapshot, or hand
+  // off against a preview design-system state that isn't in the repo.
   const { isPreviewing, previewComponentsInView } = useDesignSystem();
   const isReadOnly = !!activeSnapshotId || !canEdit || isPreviewing;
   const notifyCommentAction = useAction(api.comments.notifyComment);
@@ -690,10 +688,9 @@ export const ProjectProvider: React.FC<{ children: React.ReactNode }> = ({ child
         getComments(ydoc),
         getStickyNotes(ydoc),
       ],
-      // Single authoritative undo stack (issue #93): track local editor edits
-      // and canvas edits bridged in as ORIGIN_FROM_CANVAS, so Cmd+Z reverts the
-      // user's most recent edit regardless of which surface made it. REMOTE/SEED
-      // stay excluded, so a peer's edits are never undone locally.
+      // Single authoritative undo stack: track local editor edits and canvas
+      // edits bridged in as ORIGIN_FROM_CANVAS so Cmd+Z reverts the user's most
+      // recent edit from either surface. REMOTE/SEED stay excluded.
       { trackedOrigins: new Set([ORIGIN_LOCAL, ORIGIN_FROM_CANVAS]), captureTimeout: 500 },
     );
   }, [ydoc]);
@@ -728,11 +725,9 @@ export const ProjectProvider: React.FC<{ children: React.ReactNode }> = ({ child
     };
   }, [undoMgr]);
 
-  // Inbound undo/redo from the canvas (issue #93). The canvas has no undo stack
-  // of its own; its keyboard shortcut and toolbar buttons post commands here so
-  // every Cmd+Z lands on this single authoritative stack. Gated on writability,
-  // consistent with `withYDoc`. An undo on a read-only workspace would produce
-  // a Backend write the server rejects, desyncing the editor and canvas docs.
+  // Inbound undo/redo from the canvas. The canvas has no undo stack of its own;
+  // its shortcuts and toolbar post commands to this authoritative stack. Gated
+  // on writability so a read-only workspace can't desync editor and canvas docs.
   useEffect(() => {
     let stopInbound: (() => void) | null = null;
     const unsub = subscribeCanvasPorts((ports) => {
@@ -761,13 +756,10 @@ export const ProjectProvider: React.FC<{ children: React.ReactNode }> = ({ child
     };
   }, []);
 
-  // --- Checkpoint the row metadata + summary counts (debounced) ---
-  // Since issue #196 the yjs log is the single source of truth for content;
-  // this checkpoint keeps the `projects` row's Home-list summary counts
-  // (statesCount/transitionsCount) fresh, along with the goal/description/version
-  // metadata, which only reach the row through here. Keystrokes inside an existing
-  // state don't change the count shape, so we skip the write on those, avoiding
-  // a needless `update` over every listForWorkspace subscription on every edit.
+  // --- Checkpoint row metadata + summary counts (debounced) ---
+  // Yjs is the source of truth for content; this keeps the `projects` row's
+  // Home-list counts (statesCount/transitionsCount) and goal/description/version
+  // fresh, skipping writes when count shape hasn't changed.
   const checkpointTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const lastCheckpointShapeRef = useRef<string>('');
   useEffect(() => {
@@ -795,20 +787,10 @@ export const ProjectProvider: React.FC<{ children: React.ReactNode }> = ({ child
   }, [ydoc, ydocProjectId]);
 
   // --- Merged projects view ---
-  // `activeProjection` is `yDocToProject(ydoc)`. It owns the editable doc
-  // content (states, transitions, design system, etc.) but not row-level
-  // metadata that lives outside the yjs doc (`id`, `slug`, `shareSlug`).
-  // Preserve those from `localProjects` so the active project doesn't drop
-  // them once yjs finishes hydrating; without `shareSlug` here the Toolbar
-  // disables the Play button as soon as yjs lands.
-  //
-  // `source` / `prContext` / `componentContext` are row-level for the same
-  // reason and were being dropped here. The PR badge silently vanished from
-  // the active project the moment yjs hydrated, while staying correct on every
-  // other card. Component editing (issue #164) makes that failure more than
-  // cosmetic: the editor's component banner and the Handoff repo prefill both
-  // read `componentContext` off the active project, so a field that survives
-  // only until hydration never works there.
+  // `activeProjection` (`yDocToProject(ydoc)`) owns editable doc content, not
+  // row-level metadata (`id`, `slug`, `shareSlug`, `source`, `prContext`,
+  // `componentContext`). Preserve those from `localProjects` so Yjs hydration
+  // doesn't drop Play URLs, PR badges, component banners, or handoff prefill.
   const projects = useMemo<Project[]>(() => {
     if (!activeProjection || !activeProjectId) return localProjects;
     // Snapshot bodies live in Backend; when viewing one, splice the fetched body
@@ -1551,13 +1533,9 @@ export const ProjectProvider: React.FC<{ children: React.ReactNode }> = ({ child
     }
   };
 
-  // Lazy, one-time migration of legacy in-doc snapshot bodies. Older projects
-  // (and the heavily-edited one that blew past Backend's 16 MB read limit)
-  // embedded each version's full project copy inline in the synced Y.Doc. On
-  // load we externalize any such bodies to Backend storage, then strip the inline
-  // `data`, which shrinks the doc so the next compaction collapses it. Bodies
-  // are captured + uploaded before stripping, so a body is never lost.
-  // Idempotent: once migrated there's no inline `data` left to find.
+  // One-time idempotent migration for legacy snapshots that embedded full
+  // project copies inline in the Y.Doc: upload each body to `_storage` before
+  // stripping `data` so nothing is lost.
   useEffect(() => {
     if (!ydoc) return;
     const projectId = ydocProjectId;
@@ -1678,15 +1656,9 @@ export const ProjectProvider: React.FC<{ children: React.ReactNode }> = ({ child
         author: authorName,
         createdBy,
         snapshotId: activeSnapshotId,
-        // Commenting stays available while previewing. Reviewing a proposed
-        // component change and saying "this breaks our header" is the main
-        // reason Preview exists. The preview itself is session-scoped and
-        // recorded nowhere, so the note has to carry its own context or it
-        // reads later as feedback on the shipped design (decision 6).
-        //
-        // This is only ever set, never cleared. A reply added later, on Live,
-        // is a reply about Live, and back-filling it from the parent would put
-        // words in someone's mouth.
+        // Preview is session-scoped and ephemeral, so stamp `previewComponents`
+        // so the comment retains context later. Never back-fill on replies made
+        // on Live — those are about Live.
         previewComponents:
           isPreviewing && previewComponentsInView?.length
             ? previewComponentsInView

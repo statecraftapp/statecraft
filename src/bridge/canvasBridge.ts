@@ -71,45 +71,15 @@ export function subscribeCanvasPortsCanvasSide(
 }
 
 /**
- * Post ready to the parent and resolve when init arrives.
+ * Posts `sc:canvas-ready` to the parent and resolves when `sc:init` arrives.
  *
- * No timeout: the canvas keeps re-announcing readiness on an interval
- * until the editor responds. This is robust against:
- *   - editor mounting CanvasIframe slower than the canvas booting
- *     (initial-load race);
- *   - editor remounting CanvasIframe (project switch) while the canvas
- *     iframe was idle and missed the new useEffect's listener
- *     installation;
- *   - the editor's useEffect deps changing mid-flight (origin shift in
- *     dev between editor.localhost / localhost / 127.0.0.1).
+ * Retries with no timeout (avoiding transient initial-load, remount, and
+ * dev-origin races). After settling, slows from `retryIntervalMs` to a 5s
+ * heartbeat so the editor can re-bridge after HMR or closure resets (normal
+ * heartbeats are deduped by `instanceId`).
  *
- * The previous behaviour rejected after 10s, and main.tsx's `.catch`
- * then replaced the working canvas tree with a "handshake failed" shell,
- * destroying user state for what is almost always a transient issue. So we
- * wait indefinitely and let the boot shell stay up (or, if the canvas
- * already mounted, no-op subsequent handshakes; see main.tsx's mounted-once
- * gate).
- *
- * Posting continues after settling: the interval slows from 250ms to a 5s
- * heartbeat. The editor's instanceId dedupe ignores these in the happy
- * path; they are the recovery signal when the editor's bridge state resets
- * out from under us (HMR / Fast Refresh wiping the useCanvasBridge closure
- * without remounting the iframe). The promise still resolves after the
- * first INIT so callers proceed normally; the heartbeat is a side-effect
- * that outlives the promise.
- *
- * `onRetry` fires each interval tick so the caller can surface "still
- * waiting…" UX if desired; default is silent retry.
- *
- * `onReinit` fires when a second or later `sc:init` arrives after the
- * promise has already resolved. This happens when the editor rebuilds its
- * port set and re-sends INIT to the same, still-mounted canvas instance
- * (React StrictMode double-mount, an HMR closure reset, or any
- * `useCanvasBridge` effect re-run). Ignoring it would strand the two sides
- * on mismatched port pairs (issue #227), so instead we close the stale port
- * halves, adopt the new ports, and hand them to `onReinit` so the caller can
- * re-wire (`main.tsx`'s `wirePorts`). Every canvas consumer already
- * re-subscribes through `publishCanvasPorts`, so re-pointing is safe.
+ * `onRetry` fires pre-settle only. `onReinit` fires on subsequent `sc:init`
+ * messages post-settle, closing stale ports before adopting the new set.
  */
 export function initCanvasBridge(
   options: {
@@ -118,18 +88,10 @@ export function initCanvasBridge(
     onReinit?: (result: CanvasBootResult) => void
   } = {},
 ): Promise<CanvasBootResult> {
-  // 250ms is a compromise: the canvas's first ready post races against
-  // the editor's useEffect attaching its message listener. If the canvas
-  // wins (iframe boots fast / editor React tree is slow), the first ready
-  // is dropped, and without retries the handshake stalls. It was 1500ms
-  // originally, which produced visibly sluggish initial loads in prod.
-  // 250ms is close to indistinguishable from a same-tick handshake while
-  // staying well below any "post-message bus is saturated" concern.
+  // Fast retry pre-settle so an early ready post that races the editor's
+  // listener doesn't stall initial load.
   const retryIntervalMs = options.retryIntervalMs ?? 250
-  // Slow keep-alive after handshake completes, trading recovery latency
-  // against steady-state postMessage traffic. 5s means up to ~5s for the
-  // editor to re-bridge after HMR, at a cost of 12 ignored posts/min in
-  // the happy path (negligible for same-process postMessage).
+  // Slow keep-alive post-settle for HMR / closure-reset recovery.
   const heartbeatIntervalMs = 5000
 
   return new Promise<CanvasBootResult>((resolve, reject) => {
@@ -188,12 +150,9 @@ export function initCanvasBridge(
         return
       }
 
-      // Re-INIT: the editor rebuilt its ports and re-sent INIT to this same
-      // canvas instance. Adopt the new ports (closing the stale halves) and
-      // let the caller re-wire. The promise has already resolved, so this
-      // flows through onReinit rather than resolve. The earlier
-      // `if (settled) return` dropped the re-INIT and left the two sides on
-      // mismatched port pairs (issue #227).
+      // Re-INIT: editor rebuilt its ports and re-sent INIT to this mounted
+      // canvas instance. Close stale halves, adopt the new ports, and notify
+      // `onReinit` so consumers re-wire instead of staying on mismatched pairs.
       closePorts(currentPorts)
       currentPorts = nextPorts
       options.onReinit?.({ ports: nextPorts, projectId: data.projectId })

@@ -1,29 +1,11 @@
 /**
- * Writing a CSS-property edit back into a `className` string as a utility class.
+ * Writes a CSS-property edit back into a `className` string as a Tailwind utility class.
  *
- * # The invariant
- *
- * A write never reorders, rewrites, or drops a token it wasn't asked to
- * change. Variant classes (`md:gap-8`, `hover:bg-accent`), design-system
- * classes, and anything else unrecognised all survive a write byte-for-byte in
- * their original position. Silently destroying responsive work would not be
- * noticed until someone opens the page on a phone.
- *
- * # How a replacement class is chosen
- *
- * There is no lookup table. {@link ./utilitySlots} lists which classes could
- * set a property; the caller measures them in the actual frame and passes the
- * results in as `resolved`. The class we write is therefore one that was
- * observed to produce the requested value in this design system.
- *
- * # When it declines
- *
- * `applyUtilityEdit` returns `null` when it cannot do the job cleanly: no
- * measured class produces the wanted value, or the existing token that holds
- * the property also sets others we would have to guess about. The caller then
- * falls back to writing an inline style, which is visible, rather than writing
- * a class that does nothing or one that quietly changes three sides when the
- * user edited one.
+ * Untouched tokens (variants, DS classes, unknown tokens) stay byte-for-byte in place.
+ * Replacement classes are chosen from caller-measured `resolved` candidates rather than
+ * a static table, so the written class is verified against the active design system.
+ * Returns `null` (caller falls back to inline style) if no candidate matches or the
+ * existing token also sets other properties.
  */
 
 import { parseClassName, type ClassToken } from './classStyles'

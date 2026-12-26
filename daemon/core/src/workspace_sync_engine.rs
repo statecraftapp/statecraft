@@ -1,18 +1,10 @@
 //! Per-workspace sync engine for design systems.
 //!
-//! Design systems live in Backend as plain YAML rows (not Yjs documents), so
-//! this is a much simpler model than `SyncEngine`: poll
-//! `designSystems:listForWorkspace`, materialize each row to disk under
-//! `<ds_folder>/<slug>.yaml`, watch the folder for local edits, push them back
-//! via `designSystems:update`. Built-in templates are written read-only —
-//! `seedBuiltins` resets their YAML on every workspace load in the UI, so
-//! pushing local edits would just lose them.
-//!
-//! Registers its own workspace-scoped attendance ping so the workspace
-//! "Synced" indicator (Design Systems page) lights up even when the
-//! workspace has zero projects to back it. Per-project `SyncEngine`s also
-//! ping; `attendance:daemonsForWorkspace` unions both signals and dedupes
-//! by sessionId, so workspaces with projects are unaffected.
+//! Polls `designSystems:listForWorkspace`, materializes YAML rows to
+//! `<ds_folder>/<slug>.yaml`, watches for local edits, and pushes them via
+//! `designSystems:update`. Built-ins are written read-only (`seedBuiltins`
+//! resets them on workspace load). Also sends workspace-scoped attendance pings
+//! so workspaces with zero projects still show as synced.
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -42,16 +34,10 @@ const POLL_MIN_MS: u64 = 2_000;
 const POLL_MAX_MS: u64 = 10_000;
 const BACKOFF_AFTER_EMPTY: u32 = 3;
 const ECHO_WINDOW_MS: u64 = 800;
-// Mirrors `sync_engine::PRESENCE_PING_MS`. Workspace attendance rows go
-// stale at 60s on the server; pinging at 45s keeps the Design Systems page's
-// "Synced" indicator solid, well under the stale window.
+// Mirrors `sync_engine::PRESENCE_PING_MS` (server stale window is 60s).
 const PRESENCE_PING_MS: u64 = 45_000;
 
-// How often the periodic health check re-validates every non-builtin DS.
-// 30 min is the sweet spot: fast enough to catch an esm.sh outage or a
-// package yank within half an hour, slow enough that we don't burn
-// subprocess spawns on a stable workspace. Per-DS sequential inside the
-// tick keeps memory bounded.
+// Periodic health check cadence (sequential per DS to bound memory).
 const HEALTH_INTERVAL: Duration = Duration::from_secs(30 * 60);
 /// How often to check the dev servers. See `dev_server::supervise`.
 const DEV_SERVER_CHECK_INTERVAL: Duration = Duration::from_secs(30);
@@ -64,76 +50,43 @@ pub struct KnownDs {
     pub yaml: String,
     pub builtin_key: Option<String>,
     pub updated_at: f64,
-    /// Whatever validation status the server has for this row right now.
-    /// Populated on each `pull_and_apply` and locally refreshed after a
-    /// successful validator run. Optional because brand-new rows haven't
-    /// been validated by anyone yet.
+    /// Latest validation status from the server or local validator run.
     pub status: Option<DesignSystemStatus>,
-    /// Daemon-managed publish metadata for `kind: live` rows. Compared
-    /// against freshly-built bundle hashes by `build_loop::run_live_build`
-    /// to skip uploads when the engineer's edit produced byte-identical
-    /// output. Populated on each pull and optimistically refreshed after
-    /// a successful local publish; absent for every other source kind.
+    /// Daemon-managed publish metadata for `kind: live` rows, used by
+    /// `build_loop::run_live_build` to skip uploads when bundle hashes match.
     pub published_bundle: Option<PublishedBundle>,
-    /// Set when the most recent `pull_and_apply` observed a
-    /// `published_bundle.js_hash` that doesn't match our own most-recent
-    /// self-publish for this slug — i.e. a second daemon (same user on a
-    /// different machine, or another team member with the same repo) is
-    /// also publishing this DS. Surfaced in `_status.md` as a warning
-    /// for ~5 minutes after the last observation, then expires on its
-    /// own. `None` until the first contention is detected.
+    /// Timestamp when `pull_and_apply` observed a `published_bundle.js_hash`
+    /// differing from our last self-publish (multi-daemon contention); surfaced
+    /// in `_status.md` for ~5 minutes.
     pub foreign_publish_observed_at: Option<f64>,
-    /// Authoring framework from the row (`"react"` / `"vue"`). `None` for
-    /// rows that predate the column; readers treat that as React. Drives
-    /// the framework-specific wording in `_reference.md`.
+    /// Authoring framework (`"react"` / `"vue"`; `None` defaults to React).
     pub framework: Option<String>,
-    /// The row's `packageExports`: which exports the last publish recorded
-    /// as coming from an npm package. `None` when the row has none.
+    /// Exports recorded as coming from an npm package in the last publish.
     pub package_exports: Option<Vec<crate::importer::bundler::PackageExport>>,
 }
 
-/// In-flight validation tasks keyed by slug. We abort the previous task
-/// for a slug whenever a new edit arrives so rapid saves coalesce into
-/// one subprocess spawn. The 3s pre-sleep in `validate_and_publish` means
-/// a burst of edits inside that window runs Node exactly once.
+/// In-flight validation tasks keyed by slug; new edits abort prior pending tasks
+/// so rapid saves coalesce into a single 3s-debounced Node run.
 type PendingValidations = Arc<AsyncMutex<HashMap<String, JoinHandle<()>>>>;
 
-/// Per-slug build state. Replaces the prior `HashMap<slug, JoinHandle>`
-/// which only tracked the debounce window — once the inner task had
-/// passed the `sleep(LOCAL_BUILD_DEBOUNCE)` and started `run_live_build`,
-/// the slot looked free to another scheduler and a parallel build would
-/// spawn. The trial-run install retry-thrash bug (round-3 excalidraw,
-/// dashy, rocketchat: 5+ concurrent `yarn install` processes racing on
-/// EEXIST symlinks) was the loudest symptom of that. The state machine
-/// here makes the slot held for the whole build lifecycle so a second
-/// trigger arriving mid-build collapses into a single follow-up.
+/// Per-slug build state machine. Holding the slot for the full build lifecycle
+/// prevents concurrent installs/builds for the same slug; triggers arriving
+/// mid-build collapse into a single follow-up.
 enum BuildSlot {
-    /// Build is in the 500ms debounce window. Replacing this slot with
-    /// a new Pending aborts the prior task so the latest save wins.
+    /// In the 500ms debounce window; a newer trigger aborts the prior task.
     Pending(JoinHandle<()>),
-    /// `run_live_build` is currently executing. A new schedule arriving
-    /// here flips `followup_queued` to `true` and returns rather than
-    /// spawning a parallel build. When the running build completes, if
-    /// `followup_queued` is true the build_loop re-schedules itself —
-    /// collapsing N rapid triggers into one follow-up regardless of N.
+    /// `run_live_build` is executing; further triggers set `followup_queued = true`
+    /// so at most one follow-up runs on completion.
     Running { followup_queued: bool },
 }
 
 /// Per-slug build coordination. See [`BuildSlot`] for the lifecycle.
 type PendingLocalBuilds = Arc<AsyncMutex<HashMap<String, BuildSlot>>>;
 
-/// Debounce window for `kind: live` rebuilds. Tighter than the validator's
-/// 3s because the engineer is editing live and expects the canvas to flip
-/// within ~2s of save; the build itself takes most of that budget.
+/// Debounce window for `kind: live` rebuilds.
 const LOCAL_BUILD_DEBOUNCE: Duration = Duration::from_millis(500);
 
-/// Cap on the exponential-backoff growth applied to `LOCAL_BUILD_DEBOUNCE`
-/// after consecutive failures. Past this point we give up backing off
-/// further — the user almost certainly needs to read the failure and edit
-/// something, no number of retries will fix it on their behalf. 5 min is
-/// long enough that the daemon isn't burning CPU on hopeless retries,
-/// short enough that the next save still triggers a build within a coffee
-/// break.
+/// Cap on exponential backoff applied to `LOCAL_BUILD_DEBOUNCE` after consecutive failures.
 const LOCAL_BUILD_BACKOFF_CAP: Duration = Duration::from_secs(5 * 60);
 
 /// What a build request is, for counting rebuild loops.
@@ -146,22 +99,16 @@ enum BuildRequest {
     Other,
 }
 
-/// Where a build request came from.
-///
-/// It decides two things a watcher-driven build must not get: the reserved
-/// concurrency lane, and exemption from the failure backoff. A user who clicks
-/// Rebuild on a slug that has failed four times is asking to see the failure
-/// again *now* — making them wait out an eight-minute exponential backoff is
-/// the machine arguing with them (issue #265).
+/// Origin of a build request. `Manual` gets the reserved concurrency lane and
+/// bypasses failure backoff.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BuildTrigger {
     /// A file event, a poll, or the resume sweep.
     Watch,
-    /// A design system on this computer has no build yet. Nothing has
-    /// changed since a running build started, so a running build answers
-    /// this request and no second build is queued after it.
+    /// Initial build for a registered design system with no published bundle yet;
+    /// satisfied by an already-running build without queueing a follow-up.
     Initial,
-    /// The user asked for this slug by name.
+    /// Explicitly requested by the user.
     Manual,
 }
 
@@ -650,18 +597,9 @@ impl WorkspaceSyncEngine {
         list.iter().any(|(_, p)| p == path)
     }
 
-    /// Install a callback that fires whenever in-memory DS state mutates
-    /// in a way the UI cares about — see [`Self::emit_state_change`].
-    /// Idempotent: only the first call wins, so reconciles can blindly
-    /// re-set without juggling old closures. CLI-only daemons skip this
-    /// entirely; tray sets it once at engine startup.
-    ///
-    /// Fires one synthetic emit immediately on install so callers that
-    /// install the emitter AFTER `start()`'s initial `pull_and_apply` (the
-    /// reconcile_projects pattern) still surface the freshly-populated
-    /// state to the UI without waiting for the next mutation. The emit
-    /// goes through the closure's normal coalesce/throttle, so a frontend
-    /// that subscribes during the throttle window catches the event.
+    /// Install a callback fired on in-memory DS state changes (idempotent; first
+    /// call wins). Fires one synthetic emit immediately so callers installing
+    /// after `start()`'s initial pull still observe the populated state.
     pub fn set_state_change_emitter(
         &self,
         emitter: Box<dyn Fn() + Send + Sync>,
@@ -677,15 +615,8 @@ impl WorkspaceSyncEngine {
         }
     }
 
-    /// Public, owned snapshot of every DS the engine currently tracks for
-    /// this workspace, slug-sorted. Drives the tray's "Design systems on
-    /// this machine" panel — joined against the per-machine registry +
-    /// per-repo sidecar to produce the final per-row UI shape. Built-in
-    /// rows are included so callers can filter on `is_local` / `builtin_key`
-    /// as needed.
-    ///
-    /// Hands back owned strings so the caller can release the lock and
-    /// move on to async work without LIFETIMEs leaking out of the engine.
+    /// Owned, slug-sorted snapshot of every tracked DS (including built-ins) for
+    /// the tray UI, avoiding holding locks across async work.
     pub fn ds_snapshot_public(&self) -> Vec<DsRowSnapshot> {
         let phase = lock_recover(&self.build_phase);
         let own_last_build = lock_recover(&self.own_last_build);
@@ -768,16 +699,9 @@ impl WorkspaceSyncEngine {
         self.emit_state_change();
     }
 
-    /// Optimistically refresh `published_bundle` after a successful local
-    /// build. Lets the next debounced fire short-circuit on hash match
-    /// without waiting for the next poll to bring the authoritative
-    /// server copy back. Quietly drops if the slug isn't known yet (race
-    /// with a fresh `init-live` whose row hasn't polled in).
-    ///
-    /// Also stamps `last_self_published[slug] = js_hash` so the next pull
-    /// can tell "the hash on the server is one we just published" from
-    /// "another daemon overwrote our publish" — see
-    /// `detect_foreign_publish` in `pull_and_apply`.
+    /// Optimistically refresh `published_bundle` and `last_self_published` after
+    /// a local build so subsequent debounced builds can short-circuit on hash
+    /// match and `detect_foreign_publish` can distinguish self vs foreign publishes.
     pub fn record_local_publish(
         &self,
         slug: &str,
@@ -832,15 +756,8 @@ impl WorkspaceSyncEngine {
         self.emit_state_change();
     }
 
-    /// Schedule a validator run for the given slug. Fire-and-forget: the
-    /// watcher should not await this, so a slow esm.sh fetch doesn't
-    /// block the user's next save. Per-slug debounced (3s) — rapid
-    /// successive edits coalesce into a single Node subprocess spawn,
-    /// always validating the *most recent* YAML.
-    ///
-    /// Source defaults to `DaemonWatcher`; the periodic health check
-    /// calls the inner `run_validation_now` path directly with
-    /// `DaemonHealth`.
+    /// Fire-and-forget 3s-debounced validator run (`ValidatorSource::DaemonWatcher`)
+    /// so rapid saves coalesce into one Node subprocess spawn.
     pub fn schedule_validate(self: Arc<Self>, slug: String, yaml: String) {
         let engine = Arc::clone(&self);
         tokio::spawn(async move {
@@ -865,26 +782,13 @@ impl WorkspaceSyncEngine {
         });
     }
 
-    /// Schedule a `kind: live` rebuild for the given slug. Mirrors
-    /// [`Self::schedule_validate`] but with a tighter (500ms) debounce
-    /// because the engineer is editing live and the canvas waits on the
-    /// republish before the change shows up.
-    ///
-    /// Bundle work runs in `live_source::build_loop::run_live_build`,
-    /// which handles the no-op-if-unchanged check, the upload, and the
-    /// `publishLocalBundle` mutation. Errors are logged here — Phase 4
-    /// will promote them into structured `_status.md` entries so
-    /// engineers see the classified Vite log without tail-following the
-    /// daemon's tracing output.
+    /// Schedule a 500ms-debounced `kind: live` rebuild for `slug` via
+    /// `live_source::build_loop::run_live_build`.
     pub fn schedule_live_build(self: Arc<Self>, slug: String) {
         self.schedule_live_build_with(slug, BuildTrigger::Watch);
     }
 
-    /// `schedule_live_build`, but saying where the request came from.
-    ///
-    /// Split out rather than adding a parameter to the public verb because the
-    /// eight existing call sites are all watcher-driven and reading `Watch` at
-    /// each of them would be noise. See [`BuildTrigger`] for what `Manual` buys.
+    /// `schedule_live_build`, specifying the [`BuildTrigger`] origin.
     pub fn schedule_live_build_with(self: Arc<Self>, slug: String, trigger: BuildTrigger) {
         self.schedule_live_build_inner(slug, trigger, BuildRequest::Other);
     }
@@ -899,12 +803,8 @@ impl WorkspaceSyncEngine {
     fn schedule_live_build_inner(self: Arc<Self>, slug: String, trigger: BuildTrigger, request: BuildRequest) {
         let engine = Arc::clone(&self);
         tokio::spawn(async move {
-            // Acquire the slot lock up-front so we can atomically read +
-            // mutate the state. Holding the mutex while we spawn the
-            // inner task is fine — `tokio::spawn` returns immediately
-            // and only the spawned future awaits; the lock is dropped
-            // before the inner task ever tries to re-acquire it for
-            // its Pending→Running transition.
+            // Hold the slot lock across spawn (tokio::spawn does not await, so
+            // the lock drops before the task attempts Pending→Running).
             let mut slots = engine.pending_local_builds.lock().await;
             if trigger == BuildTrigger::Initial && matches!(slots.get(&slug), Some(BuildSlot::Running { .. })) {
                 // The running build is the first build this asks for.
@@ -946,11 +846,7 @@ impl WorkspaceSyncEngine {
                 let engine = Arc::clone(&engine);
                 let slug = slug.clone();
                 async move {
-                    // Read the current consecutive-failure count
-                    // and pick the effective debounce. After 3+
-                    // failures the wait grows exponentially up to a
-                    // 5-min cap — saves the daemon from a tight
-                    // file-event → fail → retry loop on broken DSes.
+                    // Apply exponential backoff after 3+ consecutive failures (capped at 5m).
                     let prev_failures = *engine
                         .consecutive_build_failures
                         .lock()
@@ -968,23 +864,9 @@ impl WorkspaceSyncEngine {
                         );
                     }
                     sleep(effective_debounce).await;
-                    // First-build race fix: the watcher's reconcile fires
-                    // `schedule_live_build` within ~3s of `statecraft
-                    // import` exiting, but the CLI's three-way write
-                    // (sidecar → registry → Backend row) returns before
-                    // the engine's `known` cache has been refreshed via
-                    // its poll cycle. Without synchronisation, the
-                    // build_loop's `known_for_slug` lookup misses and
-                    // the build errors out with "registered locally
-                    // but server hasn't acknowledged yet" — defeating
-                    // the whole point of the watcher trigger. Force a
-                    // pull here when `known` is missing this slug so
-                    // we wait for the Backend roundtrip before
-                    // proceeding. Cheap (one HTTP call) and only paid
-                    // when actually racing. Non-fatal on error — the
-                    // build_loop's own error surface handles a still-
-                    // missing row, and the next poll cycle will catch
-                    // up via the belt-and-braces path.
+                    // Close the first-build race: if the watcher fired before the
+                    // poll loop observed a newly registered row, force a pull so
+                    // `known_for_slug` finds it. Non-fatal on error.
                     if engine.known_for_slug(&slug).is_none() {
                         tracing::debug!(
                             "[ws:{}] `known` missing slug `{slug}` pre-build — forcing pull_now to close the first-build race",
@@ -1096,19 +978,13 @@ impl WorkspaceSyncEngine {
                         queued && build_echo::followup_needed(&engine.workspace_id, &slug)
                     };
                     if should_followup {
-                        // INFO: this is the second of the two paths that could
-                        // schedule a build without saying so, and between them
-                        // they ran an endless rebuild loop that read as having
-                        // no cause at all (#273). One line per follow-up, which
-                        // is one per build.
+                        // Log at INFO so every follow-up build has a clear trigger in logs.
                         tracing::info!(
                             "[ws:{}] firing queued follow-up build for {slug}",
                             engine.workspace_id
                         );
-                        // The follow-up inherits the trigger. A save that
-                        // lands while a manual rebuild is running came from a
-                        // user who is sitting there watching it, so it keeps
-                        // the lane and the backoff exemption.
+                        // Inherit the trigger so a save during a manual rebuild keeps
+                        // the manual lane and backoff exemption.
                         Arc::clone(&engine).schedule_live_build_inner(slug, trigger, BuildRequest::FollowUp);
                     }
                 }
@@ -1190,17 +1066,9 @@ impl WorkspaceSyncEngine {
         }
     }
 
-    /// Periodic health tick: walk every non-builtin DS in the workspace,
-    /// re-run the validator against its current YAML, publish if the
-    /// verdict changed. Built-ins are skipped — their YAML is reset by
-    /// `seedBuiltins` on every workspace load, so a health-check
-    /// regression on them is never actionable.
-    ///
-    /// Sequential inside the tick so we don't spawn N Node subprocesses
-    /// at once. Per-DS duration is bounded by the validator's own 60s
-    /// timeout, so total per-tick budget is `n_ds * 60s`. Infra failures
-    /// (node missing, timeout) log and continue — we'd rather keep the
-    /// old status than replace it with uninformative infra noise.
+    /// Periodic health tick: sequentially re-validate every non-builtin DS and
+    /// publish only when `ok` changes. Built-ins are skipped (`seedBuiltins`
+    /// resets them), and infra errors leave the prior status untouched.
     async fn run_periodic_health_check(self: &Arc<Self>) {
         let snapshot = self.ds_snapshot();
         let total = snapshot.len();
@@ -1229,13 +1097,9 @@ impl WorkspaceSyncEngine {
                 continue;
             };
 
-            // For `kind: live`, the validator only proves the MANIFEST is
-            // valid — not that a bundle builds/renders. A live DS that has
-            // never published would otherwise flip its build FAIL to a bare
-            // "OK — checked by daemon-health" with no `Last published:` line,
-            // masking that the canvas has nothing to render (issue #173).
-            // Carry the failure forward until a publish succeeds; OK→FAIL
-            // regressions (manifest broke) still flow through below.
+            // For unpublished `kind: live` rows, a passing manifest validation
+            // must not overwrite a build failure with OK (manifest regressions
+            // still propagate).
             if result.ok
                 && published_bundle.is_none()
                 && crate::live_source::yaml_is_live_source(&yaml)
@@ -1299,13 +1163,8 @@ impl WorkspaceSyncEngine {
         }
     }
 
-    /// Snapshot every known DS as `(slug, yaml, status, published_bundle,
-    /// foreign_publish_observed_at)` in a stable (slug-sorted) order.
-    /// Both reference-md and status-md generation read from the same
-    /// snapshot to stay in sync on any given tick. The bundle and
-    /// foreign-publish fields are both `None` for every source kind
-    /// other than `kind: live`. The `build_phase` field is `Some` only
-    /// when a `kind: live` build is mid-flight for that slug.
+    /// Slug-sorted snapshot of every known DS, shared by `_reference.md` and
+    /// `_status.md` generation so both stay consistent on a given tick.
     fn ds_snapshot(
         &self,
     ) -> Vec<(
@@ -1342,12 +1201,7 @@ impl WorkspaceSyncEngine {
         v
     }
 
-    /// Mark `slug`'s in-flight build as being in `phase`. Called from
-    /// the build loop at phase transitions; cheap (one HashMap insert
-    /// + epoch-time read). The caller should pair this with
-    /// `clear_build_phase` on success or failure so `_status.md` doesn't
-    /// keep showing "currently: vite (52m elapsed)" after the build
-    /// finished.
+    /// Record `slug`'s current build phase; pair with `clear_build_phase` on finish.
     pub fn mark_build_phase(&self, slug: &str, phase: &str) {
         let now_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -1368,12 +1222,7 @@ impl WorkspaceSyncEngine {
         self.emit_state_change();
     }
 
-    /// Regenerate `_design-systems/_reference.md` from the in-memory DS
-    /// catalog. Idempotent — a no-op when the content is unchanged.
-    ///
-    /// Lives at `<ds_folder>/_reference.md`. The workspace watcher filters by
-    /// `.yaml` extension so it'll drop the event regardless, but stamping
-    /// keeps it obviously a daemon write for any future routing logic.
+    /// Idempotently regenerate `<ds_folder>/_reference.md` from `known`.
     pub fn write_reference_md(&self) -> Result<()> {
         if !crate::folder_links::in_sync_folder(&self.ds_folder) {
             return Ok(());
@@ -1390,10 +1239,7 @@ impl WorkspaceSyncEngine {
         Ok(())
     }
 
-    /// Regenerate `_design-systems/_status.md` from the in-memory DS
-    /// catalog. The validation-status dossier agents read to find out
-    /// whether a DS they just edited actually renders. Same idempotency
-    /// story as `write_reference_md`.
+    /// Idempotently regenerate `<ds_folder>/_status.md` from `known`.
     pub fn write_status_md(&self) -> Result<()> {
         if !crate::folder_links::in_sync_folder(&self.ds_folder) {
             return Ok(());
@@ -1407,22 +1253,11 @@ impl WorkspaceSyncEngine {
         Ok(())
     }
 
-    /// Pull current design systems and reconcile with `known` + disk.
-    /// Returns `true` if anything changed (signals the caller to reset
-    /// back-off to the minimum poll interval).
+    /// Pull current design systems via a two-phase fetch (meta listing, then
+    /// batched body fetch for stale rows) and reconcile `known` + disk.
     ///
-    /// Two-phase fetch: first a cheap meta listing to detect deletions and
-    /// find rows with newer `updatedAt`; then a batched body fetch for just
-    /// the stale rows. Idle polls move only a handful of bytes instead of
-    /// every yaml body in the workspace.
-    ///
-    /// Build-on-discovery: a freshly init-live'd `kind: live` slug shows
-    /// up here as a new row with `published_bundle: None`. We schedule its
-    /// first build immediately (instead of waiting for a file-change event
-    /// from the watcher) so the user / agent doesn't sit looking at the
-    /// resolver's "hasn't been published yet" placeholder. Returns the list
-    /// of slugs that need an initial build; caller schedules them once it
-    /// has an `Arc<Self>`.
+    /// Returns `true` if anything changed (resets poll backoff). Newly
+    /// discovered unpublished `kind: live` rows are scheduled for an initial build.
     async fn pull_and_apply(self: &Arc<Self>) -> Result<bool> {
         // With the sync folder gone, writing would make a second one.
         if !crate::folder_links::in_sync_folder(&self.ds_folder) {
@@ -1651,17 +1486,9 @@ impl WorkspaceSyncEngine {
             self.emit_state_change();
         }
 
-        // Belt-and-braces: schedule an initial build for any registered
-        // local slug whose row exists in `known` but has never been
-        // published, exactly once per engine session. The primary trigger
-        // for first builds is `needs_initial_build` above (which fires
-        // when a brand-new local-source row appears in `pull_and_apply`),
-        // but races between the CLI's three-way write (sidecar →
-        // registry → Backend) and a poll arriving mid-write left us with
-        // slugs that never got their initial build. The session-scoped
-        // `auto_built_slugs` set means we don't hot-loop on a slug whose
-        // build keeps failing — once we've fired one, the watcher takes
-        // over for save-driven rebuilds.
+        // Fallback: schedule a one-shot initial build for any registered local
+        // slug in `known` that has never published (guarded per-session by
+        // `auto_built_slugs` so failing builds do not hot-loop).
         self.schedule_unbuilt_local_slugs().await;
 
         Ok(any_changed)
@@ -1730,18 +1557,9 @@ fn now_ms() -> f64 {
         .unwrap_or(0.0)
 }
 
-/// Pure-function decision for "should we record a foreign-publish
-/// observation right now?" Extracted so the contention path is unit-
-/// testable without spinning up a real Backend round trip.
-///
-/// Returns the timestamp to stamp on `KnownDs.foreign_publish_observed_at`:
-/// - `Some(now())` when the server hash differs from our last self-
-///   published hash (genuine contention)
-/// - `prior_observation` when there's no fresh evidence — keeps the
-///   warning visible for its 5-minute display window across subsequent
-///   polls that just see the same foreign hash again
-/// - `None` when we have no published_bundle to compare against, or no
-///   self-publish history yet (first-ever observation isn't contention)
+/// Pure decision for `KnownDs.foreign_publish_observed_at`:
+/// - `Some(now())` when `server_hash != self_hash` (another daemon published)
+/// - `prior_observation` otherwise (keeps the 5-minute warning alive across polls)
 fn detect_foreign_publish(
     server_hash: Option<&str>,
     self_hash: Option<&str>,
@@ -1887,9 +1705,7 @@ mod tests {
 
     #[test]
     fn a_manual_trigger_never_waits_out_the_backoff() {
-        // Issue #265. The backoff exists to stop the daemon retrying a hopeless
-        // repo on every save; it was never meant to apply to a person clicking
-        // Rebuild, who is asking to see the failure again now.
+        // Manual rebuilds bypass failure backoff; watch triggers still back off.
         assert_eq!(
             compute_effective_debounce(10, BuildTrigger::Manual),
             LOCAL_BUILD_DEBOUNCE,

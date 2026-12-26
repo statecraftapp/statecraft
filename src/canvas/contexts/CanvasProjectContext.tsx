@@ -1,26 +1,8 @@
 /**
- * Canvas-side `useProject()` provider.
- *
- * Mirrors the editor's ProjectContext surface (interface lives in
- * `src/store/projectContextValue.ts`) so canvas-bundle copies of
- * frame-host components can be dropped in without per-bundle import
- * branching.
- *
- * Data sources:
- *   - Project content (states / transitions / comments / etc.) comes from
- *     the bridged Y.Doc via `useCanvasProject()`.
- *   - Ephemeral editor-style state (active element, hover, drag,
- *     placement modes, etc.) is local to the canvas iframe and backed by
- *     plain `useState`. Selection events flow back to the editor via the
- *     selection port (task #6).
- *
- * Mutation surface (phase 5d-step4): all Y.Doc-touching writes mirror the
- * editor's `ProjectContext` implementation, scoped to the canvas's local
- * doc. Updates flow back to the editor via the docPort bridge with
- * `ORIGIN_LOCAL` tagging, and the editor relays them to Backend from
- * `useProjectYDoc.attachLocalHandler`. Actions that need Backend auth
- * (project CRUD, navigation, fixtures, comment notification) stay as
- * stubs, because the editor still owns those code paths.
+ * Canvas-side `useProject()` provider mirroring `src/store/projectContextValue.ts`.
+ * Project content comes from the bridged Y.Doc; ephemeral UI state is local
+ * `useState` bridged via the selection port. Y.Doc writes flow back to the
+ * editor over `docPort` with `ORIGIN_LOCAL`, while Backend-auth actions stay stubs.
  */
 
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react'
@@ -128,9 +110,8 @@ export const CanvasProjectProvider: React.FC<{ children: React.ReactNode }> = ({
   // it via the selection envelope; canvas reads it to switch the
   // dataSource in Canvas.tsx (snapshot's frozen data vs live project).
   const [activeSnapshotId, setActiveSnapshotIdState] = useState<string | null>(null)
-  // Mirrors the editor's design-system preview override (issue #164). Bridged
-  // rather than derived: it's editor-side session state with no other route
-  // into the canvas realm.
+  // Mirrors the editor's design-system preview override (editor-side session
+  // state with no other route into the canvas realm).
   const [isPreviewing, setIsPreviewingState] = useState<boolean>(false)
   // Body for the snapshot being viewed, bridged from the editor (snapshot
   // bodies are externalized to Backend, which this bundle cannot read). Injected
@@ -383,13 +364,10 @@ export const CanvasProjectProvider: React.FC<{ children: React.ReactNode }> = ({
     if (backfillStatePids(ydoc, ORIGIN_LOCAL)) setBackfilledProjectId(bridgedProject.id)
   }, [ydoc, bridgedProject?.id, backfilledProjectId])
 
-  // --- Undo/redo proxy to the editor's authoritative stack (issue #93) ---
-  // The canvas has no UndoManager of its own. A split stack made Cmd+Z "skip"
-  // changes: canvas edits reach the editor as ORIGIN_FROM_CANVAS and never
-  // entered the editor's stack, and vice versa. Now both surfaces' edits live
-  // on one stack (the editor's). Here the toolbar buttons + keyboard shortcut
-  // post undo/redo commands to the editor, and `canUndo`/`canRedo` reflect the
-  // editor's stack via inbound `undo-state` broadcasts.
+  // --- Undo/redo proxy to the editor's authoritative stack ---
+  // Canvas has no UndoManager of its own so editor and canvas edits share one
+  // stack; shortcuts/buttons post commands to the editor and `canUndo`/`canRedo`
+  // mirror inbound `undo-state` broadcasts.
   const [canUndo, setCanUndo] = useState(false)
   const [canRedo, setCanRedo] = useState(false)
 
@@ -701,18 +679,9 @@ export const CanvasProjectProvider: React.FC<{ children: React.ReactNode }> = ({
   }, [withYDoc])
 
   // --- Snapshots ---
-  // Canvas can create/restore/delete snapshots that mutate the Y.Doc.
-  // The "current snapshot" route mode is editor-only (URL-driven), so
-  // restoring from canvas just rewrites doc state; the editor's
-  // navigation stays in sync via the bridge.
-  // Snapshot bodies are externalized to Backend storage by the editor
-  // (store/ProjectContext), because uploading requires Backend/auth, which this
-  // cross-origin canvas bundle deliberately does not have. The shared
-  // ProjectContextType requires these methods, and they all mutate the shared
-  // Y.Doc, so to avoid reintroducing inline-body bloat into the synced doc these
-  // canvas-side copies write metadata only, with no inline `data`. In practice
-  // the Versions UI + chat that call them live editor-side, so these are parity
-  // placeholders; a snapshot created here would have no retrievable body.
+  // Snapshot bodies are externalized to Backend storage by the editor, which
+  // this cross-origin canvas bundle has no auth for. These parity placeholders
+  // write metadata only (no inline `data`) so they don't bloat the Y.Doc.
   const createSnapshot = useCallback((name?: string, description?: string) => {
     if (!ydoc) return undefined
     const snapshotId = `snap-${Date.now()}`
@@ -855,18 +824,9 @@ export const CanvasProjectProvider: React.FC<{ children: React.ReactNode }> = ({
   }, [withYDoc])
 
   // --- Comments ---
-  // One of the two canvas writes that do not go straight into the Y.Doc (the
-  // other is `addStickyNote` below, for the same reason).
-  //
-  // A comment carries an identity: an author name and a `createdBy` user id.
-  // This bundle is cross-origin with no Backend auth, so it has neither. It
-  // used to write the comment here and stamp `author: 'Anonymous'`, so every
-  // comment made on the canvas was unattributed and notified nobody.
-  //
-  // So the content goes up the command port and the editor's own `addComment`
-  // does the write, where `currentUser`, the snapshot scope, and the
-  // notifyComment mutation all live. It lands back here through the doc port
-  // like any other update, so there's nothing to await.
+  // Routed over the command port to the editor's `addComment` (like
+  // `addStickyNote`) because this cross-origin canvas bundle has no Backend auth
+  // for `currentUser`, snapshot scope, or notifications; updates return via docPort.
   const addComment = useCallback(
     (commentData: Omit<Comment, 'id' | 'timestamp' | 'resolved' | 'author' | 'snapshotId'>) => {
       const ports = getActiveCanvasPortsCanvasSide()

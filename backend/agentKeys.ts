@@ -15,12 +15,10 @@ import { encryptSecret, decryptSecret, type SecretBlob } from './lib/secretBox';
 import { serverLlmSummary } from './serverSetup';
 
 // -----------------------------------------------------------------------------
-// Bring-your-own Anthropic key. Stored AES-GCM encrypted at rest under
-// AGENT_KEY_ENC_SECRET; only `last4` is ever returned to the client. The
-// decrypted key travels to the worker only over the service-token channel,
-// never to the browser. Encrypt and decrypt happen in Backend actions so the
-// IV comes from non-deterministic randomness. The crypto itself lives in
-// lib/secretBox, shared with the integration-credentials path.
+// Bring-your-own LLM key, stored AES-GCM encrypted at rest under
+// AGENT_KEY_ENC_SECRET (via `lib/secretBox`); only `last4` is returned to the
+// client. The decrypted key travels to the worker only over the service-token
+// channel, never to the browser.
 // -----------------------------------------------------------------------------
 
 function encSecret(): string {

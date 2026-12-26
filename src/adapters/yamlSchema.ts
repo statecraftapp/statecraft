@@ -94,20 +94,10 @@ const PropSchemaZ = z.object({
   group: z.enum(['layout', 'typography', 'appearance', 'content', 'state']).optional(),
 });
 
-// How a component maps onto a concrete HTML element + class set. Only
-// consulted when the enclosing design system declares `source: { css: true }`.
-// The resolver walks `components[]`, and for each entry with a `cssMapping`
-// it synthesises a small React wrapper that renders `cssMapping.tag`, merges
-// class contributions from variants and user-supplied className, and spreads
-// every remaining prop as an HTML attribute. Components without a mapping in
-// a css-source design fall through to native-HTML behaviour (react-live
-// handles lowercase tag names natively).
-//
-// `variants` maps a prop name to either a string (boolean-style variant:
-// truthy prop adds the class) or a value→class map (enum-style variant:
-// prop value indexes into the class map). Prop names referenced by
-// `variants` should appear in `props` so the Properties panel can surface
-// the right editor.
+// Maps a component onto an HTML element + classes when `source: { css: true }`.
+// The resolver synthesises a React wrapper for `cssMapping.tag`, merging
+// variant classes (boolean string or enum map) with `className` and spreading
+// remaining props. Components without a mapping fall through to native HTML.
 const CssMappingZ = z.object({
   tag: z.string().min(1),
   defaultClass: z.string().optional(),
@@ -195,29 +185,11 @@ const TokensZ = z
   })
   .default({});
 
-// Provider prop values can reference module exports and factory calls so
-// things like `createTheme({...})` and `theme.darkAlgorithm` can be expressed
-// in pure YAML:
-//
-//   props:
-//     theme:
-//       $factory: createTheme   # calls mod.createTheme(...$args)
-//       $args:
-//         - palette: { mode: dark }
-//     algorithm:
-//       $ref: theme.darkAlgorithm  # resolves to mod.theme.darkAlgorithm
-//
-// The resolver recursively walks every prop value replacing $ref/$factory
-// objects with actual module exports. Non-marker objects and arrays pass
-// through verbatim, so regular JSON/YAML structures work unchanged.
-//
-// `providers` is a nested chain: providers[0] is outermost, each subsequent
-// entry wraps the next one's output, and providers[N-1] wraps `children`.
-// This fits libraries that need multiple root-level providers (Chakra v3:
-// ChakraProvider > ColorModeProvider > ToastProvider). Each provider can
-// also declare `siblings`, rendered ahead of its wrapped content. Those cover
-// side-effect components that must live inside a provider but do not compose
-// as a wrapper (MUI's `<CssBaseline />`, Chakra's `<ColorModeScript />`).
+// Provider props support `$factory`/`$args` and `$ref` markers (recursively
+// resolved against module exports; plain values pass through verbatim).
+// `providers` nests outermost-first (`providers[0]` wraps `providers[1]` ...
+// wraps `children`), and each may declare `siblings` rendered ahead of its
+// wrapped content (e.g. `<CssBaseline />`, `<ColorModeScript />`).
 const SiblingZ = z.object({
   import: z.string().min(1),
   props: z.record(z.string(), z.unknown()).default({}),
@@ -279,42 +251,18 @@ const StyleCacheZ = z
   ])
   .default({ kind: 'none' });
 
-// Shared-peer specifiers that have to remain singletons between the host app
-// and every preview iframe. React and its scheduler carry the host → iframe
-// portal bridge that powers element selection, hover, and inline-edit; a
-// design system that brought its own React instance would evaluate in a
-// parallel React tree the host cannot see into. These cannot be overridden
-// via `peers:`.
-//
-// Routing libraries are locked for a related reason: the canvas mounts a
-// no-op `<MemoryRouter>` / `<Router>` per supported library above the DS
-// JSX, so DS components that consume `<Link>` etc. find a provider. The
-// provider only shares context with the DS bundle if both sides resolve
-// the routing package to the same module instance, which the host importmap
-// pin guarantees. A DS bringing its own routing version breaks that contract
-// and returns us to `useContext is null`.
-//
-// Derived from `HOST_PEERS` so the manifest is the single source of truth
-// (issue #74). Add a new locked specifier by flipping `locked: true` on
-// the relevant `PeerEntry`.
+// Singleton peers shared between host and preview iframe that cannot be
+// overridden via `peers:`: React/scheduler (host→iframe portal bridge for
+// selection/hover/inline-edit) and routing libraries (shared context with the
+// canvas's no-op router wrapper). Derived from `HOST_PEERS` (`locked: true`).
 export const LOCKED_PEER_SPECIFIERS: readonly string[] = HOST_PEERS.react
   .filter((entry) => entry.locked)
   .map((entry) => entry.specifier);
 
-// Optional per-design-system importmap entries. Merged with the host app's
-// default importmap at frame-mount time so a design system can bring its own
-// version of a shared peer (styled-components v6, @tanstack/react-query, an
-// unusual @emotion/react pin) without forcing the whole editor to bump. As of
-// issue #276 that merge really does override a non-locked host pin, in both
-// frame builders, via `buildFrameImportmapEntries`.
-//
-// The guard is `isLockedPeerSpecifier`, not `LOCKED_PEER_SPECIFIERS.includes`.
-// It covers both frameworks (one schema serves React and Vue, and at
-// validation time the framework is not always settled) and it matches the
-// trailing-slash subpath prefixes, so `react/jsx-runtime` — carried as its own
-// unlocked `PeerEntry` for the externals list — cannot be repointed to a second
-// React. `LOCKED_PEER_SPECIFIERS` remains the React-only list the docs and
-// `check-peer-parity.ts` quote.
+// Per-DS importmap entries merged over non-locked host pins via
+// `buildFrameImportmapEntries`. Guarded by `isLockedPeerSpecifier` (covering
+// both React and Vue plus subpath prefixes like `react/jsx-runtime`) rather
+// than `LOCKED_PEER_SPECIFIERS.includes`.
 const PeerZ = z.object({
   specifier: z
     .string()
@@ -409,24 +357,10 @@ export const SourceZ = z.discriminatedUnion('kind', [
     host: z.string().min(1),
   }),
   z.object({
-    // `live` sources are continuously rebuilt by the daemon from the user's
-    // working tree and uploaded to Backend storage. The bundle pointer
-    // (`bundleStorageId`/`bundleCssStorageId`) lives on the Backend
-    // `designSystems` row and is updated by the daemon on every successful
-    // build, so the YAML body itself stays stable across re-publishes.
-    // Collaborators fetch from Backend storage, never from the engineer's
-    // machine.
-    //
-    // A note on spelling. `kind: 'live'` is the normalised form: what
-    // `SourceInputZ.transform` produces and what the rest of the code
-    // reads. A manifest may not be written that way. The author writes the
-    // flag `live: true`, and `SourceInputZ` has no `kind` key at all, so
-    // `source: { kind: live }` fails with "source must specify `none: true`,
-    // `css: true`, `npm`, `host`, or `live: true`". That trips people up
-    // because every doc, comment and error message in this codebase calls
-    // these "`kind: live` design systems", so the Rust loader now rejects the
-    // wrong spelling at `--dry-run` (`source_block_is_valid` in
-    // `live_source/manifest.rs`) rather than letting it reach a publish.
+    // Rebuilt by the daemon and uploaded to Backend storage (`bundleStorageId`/
+    // `bundleCssStorageId` on the `designSystems` row, keeping YAML stable).
+    // Note: `kind: 'live'` is the normalized output of `SourceInputZ`; authors
+    // write `live: true` in YAML (validated by `source_block_is_valid` in Rust).
     kind: z.literal('live'),
   }),
 ]);
@@ -571,15 +505,9 @@ const HandoffZ = z
   })
   .optional();
 
-// Build configuration for repo-authored manifests, consumed by the desktop
-// daemon and by `statecraft design-system publish`. Identifies what the bundle is: entry,
-// framework, optional frame wrapper. As of issue #49 the "how to build"
-// half (install config, aliases, resolveConditions, scssShared, defines)
-// also lives in the manifest, as top-level siblings of `build:`, making
-// `statecraft.yaml` the single source of truth for the build. All of these
-// are CI-only: the publish/import paths strip them before the row YAML is
-// stored, and the web editor ignores them at runtime (declared optional
-// below only so a full manifest validates cleanly if ever parsed pre-strip).
+// CI-only build config for repo-authored manifests, consumed by the desktop
+// daemon and `statecraft design-system publish`. Stripped before row YAML is
+// stored; declared optional here so full manifests validate pre-strip.
 const BuildZ = z
   .object({
     entry: z
@@ -743,18 +671,13 @@ export const DesignSystemYamlZ = z.object({
   // when bundle exports aren't represented here; `--strict-scope` fails on
   // mismatch.
   scope: z.array(z.string().min(1)).default([]),
-  // Optional exact Vue version (e.g. "3.5.13") for Vue design systems. A
-  // shared key (survives `strip_ci_only_blocks`): the build pins the scratch
-  // `@vue/compiler-sfc` to it and the canvas swaps the iframe runtime's
-  // `vue` esm.sh URL to match, so compiler and runtime agree (issue #177).
-  // Absent → host `DEFAULT_VUE_VERSION`. Ignored for React.
+  // Optional exact Vue version (e.g. "3.5.13") for Vue design systems. Survives
+  // `strip_ci_only_blocks`: pins `@vue/compiler-sfc` and the canvas iframe's
+  // `vue` esm.sh URL so compiler and runtime agree. Absent → `DEFAULT_VUE_VERSION`.
   vueVersion: z.string().optional(),
   build: BuildZ.optional(),
-  // CI-only build config (issue #49). The manifest carries these alongside
-  // `build:` as the single source of truth for the daemon + CI publish. The
-  // import/publish paths strip them before the row YAML is stored, so the
-  // editor never acts on them; declared optional here only so a full
-  // manifest validates cleanly if parsed before the strip pass.
+  // CI-only build config siblings of `build:`. Stripped before row YAML is
+  // stored; declared optional here so full manifests validate pre-strip.
   install: z
     .object({
       installCwd: z.string().optional(),
@@ -774,16 +697,9 @@ export const DesignSystemYamlZ = z.object({
       // checked. `workspaceBuildCommand` is never used as the check.
       verifyCommand: z.string().optional(),
       /**
-       * Scope → registry URL (issue #278). `default` (or `*`) sets the base
-       * registry; anything else is a scope, with a leading `@` optional.
-       *
-       * A company design system routinely routes its own scope at a private
-       * registry through a committed `.npmrc`, and its packages are just as
-       * routinely mirrored on public npm at matching versions — so a redirect
-       * is the whole of what an import needs. Before this key the only way to
-       * pass one was `installCommand`, which takes over the entire install
-       * line and so suppresses `packageManager` and `skipInstall`: a repo
-       * needing one override lost the whole install surface to get it.
+       * Scope → registry URL (`default` or `*` sets the base registry; leading `@`
+       * optional on scopes). Lets repos with a private `.npmrc` redirect scopes to
+       * public npm without replacing the whole install line via `installCommand`.
        */
       registry: z.record(z.string(), z.string()).optional(),
     })
@@ -798,10 +714,8 @@ export const DesignSystemYamlZ = z.object({
     )
     .optional(),
   resolveConditions: z.array(z.string()).optional(),
-  // One path or several, prepended to every SCSS block in order. A list since
-  // issue #249, because a single `@import` can only satisfy one shared module
-  // and real setups inject functions + mixins + breakpoints. The scalar form
-  // is still accepted so existing manifests keep validating.
+  // One path or a list prepended to every SCSS block in order (scalar form
+  // kept for back-compat).
   scssShared: z.union([z.string(), z.array(z.string())]).optional(),
   // Directories on Sass's load path, so a shared file's own bare
   // `@use 'abstracts/mixins'` resolves.

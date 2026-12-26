@@ -1,36 +1,12 @@
-//! Validate the YAML a build is about to put on the design-system row against
-//! the schema the canvas enforces (issue #283).
+//! Validate the exact YAML bytes destined for a design-system row against the
+//! canvas's `DesignSystemYamlZ` schema (`src/adapters/yamlSchema.ts`) via the
+//! embedded `validator` bundle.
 //!
-//! The daemon reads `statecraft.yaml` through its own serde structs, which are
-//! a partial view: `ComponentRaw` reads `snippet` and nothing else, and
-//! `components` sits in `SERVER_OWNED_KEYS`, so the unknown-key warning pass
-//! deliberately says nothing about anything nested under it. The editor reads
-//! the same document through `DesignSystemYamlZ` in
-//! `src/adapters/yamlSchema.ts`, and that one is the authority at render time.
-//!
-//! Where the two disagreed, nothing reported it. A `components[].props` entry
-//! written as `type: enum`, or with `options:` as bare strings, built green,
-//! published, and reported `Status: **OK**` — and then the canvas refused the
-//! whole document and fell back to the placeholder adapter, so every frame in
-//! the workspace was blank with "Design system YAML invalid" repeated once per
-//! state. It cost two brownfield imports a full build-and-screenshot round trip
-//! on the same day.
-//!
-//! The schema was already written and the daemon was already shipping it: the
-//! `validator` embedded bundle is built from `yamlSchema.ts`. It just was not
-//! on this path. Its only callers validate the mirrored
-//! `_design-systems/<slug>.yaml` that the sync folder exposes for editing; a
-//! repo's own `statecraft.yaml` never went through it.
-//!
-//! So this is a missing call rather than a new check, and it deliberately
-//! validates the exact bytes that land on the row, and therefore the exact
-//! document the canvas will parse. That is `check_row_yaml`, and the caller
-//! decides what those bytes are: the daemon build loop mirrors
-//! `strip_ci_only_blocks(manifest.yaml)`, while `statecraft publish` uploads
-//! `--yaml-for-row` when it is set. Validating the manifest in that second
-//! case would miss the flow this issue is about — `--yaml-for-row` is the
-//! DS-import worker's finalize path, the one path that authors
-//! `components[].props` at all.
+//! The daemon's own serde structs only partially inspect `statecraft.yaml`
+//! (e.g. `components` is server-owned), so invalid `components[].props` would
+//! otherwise publish green and blank the canvas. Callers pass the exact bytes
+//! that land on the row: `strip_ci_only_blocks(manifest.yaml)` in the build
+//! loop, or `--yaml-for-row` in `statecraft publish`.
 
 use crate::live_source::manifest::Manifest;
 use crate::validator::{self, Outcome, ValidateOptions};
@@ -43,17 +19,12 @@ pub struct RowSchemaFailure {
 /// What the caller should do about the result.
 pub enum RowSchemaVerdict {
     /// The row YAML parses under the canvas's schema. `warnings` carries
-    /// anything the validator noticed that does not make the document invalid
-    /// — a self-referential `tokens:` entry, today (issue #301).
+    /// non-fatal validator findings (e.g. self-referential `tokens:` entries).
     Ok { warnings: Vec<crate::importer::BuildWarning> },
-    /// It does not. The build must fail: a green publish is the defect here,
-    /// and per the `defines:` precedent (issue #258) a key we recognise,
-    /// written in a shape the canvas refuses, cannot be a warning.
+    /// The row YAML is invalid under the canvas schema; the build must fail.
     Invalid(RowSchemaFailure),
-    /// The check could not run — Node missing, spawn failure, timeout. Never a
-    /// build failure: a check that cannot run has said nothing about the
-    /// manifest. It warns instead, because an unreported no-op is the whole of
-    /// what issue #275 cost.
+    /// The check could not run (Node missing, spawn failure, timeout). Never
+    /// fails the build; callers emit a warning instead.
     Unavailable { reason: String },
 }
 
@@ -117,9 +88,7 @@ pub fn unavailable_warning(reason: &str) -> crate::importer::BuildWarning {
 mod tests {
     use super::*;
 
-    /// A validator warning has to reach the build's warning channel, or the
-    /// whole point of #301 is lost: the entry is dropped either way, and the
-    /// only thing that tells anyone is this.
+    /// Validator warnings must reach the build's warning channel.
     #[test]
     fn a_validator_warning_becomes_a_build_warning() {
         let w = validator_warning(&crate::backend_client::DesignSystemStatusError {
@@ -134,18 +103,9 @@ mod tests {
         assert!(w.message.contains("Delete the entry."), "{}", w.message);
     }
 
-    /// The check must be silent on every manifest we know builds (issue #283).
-    ///
-    /// This is the calibration that decides whether the check is shippable at
-    /// all: it hard-fails a build, so one false positive stops a design system
-    /// that works today. Run against the sweep corpus — the same 30-odd real
-    /// manifests `real_manifests_have_no_misplaced_keys` uses — rather than
-    /// against a fixture written to pass.
-    ///
-    /// Note what it validates: `strip_ci_only_blocks` output, not the file.
-    /// The two are different documents and only the stripped one reaches the
-    /// canvas, so validating the file instead would fail on every `build:`
-    /// block in the corpus.
+    /// Every known-good manifest in the corpus must pass after
+    /// `strip_ci_only_blocks` (raw manifests contain `build:` blocks that never
+    /// reach the canvas).
     #[tokio::test]
     async fn real_manifests_pass_the_row_schema() {
         let corpus = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -174,8 +134,7 @@ mod tests {
                 Outcome::Ok(result) => {
                     failures.push(format!("{}: {}", path.display(), result.human_summary()));
                 }
-                // Node absent on this machine. Reporting that as a corpus
-                // failure would be a lie about the manifests.
+                // Node absent on this machine.
                 Outcome::InfraError { .. } => return,
             }
         }
@@ -186,15 +145,8 @@ mod tests {
         );
     }
 
-    /// And it must fire on the shapes that produced the issue. Without this
-    /// the corpus test above passes just as well with the check deleted.
-    ///
-    /// All three are drawn from the two brownfield imports that hit it:
-    /// `type: enum` (not a prop type), `options:` as bare strings rather than
-    /// `{label, value}` objects, and a `default:` key — of which only the
-    /// first two actually blank the canvas, since Zod drops the unknown third
-    /// in silence. That asymmetry is the reason this cost a build-and-
-    /// screenshot round trip to find.
+    /// Invalid prop types (`type: enum`) and bare-string `options:` must be
+    /// refused with their offending paths named.
     #[tokio::test]
     async fn a_bad_prop_schema_is_refused() {
         let yaml = r#"

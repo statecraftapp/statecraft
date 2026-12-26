@@ -1,36 +1,12 @@
-// The peers a `kind: live` bundle can ask for, compiled in rather than
-// resolved from disk.
+// Compiled-in peer modules for the standalone CLI `.mjs` render harness, which
+// has no `node_modules` on disk. Covers the closed identity-external set that
+// `kind: live` builds leave as bare imports; mirrors `REACT_IDENTITY_EXTERNALS`
+// and `VUE_IDENTITY_EXTERNALS` in `daemon/core/src/importer/bundler.rs`
+// (verified by `scripts/check-embedded-peers.ts`).
 //
-// The render harness normally resolves an unrecognised bare specifier through
-// `createRequire` into `services/journey-worker/node_modules`. The CLI ships
-// the same harness as one self-contained `.mjs` inside its binary, where there
-// is no `node_modules` to reach — so every specifier a bundle might emit has to
-// be in the graph already, and this module is what puts it there.
-//
-// The set is closed and short, which is the only reason this is possible at
-// all. Since issue #280 a `kind: live` build externalises only the identity
-// set: the packages where two copies in one frame is a broken frame rather than
-// a version disagreement. Everything else — the emotion stack,
-// styled-components, clsx, tailwind-merge, the Radix slot — is inlined at the
-// version the repo itself resolved, so it never appears as a bare import.
-//
-// Mirrors `REACT_IDENTITY_EXTERNALS` and `VUE_IDENTITY_EXTERNALS` in
-// `daemon/core/src/importer/bundler.rs`; `scripts/check-embedded-peers.ts`
-// set-compares the two, because a specifier added there and missed here fails
-// at check time with a message about `node_modules` that cannot be true of a
-// binary that has none.
-//
-// Two deliberate gaps, both reported rather than guessed:
-//
-//   - A `peers:` entry repoints a specifier at an esm.sh URL of the design
-//     system's choosing. We hold whatever version this binary was built with,
-//     which is a different module, so the honest answer is that the check does
-//     not cover it.
-//   - A `kind: npm` design system keeps the full externals set, so it can emit
-//     any of the dropped names above. Same answer.
-//
-// `next/*` is absent on purpose: `resolveNextShim` in `peerShims.ts` already
-// answers those, ahead of this table.
+// Deliberate gaps (reported rather than guessed): `peers:` esm.sh overrides and
+// `kind: npm` extra externals. `next/*` is omitted because `resolveNextShim` in
+// `peerShims.ts` handles those ahead of this table.
 
 import * as React from 'react';
 import * as jsxRuntime from 'react/jsx-runtime';

@@ -1,20 +1,8 @@
-//! `statecraft live register` action — registers a new `kind: live`
-//! design system from the engineer's working tree.
-//!
-//! Steps:
-//!   1. Validate slug shape (lower-case kebab, 3–32 chars).
-//!   2. Validate the entry file exists; convert to a repo-relative path.
-//!   3. Validate the optional frame-component file exists; convert too.
-//!   4. Refuse if the workspace already has a design system with this slug
-//!      and it isn't an idempotent re-init of the same `kind: live` row.
-//!   5. Upsert the per-machine registry (`<state-dir>/live-sources.json`).
-//!      Nothing is written into the repo for the registration.
-//!   6. Create the Backend `designSystems` row with starter YAML and no
-//!      bundle pointer (the daemon will publish on first build).
-//!
-//! Caller (`daemon/cli/src/main.rs`) is responsible for auth bootstrap +
-//! workspace resolution + interactive prompts (gitignore advisory etc.) so
-//! this function stays headless and testable.
+//! `statecraft live register` — registers a `kind: live` design system from a
+//! local checkout. Validates slug/entry/frame paths, upserts the per-machine
+//! registry (`<state-dir>/live-sources.json`) without writing to the repo, and
+//! creates the Backend `designSystems` row. Auth, workspace selection, and
+//! interactive prompts live in `daemon/cli/src/main.rs`.
 
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -58,8 +46,7 @@ pub struct InitLiveOutcome {
     pub generated_manifest: bool,
 }
 
-/// How `init_live` obtains the DS's `statecraft.yaml`, the single source
-/// of truth for the build (issue #49).
+/// How `init_live` obtains the DS's `statecraft.yaml` (single source of truth for the build).
 pub enum ManifestSource {
     /// Point at an existing committed manifest (`statecraft live register
     /// --manifest <path>`). Validated by `load_manifest`; the sidecar
@@ -321,11 +308,8 @@ pub async fn init_live(args: InitLiveArgs<'_>) -> Result<InitLiveOutcome> {
     registry::upsert(registry_entry)?;
 
     let framework_for_backend = if framework == "react" { None } else { Some(framework.as_str()) };
-    // Pin the row's slug to the one the daemon already honored locally
-    // (sidecar + registry + sync-folder filename). Without this the server
-    // re-derives the slug from `name`, so `--slug grommet --name "Grommet
-    // Storybook"` would mint a `grommet-storybook` row while everything local
-    // says `grommet`, a divergence that wedges the build loop (#183 Bug A).
+    // Pin the row's slug to the local one so the server does not re-derive a
+    // different slug from `name` and desync the build loop.
     let created: DesignSystemCreated = args
         .client
         .create_design_system(
@@ -334,11 +318,8 @@ pub async fn init_live(args: InitLiveArgs<'_>) -> Result<InitLiveOutcome> {
             &row_yaml,
             framework_for_backend,
             Some(args.slug.as_str()),
-            // Issue #244: a `kind: live` design system is a local repo, so tell
-            // the server that much, sending a label rather than the path.
-            // Component editing then accepts it; before, only the agentic
-            // brownfield importer ever set `repoSource`, so the primary local
-            // workflow was refused with "no repo on record".
+            // Record a folder label (not the path) so component editing sees
+            // this `kind: live` design system as backed by a local repo.
             Some(folder_label(&repo_root).as_str()),
         )
         .await
@@ -625,11 +606,7 @@ pub fn validate_slug(slug: &str) -> Result<()> {
 /// Resolve a user-provided path against the repo root, returning a
 /// `./`-prefixed forward-slash relative string suitable for the sidecar.
 fn resolve_repo_relative(repo_root: &Path, path: &Path, label: &str) -> Result<String> {
-    // Cheap pre-check before canonicalize so the error can name the
-    // exact path the user typed rather than relying on anyhow's chain
-    // (which historically dropped the leading context line: round-2
-    // typebot saw `No such file or directory (os error 2)` with no
-    // path at all).
+    // Pre-check before canonicalize so the error names the exact path typed.
     if !path.exists() {
         bail!(
             "{label} not found: `{}` does not exist (resolved against repo root `{}`). \
@@ -672,18 +649,9 @@ fn resolve_repo_relative(repo_root: &Path, path: &Path, label: &str) -> Result<S
     Ok(rel)
 }
 
-/// Normalise + validate the user-supplied install configuration. We trim
-/// strings, lowercase the package-manager value, check that `install_cwd`
-/// exists and is a directory, and apply the
-/// "installCommand suppresses the other three" rule. Any failure here is
-/// surfaced to the user before we touch the sidecar so a typo doesn't
-/// land on disk.
-///
-/// The `install_cwd` may contain `../` segments, because monorepo subpackage
-/// users routinely point install at a parent directory holding the
-/// `pnpm-workspace.yaml`. We canonicalise to verify it resolves to a real
-/// directory but store the user's original (relative) form so the sidecar
-/// travels cleanly across machines.
+/// Normalise and validate install configuration before persisting.
+/// `install_cwd` may use `../` segments (e.g. monorepo workspace roots); we
+/// canonicalise to verify it exists as a directory but store the relative form.
 fn validate_install_config(
     repo_root: &Path,
     cfg: InstallConfig,
@@ -960,13 +928,8 @@ fn validate_bundle_config(
         .collect();
     let css_engine_imports_replace_defaults = cfg.css_engine_imports_replace_defaults;
 
-    // Panda gate: per `feedback_avoid_backend_mutation_shortcuts`, fail
-    // loudly at init time when Panda is selected without a
-    // cssEngineImports entry. Panda's `@layer` directive CSS lives at
-    // a user-defined path; without it the published bundle has 0 KB
-    // CSS and the canvas renders unstyled. Surfacing the failure here
-    // (rather than at publish time) gives the engineer a clear next
-    // step before the sidecar gets persisted.
+    // Fail at init time when Panda is selected without `cssEngineImports`;
+    // otherwise Panda's `@layer` CSS is never imported and the bundle ships 0 KB CSS.
     if matches!(css_engine.as_deref(), Some("panda")) && css_engine_imports.is_empty() {
         bail!(
             "--css-engine panda requires at least one --css-engine-import pointing at \

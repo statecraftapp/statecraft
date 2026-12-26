@@ -1,31 +1,14 @@
 //! Node version checks and version-manager wrapping for builds.
 //!
-//! The daemon's bundler spawns `npm` / `pnpm` / `yarn` / `vite` and
-//! user-supplied install commands. The only place Statecraft reads a Node
-//! version from is the `node:` block of `statecraft.yaml`, which can also name
-//! a version manager to run it with. Statecraft does not read `.nvmrc`,
-//! `.node-version`, `volta.node` or `engines.node`: a repo's setup comes from
-//! `statecraft.yaml`, never from guesses about the repo's files.
+//! Node versions come solely from `statecraft.yaml`'s `node:` block (never
+//! `.nvmrc`, `.node-version`, or `engines.node`). Statecraft never installs
+//! Node automatically, except when `STATECRAFT_NODE_AUTO_FETCH=1` (container
+//! images) with `node.manager: volta` and an exact `major.minor.patch` version.
 //!
-//! Statecraft never installs Node and never searches for a version manager,
-//! with one opt-in exception: when `STATECRAFT_NODE_AUTO_FETCH=1` (set by the
-//! team-server container image, where nobody can run an install command by
-//! hand) and `node.manager` is `volta` with an exact `major.minor.patch`
-//! version, a missing version is fetched with `volta fetch`, which downloads
-//! the official Node build without changing any default.
-//!
-//!   1. [`choose_node`] decides. With no `node:` block the running Node is
-//!      used. With one, the running Node is used when it is that version.
-//!      Otherwise the block's manager runs the exact version, but only when
-//!      that version is already installed. A block with no manager only
-//!      checks the running Node.
-//!   2. [`build_command`] / [`build_sh_command`] wrap each spawn with the
-//!      manager named in `node:` when the running Node is not that version.
-//!
-//! None of the commands used here download Node: `fnm exec --using`,
-//! `nvm use`, `nvm which` and `fnm list` fail or report when a version is
-//! missing. `volta run` would download a missing version, so it is only used
-//! after `volta list` shows the version is already there.
+//! [`choose_node`] verifies the required version without downloading (`volta run`
+//! is only invoked after `volta list` confirms the version is present);
+//! [`build_command`] / [`build_sh_command`] wrap spawns when the running Node
+//! does not match `node.version`.
 
 use std::path::Path;
 use std::collections::{BTreeMap, HashMap};
@@ -243,19 +226,10 @@ fn node_version_from(program: &str, install_cwd: &Path) -> Option<String> {
     Some(raw.trim_start_matches('v').to_string())
 }
 
-/// Node floor for the scratch Vite build, mirroring Vite 7's own
-/// `engines.node`: `^20.19.0 || >=22.12.0`. That excludes all of 21.x
-/// and 22.0–22.11, which is Vite's rule rather than ours.
+/// Check that `required` meets Vite 7's Node floor (`^20.19.0 || >=22.12.0`).
 ///
-/// The scratch build runs under whatever Node the repo pins, because the same
-/// wrapper serves the repo's install and our bundle build, so a repo pinning
-/// Node 18 makes our own toolchain unrunnable. Caught here, it is one sentence
-/// naming the file to edit. Missed, it is a syntax error from inside Vite's ESM
-/// entry with nothing pointing at the cause.
-///
-/// Only rejects what it can prove is below the floor. A bare major (`20`,
-/// `22`) resolves to the latest of that line, which always clears it, so a
-/// pin with no minor is accepted.
+/// Only rejects versions provably below the floor; bare majors (`20`, `22`)
+/// resolve to the latest of that line and are accepted.
 pub fn check_pin_runs_vite(required: &str) -> Result<(), String> {
     let mut parts = required.split('.');
     let Some(major) = parts.next().and_then(|p| p.parse::<u64>().ok()) else {
@@ -278,9 +252,7 @@ pub fn check_pin_runs_vite(required: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Node floor for Statecraft's build driver, which runs the repo's own bundler.
-/// The driver is compiled for Node 20. The repo's bundler may need more, and
-/// reports that itself.
+/// Node floor for Statecraft's build driver (compiled for Node 20).
 pub fn check_pin_runs_driver(required: &str) -> Result<(), String> {
     let Some(major) = required.split('.').next().and_then(|p| p.parse::<u64>().ok()) else {
         return Ok(());
@@ -328,12 +300,8 @@ pub enum NodeProblem {
     RunningDiffers { version: String, running: String },
 }
 
-/// Decide which Node to build with.
-///
-/// With no `node:` block the running Node is used: Statecraft does not read a
-/// Node version from anywhere else. `installed` asks the manager whether a
-/// version is present. It is only called when the running Node is not the
-/// block's version and the block names a manager. Nothing here installs Node.
+/// Decide which Node to build with. Uses running Node if no `node:` block is set
+/// or if it already matches; otherwise checks `installed` via the configured manager.
 pub fn choose_node(
     running: Option<&str>,
     block: Option<&NodeBlock>,
@@ -396,22 +364,13 @@ fn fetch_version(setting: &NodeSetting) -> Result<(), String> {
     Ok(())
 }
 
-/// Whether `corepack` runs under the Node [`build_command`] selects for
-/// `install_cwd`.
-///
-/// Node bundled Corepack from 16.9, but newer releases no longer do: a fresh
-/// nvm Node 26 ships only `node`, `npm` and `npx`. Statecraft does not install
-/// Corepack. When it is missing, the build stops and offers
-/// `npm install -g corepack` for the user to choose to run (see
-/// [`crate::setup_command`]).
+/// Whether `corepack` runs under the Node selected for `install_cwd`.
+/// Newer Node releases no longer bundle Corepack; Statecraft does not install it.
 pub async fn corepack_available_for(install_cwd: &Path) -> bool {
     corepack_runs(install_cwd).await
 }
 
-/// Probe whether `corepack --version` succeeds under the Node
-/// [`build_command`] picks for `install_cwd`. Honours a repo's Node pin
-/// (a pinned Node may bundle corepack even when the daemon's default
-/// doesn't), unlike the bundler's PATH-only `corepack_available()`.
+/// Probe `corepack --version` under the Node [`build_command`] picks for `install_cwd`.
 async fn corepack_runs(install_cwd: &Path) -> bool {
     let mut cmd = build_command("corepack", install_cwd);
     cmd.arg("--version")
@@ -442,15 +401,8 @@ pub fn node_versions_match(required: &str, actual: &str) -> bool {
         .all(|(r, a)| r == a)
 }
 
-/// Single entrypoint for spawn sites. Returns a `Command` for running
-/// `bin` under the Node the build needs. Caller chains
-/// `.current_dir(...)`, `.args(...)`, `.env(...)` etc. as usual.
-///
-/// The command is wrapped with the manager from `statecraft.yaml` `node:`
-/// only when that block is set and the running Node is not its version.
-/// Otherwise `bin` runs as it is. `preflight_node_pin` in the bundler has
-/// already stopped the build when the running Node does not satisfy the
-/// repo, or when the `node:` version is not installed.
+/// Build a `Command` for `bin`, wrapping with the `statecraft.yaml` `node:`
+/// manager when the running Node does not match, and applying manifest `env:`.
 pub fn build_command(bin: &str, install_cwd: &Path) -> Command {
     let mut cmd = build_command_inner(bin, install_cwd);
     apply_manifest_env(&mut cmd, install_cwd);
@@ -478,13 +430,8 @@ fn build_command_inner(bin: &str, install_cwd: &Path) -> Command {
     }
 }
 
-/// Like [`build_command`] but wraps a `sh -c <script>` invocation
-/// instead of a single binary. Used for the two user-supplied-command
-/// spawn sites (custom `installCommand`, `workspaceBuildCommand`) where
-/// the engineer's shell pipeline may itself name `npm` / `pnpm` etc.
-/// The wrap prepends the manager-selected Node `bin` dir to `PATH` so
-/// every binary inside the shell pipeline sees the right Node, rather
-/// than wrapping just the leading binary.
+/// Like [`build_command`] but wraps `sh -c <script>` (for custom `installCommand` /
+/// `workspaceBuildCommand`) so every binary in the shell pipeline sees the managed Node.
 pub fn build_sh_command(script: &str, install_cwd: &Path) -> Command {
     let mut cmd = build_sh_command_inner(script, install_cwd);
     apply_manifest_env(&mut cmd, install_cwd);

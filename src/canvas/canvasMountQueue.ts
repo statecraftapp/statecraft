@@ -1,32 +1,14 @@
 /**
  * Two-tier viewport-prioritized concurrency limiter for booting canvas
- * state-frame iframes (issue #158, Win #6).
+ * state-frame iframes.
  *
- * All state frames mount and stay mounted (issue #222) so pan/zoom never
- * thrashes iframe realms, but on project open (or a big pan) many frames can
- * want to boot at the same instant, each evaluating the whole DS bundle in its
- * own realm. This caps how many boot concurrently and prioritizes frames
- * currently intersecting the viewport:
- *
- *   - `'visible'` frames can use up to `MAX_CONCURRENT_CANVAS_BOOTS` (4) slots
- *     and always drain ahead of `'offscreen'` frames.
- *   - `'offscreen'` frames trickle-boot in the background only when no visible
- *     frames are waiting, capped at `MAX_CONCURRENT_OFFSCREEN_BOOTS` (2) so at
- *     least 2 slots stay immediately available if the user pans new frames into
- *     view, while still letting offscreen frames finish booting for
- *     `stateRenderStatus` and `autoHeight`.
- *   - Callers can pass a `token` and call `promoteCanvasMountSlot(token)` or
- *     `setCanvasMountPriority(token, priority)` if a queued frame pans into or
- *     out of view before its slot is granted.
- *
- * Kept separate from the palette's queue (`paletteMountQueue.ts`) so a busy
- * Components panel and a busy canvas do not share one budget and starve each
- * other.
- *
- * Safety: a granted slot is released when its iframe reports ready (see
- * FrameBody) or by the caller's unmount cleanup. FrameBody additionally arms a
- * watchdog auto-release, so a frame that never reports ready cannot wedge the
- * queue and strand later frames behind blank placeholders.
+ * - `'visible'` frames use up to `MAX_CONCURRENT_CANVAS_BOOTS` (4) slots and
+ *   always drain ahead of `'offscreen'` frames.
+ * - `'offscreen'` frames trickle-boot up to `MAX_CONCURRENT_OFFSCREEN_BOOTS`
+ *   (2) only when no visible frames wait, leaving slots free for pans.
+ * - Separate from `paletteMountQueue.ts` so canvas and palette don't starve
+ *   each other. Slots release on iframe ready, unmount, or `FrameBody`'s
+ *   watchdog timeout.
  */
 
 export const MAX_CONCURRENT_CANVAS_BOOTS = 4;

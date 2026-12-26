@@ -1,29 +1,7 @@
-// Assertions for the Text-style switcher: the path that reads a design system's
-// declared `typography:` snippets and writes one onto an element on the canvas.
-//
-//   - `src/utils/textRoles.ts`    — the policy. What a style governs, which one
-//                                   an element is wearing, how a class list and
-//                                   an inline-style object merge.
-//   - `src/utils/astUtils.ts`     — the React parser + writer.
-//   - `src/utils/vueAstUtils.ts`  — the Vue parser + writer.
-//
-// All three are imported from their real location, so these assertions cover
-// exactly the code that ships. Hermetic: no network, no DOM, no build step.
-//
-// There is no test framework in this repo, so this follows the
-// `scripts/check-*.ts` convention: `npm run check-text-styles`, non-zero exit on
-// any failure.
-//
-// Why this file exists. Until 2026-09-12 the snippets were read with a regex,
-// and it was wrong in two ways that a fixture table would have caught on the way
-// in. `[^>]*?` truncated the attribute region at the first `>` *inside* a value,
-// so a Tailwind arbitrary variant (`class="[&>*]:mt-2"`) made the whole style a
-// silent no-op and turned `prose` into a governed prop name. `\{([^}]*)\}`
-// stopped at the first `}`, so a scale declared as `style={{ … }}` — which is
-// what the Bazaar demo ships — never matched the element it was already on, and
-// every text element in that design system read "Custom…". Neither failure
-// raised anything anywhere. The round-trip assertion below (apply a style, then
-// ask which style the result is wearing) is the one that catches this class.
+// Hermetic assertions for the Text-style switcher (`textRoles.ts`, React
+// `astUtils.ts`, and Vue `vueAstUtils.ts`). Verifies snippet parsing,
+// governance sets, attribute/style merging, and apply -> matchTextStyle
+// round-trips. Run via `npm run check-text-styles`.
 
 import {
   applyTextStyle as reactApplyTextStyle,
@@ -160,9 +138,7 @@ function runFixture(f: Fixture): void {
   check(`${f.name}: applyTextStyle`, out, f.expect);
 
   if (out === null || f.expect === null || f.noRoundTrip) return;
-  // The round trip. An element that has just been given a style must report
-  // that style — the single assertion that ties the writer and the matcher
-  // together, and the one the regex parser could never have passed.
+  // Round-trip: an element given a style must match that style on re-read.
   const after = descriptorOf(f.framework, out, targetId);
   if (!after) {
     failures++;
@@ -172,12 +148,7 @@ function runFixture(f: Fixture): void {
   check(`${f.name}: matchTextStyle after (round trip)`, matchTextStyle(parsed, after), f.apply);
 }
 
-// ---------------------------------------------------------------------------
-// The real Bazaar scale, copied verbatim from
-// statecraft-demos/demo-bazaar/statecraft.yaml. A design system whose whole type
-// scale is an inline-style object, which is the shape the old brace capture
-// truncated.
-// ---------------------------------------------------------------------------
+// Inline-style typography scale (from demo-bazaar/statecraft.yaml).
 
 const BAZAAR: TextStyle[] = [
   {
@@ -237,8 +208,7 @@ const FIXTURES: Fixture[] = [
       { id: 'a', label: 'Prose base', snippet: '<p className="prose [&>*]:mt-2 text-base">Text</p>' },
       { id: 'b', label: 'Prose small', snippet: '<p className="prose [&>*]:mt-1 text-sm">Text</p>' },
     ],
-    // `prose` must NOT appear in propNames: under the old regex the truncated
-    // attribute region left it looking like a valueless attribute.
+    // `prose` must not leak into propNames.
     governance: {
       classTokens: ['[&>*]:mt-1', '[&>*]:mt-2', 'prose', 'text-base', 'text-sm'],
       propNames: [],

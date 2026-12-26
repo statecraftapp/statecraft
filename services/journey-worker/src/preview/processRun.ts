@@ -1,31 +1,9 @@
-// Preview-build run processor (issue #164, decision 6).
-//
-// One artifact per design system, covering every component with pending edits.
-// A descriptor over the shared outbound envelope, like export and proposal,
-// with two differences that need its own table:
-//
-//  1. **N projects, one run.** Every other outbound family is one run, one
-//     project, resolved through the run's own `projectId`. This one reads each
-//     covered component project explicitly (`readDesign`), because the
-//     deliverable is a single bundle: N runs would verify each change in
-//     isolation and never prove the combination compiles, which is what the
-//     designer is looking at.
-//  2. **It stops before `open_pr`.** The preview is the pull request: same
-//     agent, same clone, same verify, same files, just not pushed. So the tool
-//     is withheld entirely rather than guarded, since that is the only change
-//     to it that cannot be weakened.
-//
-// Issue #244: the tree can come from a folder served off the user's own machine
-// instead of a clone. That is `resolveFolderSource` below and nothing else;
-// the write guard, verify, and build downstream never learn which it was.
-//
-// It keeps a full transcript, but no queued-prompt surface. Decision 6 makes a
-// preview non-refinable, since there is nothing to converse with, but that is
-// not the same as making it unobservable. This is the most failure-prone run
-// in the product (materialize, agent writes code, install, typecheck, lint,
-// compile), and the first real failure surfaced as a single opaque error
-// string with no way to see what the agent had done. Hence the transcript
-// (`runTurns`).
+// Preview-build run processor: builds one bundle per design system across all
+// components with pending edits so the combination is verified together.
+// Uses the shared outbound envelope, but reads N component projects explicitly
+// (`readDesign`), withholds `open_pr` completely (never pushes), and supports
+// folder-served sources via `resolveFolderSource`. Keeps a full `runTurns`
+// transcript for debugging failed builds, with no refinement prompt queue.
 
 import { githubAppConfigured } from '../githubRemedy.js';
 import { log } from '../log.js';
@@ -176,11 +154,7 @@ export async function processPreviewRun(
       const outcome: ExportToolContext['outcome'] = {};
       const toolCtx: ExportToolContext = {
         repoRoot,
-        // A preview never pushes, so it gets no write API at all, even on the
-        // github arm, where one could have been built. `open_pr` is removed
-        // from the tool list below rather than handed a working API it must be
-        // trusted not to call: withholding the capability is the only version
-        // of that guarantee which can't be weakened.
+        // Previews never push: withhold both `writeApi` and the `open_pr` tool.
         writeApi: null,
         baseBranch: '',
         workBranch: '',
@@ -189,8 +163,7 @@ export async function processPreviewRun(
         parsedDs,
         projectUrl: '',
         allowDependencyChanges: false,
-        // Risk 7: confine writes to the design system's own source tree,
-        // derived from the manifest rather than from anything the agent said.
+        // Confine writes to the design system's source tree derived from the manifest.
         allowedPathPrefixes: previewScope(buildContext) ?? undefined,
         staged,
         lastVerifyOk: (verifyState = { value: false }),
@@ -276,15 +249,9 @@ function previewScope(
 }
 
 /**
- * Pull `entry:` out of the design system's YAML so writes can be confined to
- * its own source tree (issue #164, risk 7).
- *
- * A regex rather than a YAML parse, matching what export already does: the
- * worker has no YAML dependency on this path, and the value is only ever used
- * to narrow what may be written. A miss leaves the scope unresolved, which the
- * write guard treats as unscoped-with-a-warning rather than deny-everything,
- * because an empty scope fails a run in a way nobody could diagnose from a
- * transcript.
+ * Extract `entry:` from the design system YAML via regex (avoiding a YAML
+ * parser dependency). An unresolved scope leaves the write guard unscoped
+ * with a warning rather than denying all writes.
  */
 function entryFromYaml(yaml: string): string | null {
   const m = /^\s{2,}entry:\s*['"]?([^'"\n#]+)/m.exec(yaml);
@@ -292,19 +259,8 @@ function entryFromYaml(yaml: string): string | null {
 }
 
 /**
- * Translate the envelope's fine-grained status into this table's coarse one.
- *
- * `runOutboundProcessor` speaks exportRuns' vocabulary (`cloning_repo`,
- * `reading_project`, `generating`, `verifying`) because that's the table it
- * was built for. A preview run's status union is deliberately narrower
- * (`queued → building → idle`): its UI shows "Building…" and nothing finer,
- * and `getStatusForDesignSystem` reads it as a simple in-flight flag.
- *
- * So map rather than widen. Pushing the envelope's vocabulary into this table
- * would mean every consumer of `status` (the section header, the Activity row,
- * the one-in-flight guard) learning six phases it has no use for. The detail
- * isn't lost: the envelope sets `currentPhase` to the same value, and that
- * passes through untouched.
+ * Map fine-grained `runOutboundProcessor` statuses onto previewRuns' narrower
+ * `queued → building → idle` union while passing `currentPhase` through intact.
  */
 function coarsenStatus(patch: Record<string, unknown>): Record<string, unknown> {
   const status = patch.status;

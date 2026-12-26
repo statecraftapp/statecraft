@@ -1,25 +1,12 @@
-//! Auth token persistence.
+//! Auth token persistence under `~/.statecraft/` (prod) or `~/.statecraft-dev/`
+//! (dev, see `crate::build_info`).
 //!
-//! Stored as plain JSON under the state dir: `~/.statecraft/` for production
-//! builds, `~/.statecraft-dev/` for dev builds (see `crate::build_info`).
-//!
-//! There are two credential files, one per client (see [`Store`]). They hold
-//! different Backend Auth sessions for the same user, deliberately: refresh
-//! tokens are single-use and rotate on every exchange, so two processes
-//! sharing one take turns over a credential that self-destructs if they
-//! mistime it. `refreshSessionImpl` also deletes the session and every
-//! refresh token under it whenever validation fails, so a shared file means
-//! one bad CLI refresh signs the desktop app out too.
-//!
-//! Separate sessions remove the shared mutable credential rather than
-//! coordinating access to it, which is what `gh`, Stripe, Heroku, Fly and
-//! Supabase all do. `browser_login.rs` and `ARCHITECTURE.md` already
-//! described this arrangement; until the split, the shared file quietly
-//! defeated it, because `adopt_disk_tokens` made whichever process refreshed
-//! second migrate onto the other's session.
-//!
-//! Signing in stays a single step: whichever file exists can silently mint the
-//! other one a session of its own (`provision_from`), with no browser.
+//! Tray and CLI use separate credential files ([`Store`]) with independent
+//! Backend Auth sessions. Refresh tokens are single-use and rotate on every
+//! exchange, and `refreshSessionImpl` invalidates the entire session on
+//! validation failure, so separate sessions prevent cross-process races and
+//! cross-client sign-out. Either store can silently mint a session for the
+//! other via [`provision_from`] without a browser.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
@@ -271,20 +258,12 @@ fn clear_store(store: Store) -> Result<()> {
     Ok(())
 }
 
-/// Mark the persisted auth as expired without removing the file. The
-/// next call to [`load`] returns the row with `expired: true` set, so
-/// CLI / tray error paths can render "Session expired N hours ago,
-/// run `statecraft login`" instead of the generic "Not signed in"
-/// (which is identical to the never-logged-in case and confused
-/// users during the round-3 trial run mid-session).
+/// Mark persisted auth as expired without removing the file so callers can
+/// distinguish expired sessions from never-signed-in.
 ///
-/// Best-effort: if the file is missing or unreadable we return Ok, since
-/// there is nothing to mark and the next CLI call hits the "Not signed in"
-/// path naturally.
-///
-/// Takes the refresh lease for its read-modify-write, so it can't interleave
-/// with a refresh in another process and stamp `expired` over a pair that was
-/// just successfully rotated (issue #248).
+/// Best-effort: returns `Ok(())` if the file is missing or unreadable. Acquires
+/// the refresh lease around the read-modify-write so it cannot overwrite a
+/// concurrently rotated token pair.
 pub fn mark_expired() -> Result<()> {
     let _lease = crate::auth_lock::acquire(current_store());
     let stored = match load()? {
@@ -361,28 +340,15 @@ pub fn load_callback_for(store: Store) -> LoadTokensFn {
     })
 }
 
-/// Mint this store a Backend Auth session of its own, using the peer store's
-/// existing session as proof of identity. Returns `None` when the peer has no
-/// credential to borrow; the caller then falls back to "run `statecraft
-/// login`".
+/// Mint an independent Backend Auth session for `target` using `peer`'s
+/// session via the PKCE `desktop-ticket` flow, without a browser. Returns
+/// `None` if `peer` has no usable credential.
 ///
-/// Silent by design: no browser, no prompt, no new server code. It drives the
-/// same PKCE handoff the tray's browser sign-in uses, with this process playing
-/// the part the browser normally plays:
-///
-///   1. mint `verifier` + `challenge = sha256(verifier)`;
-///   2. `desktopAuth:mintTicket { challenge }`, a public mutation that needs
-///      only a signed-in user, so the peer's session authorizes it;
-///   3. redeem `(ticket, verifier)` through the `desktop-ticket` provider,
-///      which hands the whole session lifecycle to `server/auth` and
-///      returns a session fully independent of the peer's.
-///
-/// The ticket is worthless without the verifier, which never leaves this
-/// process. The redemption deliberately runs on a fresh, unauthenticated
-/// client: the new session must not be entangled with the old one's bearer.
-///
-/// This is not an escalation. Anyone who can read the peer's credential file
-/// already holds its refresh token, which grants more.
+/// Flow:
+/// 1. Generate `verifier` and `challenge = sha256(verifier)`.
+/// 2. Call `desktopAuth:mintTicket { challenge }` authorized by `peer`.
+/// 3. Redeem `(ticket, verifier)` on a fresh, unauthenticated client so the
+///    new session is not entangled with `peer`'s bearer.
 pub async fn provision_from(peer: Store, target: Store) -> Result<Option<StoredAuth>> {
     let Some(source) = load_from(peer)? else {
         return Ok(None);

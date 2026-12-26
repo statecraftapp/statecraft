@@ -1,22 +1,13 @@
 //! Drive a Vite library-mode build against the user's component tree.
 //!
-//! Design choice: we place the scratch dir inside the user's repo
-//! (`.statecraft-import-scratch/<ts>/`) rather than under `~/.statecraft`.
-//! Two benefits:
-//!   - Node's upward `node_modules` resolution finds the user's installed
-//!     deps without us having to symlink or junction (painful on Windows).
-//!   - Relative imports from the synthesised `bundle-entry.tsx` point
-//!     straight into the user's source without copying files. We write one
-//!     entry file + a vite config + a postcss config.
+//! The scratch directory lives inside the repo (`.statecraft-import-scratch/<ts>/`,
+//! gitignored via a local `.gitignore`) so Node's upward `node_modules` resolution
+//! finds installed deps without symlinks/junctions and relative imports from the
+//! synthesised entry point straight into user source. It is removed on success and
+//! kept on failure for log inspection; outputs land in `<scratch>/dist/`.
 //!
-//! The scratch dir is gitignored via a `.gitignore` we drop alongside; it
-//! gets removed on successful build (kept on failure so the user can
-//! inspect the log). Output blobs live in `<scratch>/dist/`.
-//!
-//! What we spawn: `npx --no-install vite build -c <scratch>/vite.config.mjs`
-//! from the repo root. `--no-install` fails fast if the user doesn't have
-//! `vite` installed, which gives a clean error message instead of waiting
-//! through a silent install.
+//! Invokes `npx --no-install vite build -c <scratch>/vite.config.mjs` from the
+//! repo root so missing `vite` fails fast instead of triggering a silent install.
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -74,6 +65,8 @@ pub(crate) use scratch::{
     build_repo_write_warning, dev_server_repo_write_warning, RepoWriteProbe,
 };
 pub(super) use scratch::{ensure_local_scratch_dir, error_excerpt};
+#[cfg(test)]
+pub(super) use scratch::move_build_files;
 
 #[allow(unused_imports)]
 use css_warnings::*;
@@ -116,11 +109,8 @@ pub struct BundleArtifacts {
     pub entry_path: String,
     pub scratch_dir: PathBuf,
     pub build_log: PathBuf,
-    /// Non-fatal findings about the artifact (issue #256). Empty on a clean
-    /// build. Every caller of this function forwards them: `run_ci_publish`
-    /// into the status JSON's `warnings` array (and from there into the
-    /// DS-import agent's `try_build` result), `run_live_build` into the row's
-    /// `status.warnings` and so into `_status.md`.
+    /// Non-fatal findings about the artifact. Empty on a clean build; forwarded
+    /// into status JSON (`run_ci_publish`) and `status.warnings` (`run_live_build`).
     pub warnings: Vec<BuildWarning>,
     /// Absolute paths in the repo that the build's own process wrote, as the
     /// build driver reported them. The folder watcher ignores changes to
@@ -346,7 +336,7 @@ fn locked_keys_for_entries(entries: &[HostPeerEntry]) -> (BTreeSet<String>, Vec<
     (exact, prefixes)
 }
 
-/// Mirror of `liveBaselineExternals` in `src/adapters/hostPeers.ts` (issue #280):
+/// Mirror of `liveBaselineExternals` in `src/adapters/hostPeers.ts`:
 /// externalised specifiers that resolve to a locked importmap key (exact or
 /// prefix). `react/jsx-runtime` is an unlocked row that resolves through the
 /// locked `react/` prefix, so it stays in the identity set.
@@ -413,7 +403,7 @@ fn host_peers() -> &'static DerivedHostPeers {
 
 /// Externalised for a `kind: npm` bundle, inlined for a `kind: live` one — the
 /// complement of React's identity externals within `HOST_PEERS.react`'s
-/// `externalSpec` set (issue #280). Derived from `src/adapters/host-peers.json`.
+/// `externalSpec` set. Derived from `src/adapters/host-peers.json`.
 pub fn react_dropped_externals() -> &'static [String] {
     &host_peers().react_dropped_externals
 }
@@ -431,15 +421,15 @@ pub fn is_locked_peer_specifier(specifier: &str) -> bool {
             .any(|prefix| specifier.starts_with(prefix.as_str()))
 }
 
-/// Externalised specifiers whose importmap pin exports no `default` (issue #262).
+/// Externalised specifiers whose importmap pin exports no `default`.
 /// Loaded from `src/adapters/host-peers.json`.
 fn externals_without_default_export() -> &'static [String] {
     &host_peers().externals_without_default_export
 }
 
 /// Default Vue 3 version for the scratch SFC compiler (`@vue/compiler-sfc`)
-/// and the in-iframe runtime (issue #177). Loaded from
-/// `src/adapters/host-peers.json`; a per-DS `vueVersion` overrides both.
+/// and the in-iframe runtime. Loaded from `src/adapters/host-peers.json`; a
+/// per-DS `vueVersion` overrides both.
 pub fn default_vue_version() -> &'static str {
     &host_peers().default_vue_version
 }
@@ -452,24 +442,13 @@ fn identity_externals(framework: Framework) -> &'static [String] {
     }
 }
 
-/// Specifiers that must be marked `external` when the importer builds a
-/// user's design-system bundle. `user_peers` appends any design-system-
-/// declared peers (Mechanism 2) so the bundle emits bare imports for them
-/// and the host's peer importmap resolves them at render time. Without
-/// this, the bundler would inline a private copy and the runtime
-/// importmap entry would never fire.
+/// Specifiers marked `external` when building a design-system bundle.
 ///
-/// Since issue #280 the built-in half is the IDENTITY set only, so a
-/// `kind: live` bundle keeps the repo's own `styled-components` / Emotion /
-/// `clsx` rather than resolving ours. A design system that does want another
-/// version — or a package the canvas does not pin at all — declares it in
-/// `peers:` and it is appended here, unchanged.
-///
-/// Ordering: identity first, then user peers in declaration order. Duplicates
-/// are collapsed (identity wins, which matches the precedence the browser
-/// gives to a locked host importmap entry — and every remaining built-in
-/// entry IS locked, or resolves through a locked prefix, so a `peers:` entry
-/// colliding with one was already refused at parse time).
+/// Built-in externals are the identity set only, so live bundles keep the
+/// repo's own styling/utility libraries unless declared in `peers:`.
+/// `user_peers` are appended in declaration order so the host importmap
+/// resolves them at render time. Duplicates are collapsed with identity
+/// entries taking precedence.
 pub fn default_externals(framework: Framework, user_peers: &[String]) -> Vec<String> {
     let mut out: Vec<String> = identity_externals(framework).to_vec();
     for p in user_peers {
@@ -538,21 +517,11 @@ pub struct LiveBundleSpec<'a> {
     /// into the scratch as `statecraft.plugins.mjs` with its repo-relative
     /// imports rewritten. Mutually exclusive with `plugins_abs`.
     pub plugins_source: Option<String>,
-    /// Extra npm packages installed into the build scratch, as name → semver
-    /// range (manifest `build.extraPackages`).
-    ///
-    /// `pluginsSource` and `frameInstallSource` are modules we write into the
-    /// scratch, so their bare imports resolve from the scratch's own
-    /// `node_modules`, and under pnpm's strict layout a package is resolvable
-    /// only if something depends on it directly. A Nuxt app gets
-    /// `unplugin-vue-components` transitively through `@nuxt/kit`, so an author
-    /// copying Nuxt's own component auto-registration into `pluginsSource` hits
-    /// `ERR_MODULE_NOT_FOUND` for a package that is plainly there on disk. The
-    /// same shape blocks a `frameInstallSource` that wants `vue-i18n` in a
-    /// workspace whose UI package depends on an internal i18n wrapper instead.
-    ///
-    /// The alternative, telling the author to `pnpm add` it, writes to their
-    /// `package.json`, which the manifest exists to avoid.
+    /// Extra npm packages installed into the build scratch (`name -> semver`
+    /// from `build.extraPackages`). Needed when scratch-synthesised modules
+    /// (`pluginsSource`, `frameInstallSource`) import packages that only exist
+    /// transitively in the repo (unresolvable under pnpm's strict layout)
+    /// without mutating the repo's `package.json`.
     pub extra_packages: std::collections::BTreeMap<String, String>,
     /// User-declared peers (Mechanism 2). Threaded into the externals
     /// list so the bundler emits bare imports the host importmap can
@@ -564,12 +533,10 @@ pub struct LiveBundleSpec<'a> {
     /// (`.tsx` vs `.ts`). The build loop reads this from the sidecar entry
     /// (`SidecarEntry::framework_or_default()`).
     pub framework: Framework,
-    /// Optional Vue version override (manifest `vueVersion` / `--vue-version`).
-    /// `None` (the common case) falls back to [`DEFAULT_VUE_VERSION`]. Drives
-    /// the exact `@vue/compiler-sfc` pin in the scratch toolchain (matching the
-    /// in-iframe runtime). Ignored for React. Pinning exact (not `^3.5.0`)
-    /// keeps the install off freshly-published patches whose lockstep
-    /// `@vue/compiler-*` siblings haven't propagated yet (#177).
+    /// Optional Vue version override (manifest `vueVersion` / `--vue-version`);
+    /// `None` falls back to [`DEFAULT_VUE_VERSION`]. Pinned exact (not `^`) so
+    /// `@vue/compiler-sfc` stays off freshly published patches whose lockstep
+    /// `@vue/compiler-*` siblings haven't propagated yet. Ignored for React.
     pub vue_version: Option<String>,
     /// User-supplied install configuration captured at `import` time and
     /// persisted in the sidecar. Default (all `None` / `false`) = today's
@@ -611,20 +578,10 @@ pub struct LiveBundleSpec<'a> {
     /// embedded in the scratch `postcss.config.js` when `tailwind_mode ==
     /// TailwindMode::V3`. `None` for v4 / none.
     pub tailwind_config: Option<String>,
-    /// Optional glob patterns appended to the user's Tailwind `content:`
-    /// array. When non-empty (and `tailwind_mode == V3`), the bundler
-    /// writes a wrapper config in the scratch that uses the user's
-    /// config as a preset and adds these patterns; postcss then points
-    /// at the wrapper. Empty means "use the user's config as-is".
-    /// Resolved-to-absolute strings (globs aren't canonicalisable so
-    /// no PathBuf form).
-    ///
-    /// Exists to handle monorepo shared-preset configs where the
-    /// user's `content:` paths resolve against the preset's own dir
-    /// (= empty tree) and Tailwind purges every utility class. The
-    /// DS-import agent inspects the user's config + repo structure and
-    /// proposes patterns here; the bundler honours them verbatim. No
-    /// auto-detection on the daemon side ("ask, don't detect").
+    /// Optional absolute glob strings appended to Tailwind v3's `content:` via
+    /// a scratch wrapper preset (used for monorepo shared-preset configs whose
+    /// `content:` resolves against an empty dir). Kept as strings since globs
+    /// cannot be canonicalised. Empty uses the user's config as-is.
     pub tailwind_content: Vec<String>,
     /// Optional build-time CSS-in-JS engine spec (vanilla-extract,
     /// linaria, pigment-css, stylex, compiled, macaron, panda). When
@@ -640,24 +597,11 @@ pub struct LiveBundleSpec<'a> {
     /// canonicalises this against `repo_root` before passing
     /// `--config <abs>` to the `panda codegen` subprocess.
     pub panda_config: Option<String>,
-    /// User-declared extra `import '<path>';` lines to prepend to the
-    /// scratch's `bundle-entry.tsx` alongside the CSS engine's
-    /// registry-default `entry_imports`. Each entry is a raw module
-    /// specifier — relative paths (`./styles/index.css`) or virtual
-    /// modules (`virtual:foo.css`) both work. Used for two reasons:
-    ///
-    ///   1. **Engines whose CSS path is user-defined** — Panda's
-    ///      `@layer` directives live in a user-authored CSS file
-    ///      (typically `src/styles/index.css`) and there's no fixed
-    ///      default. The CLI prompt makes this field required when
-    ///      `cssEngine: panda`.
-    ///   2. **Augmenting registry defaults** — users with non-default
-    ///      setups (custom StyleX virtual-module name, extra resets,
-    ///      additional globals) can add to the engine's defaults.
-    ///
-    /// Append-by-default semantics: this list is appended after the
-    /// engine's `entry_imports` defaults unless
-    /// `css_engine_imports_replace_defaults` is set.
+    /// User-declared `import '<path>';` specifiers (relative or virtual)
+    /// prepended to `bundle-entry.tsx` alongside the engine's registry defaults
+    /// (e.g. Panda's user-authored `@layer` stylesheet, or extra resets/virtual
+    /// modules). Appended after engine defaults unless
+    /// `css_engine_imports_replace_defaults` is true.
     pub css_engine_imports: Vec<String>,
     /// When `true`, the engine's registry-default `entry_imports` are
     /// skipped and only `css_engine_imports` is prepended to the
@@ -683,30 +627,15 @@ pub struct LiveBundleSpec<'a> {
     /// surface: the manifest's `unocss.build.safelist:` plus icon classes
     /// harvested from `components[].snippet`. See `utility_surface`.
     pub unocss_extra_safelist: Vec<String>,
-    /// Vite `define:` entries — engineer-supplied build-time global
-    /// substitutions. Each `(key, json_encoded_value)` is rendered
-    /// verbatim into the synthesised `vite.config.mjs`'s `define:`
-    /// block. The bundler doesn't parse `value` — the engineer is
-    /// responsible for its JSON shape (a string literal already
-    /// includes its own quotes, an object literal is a JSON object
-    /// literal, etc.). Required by repos that read build-time globals
-    /// at module init — Affine's `BUILD_CONFIG` (round-7 trial)
-    /// otherwise throws `BUILD_CONFIG is not defined` on canvas-side
-    /// dynamic import.
+    /// Vite `define:` entries as `(key, json_encoded_value)` rendered verbatim
+    /// into `vite.config.mjs`. Values are not parsed by the bundler (strings
+    /// must include quotes). Used for repos that read build-time globals at
+    /// module init.
     pub defines: &'a [(String, String)],
-    /// Emit source maps alongside the bundle (Vite `build.sourcemap`).
-    ///
-    /// True only on the `publish --build-only --emit-bundle` path, which is
-    /// how the DS-import worker gets a bundle onto disk for its headless
-    /// render harness. A bundle that throws while its module graph evaluates
-    /// otherwise reports `<anonymous>:1:x` and nothing else (issue #257,
-    /// where the offending call was three imports away from any component
-    /// named in the manifest). With maps the harness can say
-    /// `src/common/composables/useDevice.ts:4`.
-    ///
-    /// False everywhere a bundle is published: maps would ride along as
-    /// `bundleAssets` (`collect_bundle_assets` walks all of `dist/`) and
-    /// change the published bytes for no one's benefit.
+    /// Emit source maps alongside the bundle (`build.sourcemap`). Enabled only
+    /// on `publish --build-only --emit-bundle` so the headless render harness
+    /// can map evaluation-time stack frames back to source files. Kept false
+    /// on published builds because `collect_bundle_assets` walks all of `dist/`.
     pub sourcemap: bool,
     /// Build with the repo's own bundler instead (`build.bundler`). `None`
     /// keeps the built-in bundler.

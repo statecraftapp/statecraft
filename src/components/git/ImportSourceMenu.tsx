@@ -8,32 +8,10 @@ import {
   type ImportSource,
 } from './importSources';
 
-// The import-source menu — a popover anchored to whatever button starts an
-// import ("Import", on the Projects and Design systems screens, or the form's
-// own "Change").
-//
-// **This is step one, moved into the button.** The four sources used to be a
-// list at the top of the form, with the fields below it swapping shape per
-// source: GitHub showed one field set, a connected host showed another, a folder
-// showed a button, and an unconnected host replaced the fields with a sentence.
-// The form reflowed under the cursor as you clicked.
-//
-// It is the same fix, and the same shape, as `handoff/HandoffMenu.tsx` — which
-// exists because `ProposeModal`'s destination radio lived inside the modal and
-// made its header a four-way ternary. Settle the choice before the form exists
-// and the form physically cannot change under you.
-//
-// Rows are never hidden for being unconnected: picking one lands on a form that
-// offers to connect it. The point of showing GitLab at all is that nobody finds
-// it otherwise.
-//
-// A caller can append its own group below the code sources (`extraGroup`). It is
-// passed in rather than baked in because the four `ImportSource`s are not the
-// only way to start an import, but they ARE the only thing every caller shares:
-// the Projects screen adds Figma, the Design systems screen must not (a Figma
-// file is not a design system's source), and the in-form "Change" bar re-picks
-// the code host only. `ImportSource` stays a code-host union on purpose — it
-// narrows to `repoSource.kind` at submit and rides the `?source` search param.
+// Import-source popover anchored to an "Import" or "Change" button so the
+// source is chosen before the import form opens. Unconnected hosts remain
+// selectable (picking one opens the connect prompt). Callers may append
+// non-git entries via `extraGroup` while keeping `ImportSource` a code-host union.
 
 const MENU_WIDTH = 330;
 

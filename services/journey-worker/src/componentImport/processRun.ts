@@ -1,31 +1,11 @@
-// Component-import run processor (issue #164), the inline half.
+// Component-import run processor (inline half): re-expresses one design-system
+// component's source as editable canvas frames in a pending-edit project, using
+// the shared `runAgent` + `ProjectMutator` + render-check loop.
 //
-// Takes one design-system component and re-expresses its real source as editable
-// canvas frames, one per meaningful variant. The project it mints is the
-// component's pending edit (decision 2), which is what makes "preview it
-// everywhere" and "revert to live" expressible without a detached copy to
-// reconcile.
-//
-// Structurally this is Trace's processor with the capture step replaced by a
-// repo read: same run-surface adapter shape, same `runAgent` + `ProjectMutator`,
-// same render check. Nothing about the shared loop changes.
-//
-// # Where the source comes from (issue #244)
-//
-// Two arms, differing in one object:
-//
-//   github → shallow clone → LocalFsSource
-//   folder → relay socket  → RemoteSocketSource
-//
-// Inline only reads and never compiles, so the folder arm streams reads rather
-// than materializing the tree the way DS-import publish has to. That involves
-// the user's machine only for the reads the agent makes, and costs nothing
-// extra: the render check mounts each frame against the design system's
-// already-published bundle rather than a fresh build, so no repo compilation
-// happens on this half.
-//
-// Everything past the resolution boundary is source-agnostic. That is what the
-// `FileSource` seam is for.
+// Source resolution (`FileSource` seam) is the only place repo kinds diverge:
+// - `github` → shallow clone → `LocalFsSource`
+// - `folder` → relay socket  → `RemoteSocketSource` (reads only; render check
+//   mounts against the already-published bundle without compiling the repo).
 
 import type { Id } from '../../../../backend/_generated/dataModel.js';
 import {
@@ -238,9 +218,8 @@ export async function processComponentImportRun(
         await mutator.attachExistingProject(run.projectId as any);
         projectId = run.projectId;
       } else {
-        // Shared with `statecraft component edit`'s mint path so the two cannot
-        // drift (risk 6): a locally-minted component must be the same object as
-        // one minted here rather than a lookalike.
+        // Shared with `statecraft component edit` so locally-minted and
+        // worker-minted component projects have the same metadata shape.
         projectId = await mutator.init(
           componentProjectMeta({
             componentName: run.componentName,
@@ -318,10 +297,8 @@ export async function processComponentImportRun(
     });
 
     // -- Render check ----------------------------------------------------------
-    // Decision 7a: on this half the render check is the verification. A frame
-    // that references `styled`/`cva`/`clsx` passes every static check and then
-    // throws as `undefined` at mount, and those frames are exactly the
-    // before-and-after the export agent later reads to infer intent.
+    // Mounts each frame against the published bundle to catch runtime errors
+    // (e.g. unresolvable `styled`/`cva`/`clsx` refs) that pass static checks.
     const render =
       !result.cancelled && parsedDs?.bundleJsUrl
         ? await renderCheck(client, serviceToken, runId, turnIndex, parsedDs, mutator)
@@ -413,11 +390,8 @@ async function resolveSource(
     }
   }
   if (run.repoSource.kind === 'folder') {
-    // Issue #244. The files live on the user's machine; the agent stays here
-    // and reads them over the run-scoped relay socket. No clone, no GitHub
-    // token, no install, and the daemon remains the enforcement point for
-    // every path we ask for.
-    // Local mode reads folders directly, and this run has no recorded path.
+    // Files live on the user's machine; read them over the run-scoped relay
+    // socket with the daemon enforcing path confinement.
     if (folderPathNotRecorded(run)) {
       await fail(client, serviceToken, runId, turnIndex, 'folder_path_not_recorded', FOLDER_PATH_NOT_RECORDED_MESSAGE);
       return null;
@@ -436,8 +410,6 @@ async function resolveSource(
     try {
       const remote = await RemoteSocketSource.connect({
         relayUrl: folderRelayUrl,
-        // `FolderRunId` covers every folder-servable table, so this needs no
-        // cast — the relay and `_verifyFolderRelay` resolve it directly.
         runId: run._id,
         serviceToken,
         attemptId: run.attemptId,
@@ -453,7 +425,7 @@ async function resolveSource(
     }
   }
 
-  // A clonable remote — GitHub or any other HTTPS host (issue #207).
+  // Clonable remote (GitHub or any HTTPS git host).
   const target = cloneTargetFor(toRepoRef(run.repoSource));
   if (!target) {
     await fail(client, serviceToken, runId, turnIndex, 'invalid_repo',
@@ -463,10 +435,6 @@ async function resolveSource(
   await client.updateRun(serviceToken, runId, { currentPhase: 'cloning_repo' });
   let credentialResult: RepoCredential | null;
   try {
-    // This used to `as unknown as string` the action's result and pass the
-    // whole object as the token, which stringified to "[object Object]" in the
-    // clone URL, so component editing against a private repo could never have
-    // authenticated. Fixed here by going through the shared `credentialFrom`.
     credentialResult = (await base.raw.action(base.api.componentImports.getRepoCredentialForRun, {
       serviceToken,
       runId: run._id,

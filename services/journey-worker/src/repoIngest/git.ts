@@ -1,40 +1,12 @@
-// Shallow-clone a repo from any git host into a temp directory the agent loop
-// can read. Was `github.ts` until issue #207. Hosts use https or http on any
-// port. In Local mode they may also use SSH, which signs in with the user's
-// own SSH agent and git config (see `gitEnv`).
+// Host-agnostic shallow git cloner (`https`/`http`, plus `ssh` in Local mode).
+// Credentials are resolved in Backend (`backend/lib/gitCredential.ts`) and URLs
+// are built via shared `buildCloneUrl`; `origin.url` is overwritten after fetch
+// so tokens never persist in `.git/config`.
 //
-// This module contains no GitHub logic. It takes a host, a path and a
-// credential, and clones. Which host that is, and how the credential was
-// obtained (a GitHub App installation token minted from a private key, a stored
-// GitLab OAuth token, a PAT for someone's self-hosted Gitea) is resolved
-// entirely in Backend (`backend/lib/gitCredential.ts`) and arrives here as an
-// opaque `{ scheme, token, username }`. The clone URL is built by the shared
-// `buildCloneUrl` rather than by string concatenation here, so the two sides
-// cannot disagree about userinfo format.
-//
-// Uses `git clone --depth 1 --filter=blob:none --no-tags`, then a best-effort
-// `git submodule update --init` per submodule (see `initSubmodules`), because a
-// shallow clone leaves them empty and some repos keep their whole layout /
-// styling surface in one. The token goes in the
-// URL credential slot; it never lands in the clone's `.git/config` because git
-// rewrites the URL to canonical form after fetch, and we overwrite
-// `origin.url` afterwards anyway.
-//
-// A dumb-http git server (one that serves the repository as plain files)
-// cannot serve a shallow clone. When git says so, the clone or fetch runs once
-// more without `--depth`, and `ClonedRepo.notes` says so for the run log.
-//
-// With no credential the clone runs anonymously, which is all a public repo
-// needs on any host. If an anonymous clone 404s the repo is most likely private,
-// and `classifyCloneError` says so in terms of whichever host it is.
-//
-// Clones are kept between runs (`repoCache.ts`): one checkout per repository,
-// keyed by its normalised URL, under the worker's cache directory. Each run
-// takes the repository's lock, fetches the ref it needs into the existing
-// checkout, and releases the lock in `cleanup()`. Installed `node_modules`
-// survive between runs unless a lockfile changed. A run that finds the lock
-// held by another run clones into its own temp directory instead, and that
-// directory is deleted in `cleanup()`.
+// Uses `--depth 1 --filter=blob:none --no-tags` with automatic full-clone
+// fallback for dumb-http servers and best-effort submodule init. Checkouts are
+// reused via per-repo locks (`repoCache.ts`), falling back to an ephemeral temp
+// dir when a cached checkout is locked by another run.
 
 import { promises as fs } from 'node:fs';
 import { lookup } from 'node:dns/promises';
@@ -231,23 +203,11 @@ export class RepoCloneError extends Error {
 }
 
 /**
- * Resolve a host to every A/AAAA address and report whether any is private.
+ * Resolve a bare hostname or git host URL (`http://localhost:3000`) to all
+ * A/AAAA records and return true if any address is private (or if DNS fails).
  *
- * This is the SSRF defense that matters for this module. The string check in
- * `checkGitHostForSsrf` runs in Backend at save time and again at resolve time,
- * but a hostname string says nothing about where it points: a host that was
- * public when the credential was saved can be repointed at `169.254.169.254` or
- * a `10.x` service afterwards, and we are about to hand it to a `git` subprocess
- * on the Fly network. It fails closed, so a resolution error means do not
- * clone.
- *
- * Follows `trace/capture.ts`, which does the same for the headless-browser path.
- *
- * Exported for `scripts/check-ssrf-dns.ts`. TEST_REGISTRY S1 is the one guard
- * with no automated coverage, and a copy of these nine lines in a test would
- * keep passing after this one broke.
- *
- * Takes a bare hostname or a stored git host such as `http://localhost:3000`.
+ * Defends against DNS rebinding before spawning `git` (mirrors `trace/capture.ts`).
+ * Fails closed; exported for `scripts/check-ssrf-dns.ts`.
  */
 export async function hostResolvesPrivate(
   host: string,

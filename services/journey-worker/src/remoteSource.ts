@@ -1,21 +1,8 @@
-// RemoteSocketSource is the folder-import (issue #223) implementation of
-// `FileSource`. The agent runs here on the Fly worker, but the files live on
-// the *user's* machine. This source turns each `read_file`/`grep` into a JSON
-// frame sent over a run-scoped relay socket that the user's daemon answers;
-// `list_files`/glob are answered locally, zero round-trips, from a manifest
-// the daemon streams once at connect (paths + sizes, already deny-list/
-// gitignore filtered daemon-side).
-//
-// Trust: the daemon is the authoritative enforcement point (path confinement,
-// symlink defeat, secret deny-list, size cap; see the Rust `folder_serve`
-// module). This side re-formats results into the exact same tool output as
-// `LocalFsSource` so the agent surface is identical, and treats every daemon
-// response as untrusted (it is repo content) via `wrapUntrusted`.
-//
-// The relay (services/relay) is a transparent bridge once both sides are
-// paired: it authenticates the worker (this side, via service token +
-// attemptId) and the daemon (via a rendezvous secret) against Backend, matches
-// them by runId, then forwards frames verbatim. See `docs`/pr-review analog.
+// `FileSource` backed by a run-scoped relay WebSocket to the user's daemon.
+// `list_files`/glob are answered locally from the manifest streamed at connect;
+// `read_file`/`grep` send JSON frames to the daemon. The daemon enforces path
+// confinement, symlink defeat, secret deny-lists, and size caps; this side
+// formats results to match `LocalFsSource` and wraps responses with `wrapUntrusted`.
 
 import WebSocket from 'ws';
 import type { Id } from '../../../backend/_generated/dataModel.js';
@@ -53,9 +40,7 @@ interface ManifestFrame {
   files: ManifestEntry[];
   // True when the daemon capped the file list.
   truncated?: boolean;
-  // When truncated: which directories lost files, loudest first. Surfaced to
-  // the agent (see `listFiles`), since a short list is only actionable if you
-  // know where it's short. Absent from daemons older than issue #249.
+  // Directories that lost files when truncated, loudest first.
   truncatedDirs?: Array<{ dir: string; dropped: number }>;
 }
 
@@ -65,10 +50,8 @@ interface ReadRequest {
   id: number;
   rel: string;
   offset: number;
-  // When set, the daemon returns the file's raw bytes base64-encoded instead
-  // of utf8-lossy text, binary-safe (fonts/images/etc.), used only by the
-  // folder materializer for DS import (issue #223). The whole file (≤ the
-  // daemon's 2MB cap) comes back in one frame; the text path is unchanged.
+  // When set, the daemon returns raw bytes base64-encoded (binary-safe, used
+  // by the folder materializer for DS import).
   encoding?: 'base64';
 }
 interface GrepRequest {
@@ -385,9 +368,8 @@ export class RemoteSocketSource implements FileSource {
     }
   }
 
-  // The manifest the daemon streamed at connect (paths + sizes, already
-  // deny-list/gitignore filtered daemon-side). Used by the folder materializer
-  // (DS import, issue #223) to enumerate what to download.
+  // The manifest streamed at connect (paths + sizes, already deny-list and
+  // gitignore filtered daemon-side). Used by the folder materializer.
   manifestEntries(): ReadonlyArray<ManifestEntry> {
     return this.manifest;
   }
@@ -398,14 +380,9 @@ export class RemoteSocketSource implements FileSource {
     return this.truncation;
   }
 
-  // Binary-safe read: returns the file's raw bytes base64-encoded so the
-  // materializer can reconstruct fonts/images/package-manager binaries
-  // exactly. The daemon applies the same confinement / allow-set / deny-list
-  // / size gate as the text read path; only the response encoding (and,
-  // since issue #249, the size ceiling) differs. A response with
-  // `truncated: true` means the file exceeded one frame's worth of bytes, so
-  // re-request at `offset + chunk.length` until it comes back false. Throws
-  // on socket failure.
+  // Binary-safe read: returns raw bytes base64-encoded for fonts/images/binaries.
+  // Subject to the daemon's confinement/deny-list/size gates; if `truncated` is
+  // true, re-request at `offset + chunk.length` until false. Throws on socket failure.
   async readBytes(
     relPath: string,
     offset = 0,

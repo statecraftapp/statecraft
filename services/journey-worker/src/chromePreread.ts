@@ -1,39 +1,9 @@
-// Deterministic pre-read of the repo's chrome/layout/style files so the
-// extract agent starts with the source already in context, instead of
-// relying on read_file calls it might skip.
-//
-// Why this exists: a journey-import run on demo-trello-shadcn produced
-// bare-div state wrappers with no className/background/layout, and the agent
-// appeared to have extracted three states straight from the journey name and
-// its world knowledge of Trello. Pre-loading the layout / globals / Tailwind
-// config plus any journey-specific files (passed in from the PR-review survey)
-// gives it the chrome without needing to find it.
-//
-// Note, 2026-09-01: an earlier note claimed a trace showed zero `read_file`
-// calls, which could not have been measured, since the read tools recorded
-// nothing in the transcript until that date. The behaviour that motivated
-// this module (states committed with no chrome) was real; `tools.ts:recordRead`
-// now makes read counts measurable so this can be checked going forward.
-//
-// Conservative: read at most ~50KB of content; truncate per-file at 6KB;
-// silently skip what is not present. Returns an empty string when nothing
-// useful was found, and the caller appends to the user message only if the
-// block is non-empty.
-//
-// A ten-repo Vue run on 2026-09-01 found two problems, both present since the
-// first version, with all four journey agents making no file reads at all:
-//
-//   1. Every candidate path was repo-root-relative. Half of real repos keep
-//      their front end in a subdirectory: `ui/` (halo), `frontend/` (vikunja),
-//      `web-frontend/` (baserow), `apps/web-antd/` (vben), so the pre-read
-//      found nothing and the agent started with an empty context. The fix is
-//      `appRoots`: the directory of the design system's own manifest, which is
-//      declared config rather than a guess. See `resolveAppRoots`.
-//   2. The candidate list was React-shaped. It knew `app/layout.tsx` and
-//      `src/App.vue` but nothing about `src/layout/App*.vue` (sakai keeps its
-//      whole chrome there) or `layouts/default.vue` (Nuxt). Vue chrome lives in
-//      a directory of small components rather than one file, so those are
-//      matched by glob and read as a set: `LAYOUT_DIR_GLOBS`.
+// Deterministic pre-read of the repo's chrome, layout, and style files (plus
+// any upstream survey key files) so the extract agent starts with layout
+// context already loaded. Searches under `appRoots` (derived from manifest or
+// `package.json` via `resolveAppRoots`) and globs `LAYOUT_DIR_GLOBS` for
+// multi-file layout directories. Capped at 6KB per file / 50KB total; missing
+// files are skipped and an empty string is returned if nothing is found.
 
 import { parse as yamlParse } from 'yaml';
 import { isSafeKeyFile, wrapUntrusted } from './untrusted.js';
@@ -42,14 +12,11 @@ import type { FileSource } from './fileSource.js';
 // Per-file truncation. Layout/globals files are usually small (< 200 lines);
 // the cap is just a safety net for unusually long files.
 const PER_FILE_CHAR_CAP = 6000;
-// Total cap across all pre-read content. Prevents a path with many large
-// hits from dominating the context window. Raised from 30K when the layout
-// globs landed: a Vue chrome directory is 5-7 small files, and this block sits
-// inside the conversation's cached prefix, so the marginal cost per turn after
-// the first is 0.1x (see `applyConversationCacheBreakpoints`).
+// Total cap across all pre-read content. Sits in the conversation's cached
+// prefix (0.1x marginal cost after the first turn; see
+// `applyConversationCacheBreakpoints`).
 const TOTAL_CHAR_CAP = 50000;
-// How many files a single layout-directory glob may contribute. Sakai's
-// `src/layout/` has seven; the first few carry the shell and the nav.
+// Max files contributed per layout-directory glob (ranked shell/nav first).
 const MAX_LAYOUT_GLOB_HITS = 5;
 
 // Candidate paths for "chrome lives here" files, grouped by purpose. All are
@@ -96,12 +63,9 @@ const LAYOUT_DIR_GLOBS = [
   'app/layouts/*.{vue,tsx,jsx}',
   'src/components/layout/*.{vue,tsx,jsx}',
   'src/components/layouts/*.{vue,tsx,jsx}',
-  // One level below the app root, for a source dir that isn't called `src`.
-  // halo's admin console is `ui/console-src/layouts/BasicLayout.vue`, and no
-  // list of directory names could have predicted `console-src`.
+  // One level below the app root, for source dirs not named `src`.
   '*/layouts/*.{vue,tsx,jsx}',
-  // Nuxt-module layouts: baserow keeps its chrome in
-  // `web-frontend/modules/core/layouts/`.
+  // Nuxt-module layouts.
   'modules/*/layouts/*.{vue,tsx,jsx}',
 ];
 
@@ -162,9 +126,7 @@ export interface PrereadOptions {
   // Order preserved; deduped against generic candidates.
   surveyKeyFiles?: string[];
   // Repo-relative directories to try each candidate path under, in order.
-  // `''` means the repo root. Defaults to `['']`, which is the pre-2026-09
-  // behaviour. Build it with `resolveAppRoots`, which derives the app root from
-  // the design system's manifest path rather than guessing at directory names.
+  // `''` means the repo root (default `['']`). Build via `resolveAppRoots`.
   appRoots?: string[];
 }
 
@@ -285,20 +247,10 @@ export async function prereadChromeFiles(
   };
 }
 
-/**
- * Where in the repo the app actually lives, most-specific first, always ending
- * with the repo root.
- *
- * The authority is the design system's own manifest path: `ui/statecraft.yaml`
- * says the app is in `ui/`, and `install.installCwd` refines that when the
- * manifest sits above the package it builds. That is declared config the user
- * wrote rather than a directory-name heuristic. The alternative, walking the
- * tree for something that looks like a front end, is the kind of detection this
- * codebase has deleted before.
- *
- * Falls back to globbing for `statecraft.yaml` when the row predates the
- * `manifestPath` column, and to the repo root when there's nothing to go on.
- */
+// Resolve repo-relative app root directories, most-specific first, ending with
+// `''` (repo root). Priority: explicit `manifestPath` (plus `install.installCwd`),
+// globbed `**/statecraft.yaml`, `package.json` declaring a frontend dependency,
+// then repo root.
 export async function resolveAppRoots(
   source: FileSource,
   manifestPath?: string | null,
@@ -336,12 +288,8 @@ export async function resolveAppRoots(
     for (const mp of found.slice(0, 3)) await fromManifest(mp);
   }
 
-  // Second declared source, and in practice the one that fires most often. A
-  // `manifestPath` is stamped only on rows the desktop daemon or CI published,
-  // so every folder-imported design system has it null and the repo it came from
-  // has no committed `statecraft.yaml` either. `package.json` is the other file
-  // that states where a front end lives, by declaring `vue`, `react` or `nuxt`
-  // as a dependency rather than by its directory name.
+  // Fallback for folder-imported repos with no `manifestPath` or committed
+  // `statecraft.yaml`: locate front-end roots via `package.json` dependencies.
   if (roots.length === 0) {
     roots.push(...(await rootsFromPackageManifests(source)));
   }

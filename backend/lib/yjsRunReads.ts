@@ -1,16 +1,6 @@
-// Shared Y.Doc hydration reads for the worker-facing run queries. Three run
-// families read a project's `yjsUpdates` out of Backend: journey-import (its own
-// `run.projectId`, nullable), proposal (`run.sourceProjectId`), and export
-// (`run.projectId`). All three list the update ids in creation order, then
-// fetch the bytes in chunks so no single Backend query trips the 16 MB
-// per-execution read limit (a heavily-edited project would throw "Too many
-// bytes read" on an all-at-once fetch).
-//
-// The per-module query wrappers keep their own service-token gate and their own
-// `run → projectId` resolution (journey-import returns [] for a null
-// projectId). This module owns the invariants that were triplicated: the
-// creation-order sort, the 15 MB running cap, and the cross-project scoping
-// guard that keeps bytes from leaking across projects.
+// Shared Y.Doc hydration reads for worker-facing run queries (journey-import,
+// proposal, and export). Lists update IDs in creation order, then fetches bytes
+// in bounded chunks while enforcing cross-project scoping.
 
 import type { QueryCtx } from '../_generated/server';
 import type { Id } from '../_generated/dataModel';

@@ -39,23 +39,13 @@ export function summarizeBody(body: string): {
   }
 }
 
-// Read the project description with a fallback to the legacy `constraints`
-// field. The two coexist on disk during the migration window; once
-// `migrateConstraintsToDescription` has run on the deployment, every row has
-// `description` set and `constraints` removed, and this fallback becomes a
-// no-op.
+// Read description with fallback to the legacy `constraints` column during migration.
 function readDescription(row: { description?: string; constraints?: string }): string {
   return row.description ?? row.constraints ?? '';
 }
 
-// Encode initial content JSON into the canonical Y.Doc projection and insert it
-// as a `kind:'snapshot'` row in `yjsUpdates`. Single source of truth for seeding
-// a project's collaborative log, shared by `create`, `rebaseFramework`,
-// `seedYjsFromBodyIfEmpty`, and the journey-import mint/seed path. Mirrors the
-// browser-side seed encoder (`seedYDocFromProject`) so the resulting bytes are
-// byte-identical regardless of who seeds. The content is parsed tolerantly: a
-// malformed / empty string produces an empty (but valid) snapshot. Callers own
-// the empty-log guard; this always inserts.
+// Encode initial content JSON into a canonical Y.Doc `snapshot` row in `yjsUpdates`.
+// Malformed/empty JSON produces an empty valid snapshot; callers own the empty-log guard.
 export async function insertSeedSnapshotRow(
   ctx: MutationCtx,
   row: Doc<'projects'>,
@@ -69,8 +59,7 @@ export async function insertSeedSnapshotRow(
   try {
     parsed = JSON.parse(body) as ParsedBody;
   } catch {
-    // Body wasn't JSON, so leave it empty; the encoder emits an empty doc
-    // rather than throwing. A non-empty log is still guaranteed.
+    // Non-JSON body produces an empty valid snapshot rather than throwing.
   }
   const project: YjsProject = {
     id: row._id,
@@ -110,12 +99,8 @@ export function slugify(name: string): string {
     .replace(/^-|-$/g, '');
 }
 
-// True while a project still carries its onboarding default name ("Untitled
-// project", or "Untitled project N" for the deduped 2nd/3rd/…; see
-// `nextUntitledName` in ProjectContext.tsx). The `update` mutation keeps the
-// slug tracking the name while this holds, so the on-disk sync folder follows
-// the first real rename; once the name is "real" the slug is pinned. This keeps
-// the sync folder from filling with `untitled-project*` directories.
+// True while a project still has its default name ("Untitled project" / "Untitled project N").
+// While true, `update` keeps the slug tracking the name so the sync folder follows the first rename.
 export function isDefaultProjectName(name: string): boolean {
   return /^Untitled project( \d+)?$/.test(name.trim());
 }
@@ -141,11 +126,7 @@ export async function findAvailableProjectSlug(
   }
 }
 
-// 22-char base62 from 128 random bits. Used as the opaque public identifier
-// for the play viewer (`play.{domain}/p/<shareSlug>/s/<stateId>`); see the
-// `shareSlug` field comment in `schema.ts` for why this exists. Collisions at
-// 128 bits are astronomically unlikely, but `mintUniqueShareSlug` retries
-// against the `by_share_slug` index just in case.
+// 22-char base62 (128 random bits) opaque public identifier for the play viewer.
 const SHARE_SLUG_ALPHABET =
   'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789';
 function generateShareSlug(): string {
@@ -168,23 +149,13 @@ export async function mintUniqueShareSlug(ctx: MutationCtx): Promise<string> {
       .unique();
     if (!clash) return candidate;
   }
-  // 128-bit space plus 8 retries: reaching here means crypto.getRandomValues
-  // is broken, not bad luck. Surface loudly rather than silently re-using.
   throwAppError('INTERNAL', { message: 'Failed to mint a unique shareSlug after 8 attempts' });
 }
 
 /**
- * Resolve a `designSystemId` (Backend row id, or a builtin's `builtinKey`) to its
- * DS row within `workspaceId`, then assert the requested project `framework`
- * matches the DS's framework. Shared by `create`, `update`, and
- * `rebaseFramework` so the cross-framework guard never drifts.
- *
- * A React project cannot be bound to a Vue design system (or vice versa): the
- * canvas iframe runtime is framework-specific and so are the state-source AST
- * utils. `normalizeId` returns the id when the string is a valid designSystems
- * row id, null otherwise; non-id strings fall through to the `builtinKey` lookup
- * (the editor uses an adapter's `builtinKey`, e.g. `plain-html`, as the
- * designSystemId for catalog/builtin rows). Returns the resolved DS row.
+ * Resolve `designSystemId` (row id or `builtinKey`) in `workspaceId` and assert
+ * its framework matches the project's `framework` (canvas runtime and AST utils
+ * are framework-specific).
  */
 async function resolveDsAndAssertFramework(
   ctx: MutationCtx,
@@ -224,10 +195,8 @@ async function resolveDsAndAssertFramework(
 export const listForWorkspace = query({
   args: { workspaceId: v.id('workspaces') },
   handler: async (ctx, { workspaceId }) => {
-    // Null rather than throw: ProjectProvider subscribes to this at the router
-    // root, so a caller who's been removed (or whose workspace was deleted)
-    // would otherwise hit the Backend error overlay before the workspace gate
-    // can render.
+    // Return null rather than throwing: ProjectProvider subscribes at the router
+    // root before the workspace gate renders.
     const userId = await auth.getUserId(ctx);
     if (!userId) return null;
     const member = await ctx.db
@@ -252,25 +221,16 @@ export const listForWorkspace = query({
       shareSlug: r.shareSlug,
       source: r.source,
       prContext: r.prContext,
-      // Component projects (issue #164) are flagged here rather than omitted.
-      // They must stay in this list because `ProjectContext` also builds the
-      // active project from it, so omitting them server-side would make a
-      // component project impossible to open in the editor. Home excludes them
-      // from its list and its search filter instead; see decision 3. Hiding them
-      // from `listAllAccessible` would separately break the sync daemon.
+      // Keep component projects in this list: ProjectContext builds the active
+      // project from it, while Home filters them out client-side.
       componentContext: r.componentContext,
       ...listCounts(r),
     }));
   },
 });
 
-// Home-list counts for a project row, read straight off the denormalized
-// columns, never the body (issue #196). Every write path keeps these
-// current: `create`, the editor checkpoint via `update`, `rebaseFramework`,
-// each run table's `flushProjectBody`, and `yjsUpdates.append` for the
-// daemon (issue #288 — the sync folder writes only the yjs log, so until it
-// carried the counts a project with eight sync-authored states listed as
-// one). The `?? 0` is defensive insurance for any un-backfilled row.
+// Read denormalized Home-list counts maintained by create, update,
+// rebaseFramework, flushProjectBody, and yjsUpdates.append.
 function listCounts(r: {
   statesCount?: number;
   transitionsCount?: number;
@@ -322,11 +282,7 @@ export const listAllAccessible = query({
       shareSlug: r.shareSlug,
       source: r.source,
       prContext: r.prContext,
-      // Deliberately included: this query is the sync daemon's only enumeration
-      // path, and component projects are editable on disk by local coding
-      // agents (decision 5). "Hidden from Home" must never become "hidden from
-      // the daemon": the daemon's `ProjectSummary` ignores unknown fields, so
-      // passing it through costs nothing.
+      // Included so the sync daemon can enumerate component projects for local agents.
       componentContext: r.componentContext,
       ...listCounts(r),
     }));
@@ -339,9 +295,7 @@ export const get = query({
     const row = await getLiveProject(ctx, projectId);
     if (!row) return null;
     await requireMembership(ctx, row.workspaceId);
-    // The body is no longer read at bootstrap (issue #196); content comes from
-    // the yjs log via `useProjectYDoc`. The one remaining caller
-    // (`duplicateProjectFile`) reads only metadata off the row.
+    // Content comes from the yjs log; callers of `get` only read row metadata.
     return row;
   },
 });
@@ -373,22 +327,14 @@ export const create = mutation({
   },
 });
 
-// The body of `create` for a caller that has authenticated the user some other
-// way: the MCP endpoint, which knows the user from an OAuth token rather than a
-// Backend Auth session. Same gates (editor role, writable workspace, framework
-// match) in the same order.
+// Shared `create` core for callers that authenticate outside a session (e.g. MCP OAuth).
 export async function createProjectForUser(
   ctx: MutationCtx,
   userId: Id<'users'>,
   args: CreateProjectArgs,
 ): Promise<{ _id: Id<'projects'>; slug: string; shareSlug: string }> {
     const member = await requireMembershipForUser(ctx, args.workspaceId, userId, 'editor');
-    // Cross-framework guard (shared with `update`/`rebaseFramework`). A React
-    // project cannot be bound to a Vue design system or vice versa: the canvas
-    // iframe runtime and the state-source AST utils are framework-specific.
-    // Both the editor UI and the CLI stamp framework explicitly at create time,
-    // so the happy path always passes; this rejects the unhappy path loudly
-    // rather than silently producing a broken row.
+    // Enforce react/vue framework match between project and design system.
     const projectFramework = args.framework ?? 'react';
     await resolveDsAndAssertFramework(
       ctx,
@@ -410,23 +356,17 @@ export async function createProjectForUser(
       description: args.description,
       designSystemId: args.designSystemId,
       version: 1,
-      // The body is not persisted (issue #196); the yjs log seeded below is the
-      // single source of truth. The Home-list counts are set directly from the
-      // initial content.
+      // Content lives in the yjs log seeded below; only denormalized counts are stored here.
       ...summarizeBody(args.body),
       createdBy: member.userId,
       updatedAt: Date.now(),
       framework: projectFramework,
       shareSlug,
-      // Provenance: distinguishes Home-page "Create" projects from
-      // journey-import / PR-review machine-spawned ones in the editor.
+      // Distinguishes manual Home projects from journey-import / PR-review projects.
       source: 'manual',
     });
-    // Seed the collaborative log at creation (issue #196). Every project must
-    // have a non-empty yjs log from the moment it exists, so no bootstrap
-    // consumer ever has to fall back to the body, including a project that's
-    // created then never opened in a browser. Re-read the row so the seed
-    // carries the freshly-stamped slug / shareSlug / counts.
+    // Seed the yjs log at creation so every project has a non-empty log; re-read
+    // the row so the seed carries the freshly-stamped slug, shareSlug, and counts.
     // includes-trash: the row was just made or is being seeded.
     const seedRow = await ctx.db.get(_id);
     if (seedRow) await insertSeedSnapshotRow(ctx, seedRow, args.body, 'server:seed');
@@ -434,21 +374,9 @@ export async function createProjectForUser(
 }
 
 /**
- * Seed an empty-but-valid Y.js snapshot into the `yjsUpdates` table, but only
- * if the project hasn't been collaboratively materialised yet. Idempotent:
- * returns `{ seeded: false }` when an update already exists.
- *
- * Since issue #196 every project is seeded with a non-empty log at creation
- * (`projects.create`) and legacy rows were backfilled (`migrateSeedYjsLog`), so
- * this only fires for a genuinely empty-log project, for which an empty
- * snapshot is the correct self-heal (its content, if any, is the log, and the
- * body no longer exists). The name is retained because the daemon's
- * `SyncEngine::start` and the editor's cold-load self-heal call it by name; it
- * exists server-side because the daemon doesn't ship the TS yjs encoder.
- *
- * Auth: caller must be an editor of the project's workspace. The
- * daemon authenticates via its workspace JWT before issuing this
- * call.
+ * Idempotently seed an empty Y.js snapshot into `yjsUpdates` if the project
+ * has no log rows yet (used by the daemon's `SyncEngine::start` and editor
+ * cold-load self-heal). Requires workspace editor membership.
  */
 export const seedYjsFromBodyIfEmpty = mutation({
   args: { projectId: v.id('projects') },
@@ -458,10 +386,7 @@ export const seedYjsFromBodyIfEmpty = mutation({
     await requireMembership(ctx, row.workspaceId, 'editor');
     if (await hasYjsRows(ctx, projectId)) return { seeded: false };
 
-    // `clientId: 'server:seed'` is a sentinel so log readers can distinguish a
-    // daemon/server seed from a browser seed (which uses a per-tab nanoid). An
-    // empty body encodes an empty (but valid) snapshot, the correct self-heal
-    // for the only case this fires: a genuinely empty-log project.
+    // Sentinel clientId distinguishes server/daemon seeds from browser tab seeds.
     await insertSeedSnapshotRow(ctx, row, '', 'server:seed');
     return { seeded: true };
   },
@@ -475,10 +400,7 @@ export const update = mutation({
     description: v.optional(v.string()),
     designSystemId: v.optional(v.string()),
     version: v.optional(v.number()),
-    // Denormalized Home-list counts. Since issue #196 the yjs log is the single
-    // source of truth for a project's content, so the 60s editor checkpoint
-    // sends just these two numbers (alongside the metadata) instead of the full
-    // body; the counts are all the row needs to keep the Home summary fresh.
+    // Denormalized Home-list counts sent by the editor checkpoint.
     statesCount: v.optional(v.number()),
     transitionsCount: v.optional(v.number()),
     framework: v.optional(v.union(v.literal('react'), v.literal('vue'))),
@@ -487,9 +409,7 @@ export const update = mutation({
     const row = await getLiveProject(ctx, args.projectId);
     if (!row) throwAppError('NOT_FOUND', { resource: 'project' });
     await requireMembership(ctx, row.workspaceId, 'editor');
-    // When the design system or framework changes, re-run the cross-framework
-    // guard against the effective pair (incoming arg falling back to the
-    // stored value) so we never patch the row into a broken react/vue mismatch.
+    // Re-check framework match against the effective (incoming ?? stored) pair.
     if (args.designSystemId !== undefined || args.framework !== undefined) {
       await resolveDsAndAssertFramework(
         ctx,
@@ -502,13 +422,8 @@ export const update = mutation({
       updatedAt: Date.now(),
     };
     if (args.name !== undefined) patch.name = args.name;
-    // Slug-follows-name-until-real: while the project still has its onboarding
-    // default name, keep the slug (and thus the sync folder) tracking the name,
-    // so the first real rename re-slugs `untitled-project` → `checkout-flow`.
-    // Once the name is real, the slug is frozen (this branch stops firing).
-    // The `slugify(...) !== row.slug` guard skips the no-op case; without it,
-    // `findAvailableProjectSlug` would count the row's own current slug as
-    // taken and bump the result to `-2`.
+    // Keep slug tracking the name while the project still has its default name.
+    // The `slugify(...) !== row.slug` guard avoids bumping an unchanged slug to `-2`.
     if (
       args.name !== undefined &&
       args.name !== row.name &&
@@ -526,8 +441,6 @@ export const update = mutation({
     if (args.designSystemId !== undefined) patch.designSystemId = args.designSystemId;
     if (args.version !== undefined) patch.version = args.version;
     if (args.framework !== undefined) patch.framework = args.framework;
-    // Counts come straight off the wire now (the checkpoint derives them from
-    // the live Y.Doc projection) rather than as a side-effect of a body write.
     if (args.statesCount !== undefined) patch.statesCount = args.statesCount;
     if (args.transitionsCount !== undefined) {
       patch.transitionsCount = args.transitionsCount;
@@ -537,20 +450,10 @@ export const update = mutation({
 });
 
 /**
- * Re-base a project onto a design system whose framework differs from the
- * project's current one. Switching react↔vue isn't a simple column patch: the
- * framework is read at load time and the canvas runtime, AST utils, and the
- * already-seeded Y.Doc all key off it. This is only safe on a brand-new,
- * empty project: the onboarding flow's sole caller (a freshly-created scratch
- * project the user re-bases onto an existing Vue design system).
- *
- * Atomic: patches designSystemId + framework + body (the new framework's
- * starter), then resets the project's yjsUpdates log to a fresh snapshot
- * encoding the new starter body. The client must then reload so the framework
- * is re-read and the new log is applied. Since issue #196 the log is the
- * bootstrap source (the body is no longer read at cold-load), so we reseed the
- * log here rather than leaving it empty for the client to fill; every project
- * must always have a non-empty log.
+ * Re-base a brand-new scratch project onto a design system of a different
+ * framework (react <-> vue). Atomically patches designSystemId, framework, and
+ * counts, drops the old yjs log, and reseeds it from the new starter body.
+ * The client must reload to re-read the framework and apply the fresh log.
  */
 export const rebaseFramework = mutation({
   args: {
@@ -574,26 +477,12 @@ export const rebaseFramework = mutation({
       framework: args.framework,
       version: row.version + 1,
       updatedAt: Date.now(),
-      // Refresh the Home-list counts from the new framework's starter content.
-      // The body itself is not persisted (issue #196, Phase 4); the reseeded
-      // log below is the source of truth.
+      // Refresh denormalized counts from the new framework's starter content.
       ...summarizeBody(args.body),
     });
-    // Drop the old collaborative doc log, then reseed it from the new starter
-    // body so the log stays the single bootstrap source (issue #196). Mirrors
-    // the delete loop in `remove`. Presence and attendance are left alone, since
-    // only the doc content needs resetting. The client reloads and applies these
-    // canonical bytes, making its live doc a causal descendant of the seed (the
-    // same discipline `useProjectYDoc` uses), so the freshly-rebased design
-    // system cannot be lost to a clientId tie.
-    //
-    // Metadata is deleted inline, which is cheap and makes the old log invisible
-    // to every reader the instant this commits, so the reloading client applies
-    // the fresh seed alone. Bodies are swept in the background, batched and
-    // scheduled, because deleting a body requires reading it and a large log
-    // cannot be dropped in one execution. Before issue #266 this `.collect()`ed
-    // the whole log with the bytes still on the row, so a project too big to
-    // open was also too big to rebase.
+    // Drop yjs metadata inline so the old log is immediately invisible to readers,
+    // sweep body blobs asynchronously in bounded batches, then reseed from the
+    // new starter body so the reloading client's doc descends from it.
     await deleteYjsMetasForProject(ctx, args.projectId);
     await ctx.scheduler.runAfter(0, internal.yjsLogSweep.sweepProject, {
       projectId: args.projectId,
@@ -605,12 +494,8 @@ export const rebaseFramework = mutation({
 });
 
 /**
- * Delete a project and everything that hangs off it. Extracted from `remove`
- * (issue #164) because `designSystems.remove` now cascades a system's component
- * projects too, and a second hand-rolled copy of this list is how one of these
- * tables gets forgotten, as already happened to `projectImages` below.
- *
- * Caller owns authorization: this does no membership or entitlement check.
+ * Cascade-delete a project and all dependent rows/storage blobs.
+ * Caller owns authorization.
  */
 export async function deleteProjectCascade(
   ctx: MutationCtx,
@@ -624,16 +509,7 @@ export async function deleteProjectCascade(
 ): Promise<void> {
   if (tellSync) await recordDeletedProject(ctx, projectId);
 
-  // The log is swept in bounded batches behind the project row rather than
-  // deleted inline: a body must be read to be deleted, so a large log exceeds
-  // the 16 MB per-execution cap. Until issue #266 this threw on exactly the
-  // projects that most needed deleting, and `cascadeDeleteWorkspace` inherits
-  // it, so `users.deleteAccount` failed for anyone owning one.
-  // Metadata inline, bodies swept in bounded batches behind the project row: a
-  // body must be read to be deleted, so a large log exceeds the 16 MB
-  // per-execution cap. Until issue #266 this threw on exactly the projects that
-  // most needed deleting, and `cascadeDeleteWorkspace` inherits this function,
-  // so `users.deleteAccount` failed outright for anyone owning one.
+  // Drop metadata inline and sweep body blobs in bounded background batches.
   await deleteYjsMetasForProject(ctx, projectId);
   await ctx.scheduler.runAfter(0, internal.yjsLogSweep.sweepProject, { projectId });
 
@@ -664,10 +540,7 @@ export async function deleteProjectCascade(
     await ctx.db.delete(s._id);
   }
 
-  // Dropped-in images (issue #164, a pre-existing leak, not this feature's bug).
-  // Deleting a project left both the rows and their storage blobs behind, with
-  // nothing referencing them. Harmless at ordinary project churn; a Revert /
-  // re-Edit cycle on a 25-component system makes it routine.
+  // Drop uploaded project images and their storage blobs.
   const images = await ctx.db
     .query('projectImages')
     .withIndex('by_project', (q) => q.eq('projectId', projectId))
@@ -727,12 +600,8 @@ export const remove = mutation({
   },
 });
 
-// One-time migration: copy `constraints` → `description` on every project row
-// that hasn't been migrated yet, and clear the legacy `constraints` field.
-// Idempotent: re-running is a no-op once every row has a description set.
-// Run via: `npx backend run projects:migrateConstraintsToDescription`.
-// Once verified on every deployment, the legacy `constraints` field can be
-// removed from `backend/schema.ts` and `readDescription` simplified.
+// One-time idempotent migration: copy `constraints` -> `description` on every
+// project row that has not been migrated yet, and clear `constraints`.
 export const migrateConstraintsToDescription = internalMutation({
   args: {},
   handler: async (ctx) => {
@@ -753,10 +622,7 @@ export const migrateConstraintsToDescription = internalMutation({
   },
 });
 
-// Backfill `shareSlug` on every project row missing one. Idempotent: rows
-// that already have a slug are skipped, so re-running after a partial run
-// (or after new pre-backfill projects sneak in during a long deployment) is
-// safe. Run via: `npx backend run projects:migrateAddShareSlug`.
+// Idempotent migration: backfill `shareSlug` on any project row missing one.
 export const migrateAddShareSlug = internalMutation({
   args: {},
   handler: async (ctx) => {
@@ -765,12 +631,7 @@ export const migrateAddShareSlug = internalMutation({
     let migrated = 0;
     for (const row of rows) {
       if (typeof row.shareSlug === 'string' && row.shareSlug.length > 0) continue;
-      // Component projects are minted deliberately without a share slug (issue
-      // #164, decision 3): they're pending edits to a design system, not work
-      // anyone should be able to hand out a public link to. `play.ts` refuses
-      // to resolve them anyway, so this is the second lock rather than the
-      // only one; but a backfill that mints slugs for them would quietly undo
-      // the first.
+      // Component projects intentionally have no public shareSlug (pending DS edits).
       if (row.source === 'component-import') continue;
       const shareSlug = await mintUniqueShareSlug(ctx);
       await ctx.db.patch(row._id, { shareSlug });

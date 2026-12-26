@@ -108,33 +108,11 @@ http.route({
   }),
 });
 
-// -----------------------------------------------------------------------------
-// PR-review trigger surface for the GitHub Action. The Action POSTs here on
-// pull_request opened/synchronize events with a workspace API token (sck_…)
-// that carries the `pr-review:run` scope.
-//
-// Request:
-//   POST /api/pr-reviews/run
-//   Authorization: Bearer sck_…
-//   Content-Type: application/json
-//   { "repo": "owner/name", "prNumber": 42,
-//     "baseSha": "<sha>", "headSha": "<sha>",
-//     "scope": "optional free-text hint",
-//     "designSystem": "optional-ds-slug" }
-//
-// Response:
-//   202 { "runId": "<id>" }     — accepted, worker will process
-//   400 { "error": "..." }      — malformed body
-//   401 { "error": "..." }      — missing/invalid bearer
-//   403 { "error": "..." }      — token lacks the required scope
-//   500 { "error": "..." }      — upstream Backend mutation failed
-//
-// The Action then polls `GET /api/pr-reviews/run?runId=<id>` (also bearer-
-// authed) until `status` is terminal, and posts the PR comment with the
-// resulting `previewLinks`. The GET endpoint is a thin wrapper over
-// `prReviewRuns.pollStatusByToken` so the Action talks to a single base URL
-// instead of also dialing the Backend deployment URL for queries.
-// -----------------------------------------------------------------------------
+// PR-review HTTP surface for CI Actions (bearer-authed with a `pr-review:run`
+// workspace API token `sck_...`):
+//   POST /api/pr-reviews/run       — enqueue a PR review run (202 { runId, reused })
+//   GET  /api/pr-reviews/run?runId — poll status + previewLinks (wraps `pollStatusByToken`)
+//   DELETE /api/pr-reviews/run     — cancel an in-flight run (202 / 200 if already terminal)
 
 function jsonResponse(status: number, body: unknown): Response {
   return secured(
@@ -235,8 +213,7 @@ http.route({
     if (body.designSystem !== undefined && typeof body.designSystem !== 'string') {
       return jsonResponse(400, { error: 'designSystem, if provided, must be a string' });
     }
-    // Issue #207 Phase 3. Absent ⇒ github, so the existing Action's body is
-    // accepted byte-for-byte.
+    // Absent defaults to `github` for backwards compatibility with existing Action payloads.
     if (body.provider !== undefined && body.provider !== 'github' && body.provider !== 'gitlab') {
       return jsonResponse(400, { error: "provider, if provided, must be 'github' or 'gitlab'" });
     }
@@ -330,27 +307,11 @@ http.route({
   }),
 });
 
-// POST /api/pr-reviews/mint-ephemeral-publish-token
-// Authorization: Bearer sck_…
-//
-// PR-review v2. The first call the GitHub Action runner makes when its
-// diff-check detected DS source changes. Mints a fresh `bundle:publish`
-// token bound (via `workspaceApiTokens.boundDesignSystemId`) to a
-// freshly-created ephemeral `designSystems` row. The runner then runs
-// `statecraft publish` with the returned token + slug to populate the
-// row, and finally POSTs `/api/pr-reviews/run` with the returned
-// designSystemId in `ephemeralDesignSystemId`.
-//
-// The token is scope=`bundle:publish` + 45-min TTL + `boundDesignSystemId`.
-// `publishLiveManifestViaToken` rejects any publish target that doesn't
-// match the bound id, so a leaked ephemeral token can republish the row it
-// was minted for and nothing else, canonical DS included.
-//
-//   200 { token, tokenId, designSystemId, slug, expiresAt }
-//   400 { error }  — bad body / invalid repo / invalid PR / bad headSha / missing designSystem slug
-//   401 { error }  — missing / invalid bearer
-//   403 { error }  — token lacks pr-review:run scope
-//   404 { error }  — design system slug not found in workspace
+// POST /api/pr-reviews/mint-ephemeral-publish-token (Authorization: Bearer sck_...)
+// PR-review v2 runner-build step: mints a 45-min `bundle:publish` token bound via
+// `boundDesignSystemId` to a fresh ephemeral `designSystems` row so `statecraft publish`
+// can populate only that row (never the canonical DS), then the runner POSTs
+// `/api/pr-reviews/run` with `ephemeralDesignSystemId`.
 http.route({
   path: '/api/pr-reviews/mint-ephemeral-publish-token',
   method: 'POST',
@@ -425,16 +386,11 @@ http.route({
 });
 
 // POST /api/folder-relay/verify
-//
-// Called by the always-on folder-import relay (issue #223) to verify one side
-// of a rendezvous before it bridges the socket pair. The presented credentials
-// are the auth; there is no bearer for the relay itself, which merely proxies
-// what each side handed it. Body:
-//   { runId, role: 'serve',  secret }                     — the user's daemon
-//   { runId, role: 'worker', serviceToken, attemptId }    — the agent worker
-// Returns 200 { ok:true, workspaceId } when the side checks out, 200
-// { ok:false, reason } otherwise (the relay treats non-ok as "reject", so a
-// 4xx/5xx is reserved for malformed requests).
+// Called by the folder-import relay to verify one side of a rendezvous before
+// bridging sockets: `{ runId, role: 'serve', secret }` (daemon) or
+// `{ runId, role: 'worker', serviceToken, attemptId }` (worker).
+// Returns 200 `{ ok: true, workspaceId }` or 200 `{ ok: false, reason }`; 4xx/5xx
+// is reserved for malformed requests.
 http.route({
   path: '/api/folder-relay/verify',
   method: 'POST',
@@ -487,22 +443,10 @@ http.route({
   }),
 });
 
-// DELETE /api/pr-reviews/run?runId=<id>
-// Authorization: Bearer sck_…
-//
-// Cancels the run: `cancel_requested` if the worker holds it, otherwise ended
-// directly (see `cancelRunRow`). Called by the GitHub Action's
-// SIGTERM/SIGINT trap when a workflow-level Cancel click in the GitHub
-// UI kills the runner. Without this, the worker has no way to learn
-// the user wanted to abort, so the run keeps churning (and may still
-// post the sticky comment) after the action has gone away.
-//
-//   202 { status: 'cancel_requested' | 'failed', skipped: false } — honoured
-//   200 { status: <terminal>,         skipped: true }    — already terminal
-//   400 { error }  — missing runId
-//   401 { error }  — missing/invalid bearer
-//   403 { error }  — token lacks pr-review:run scope
-//   404 { error }  — run not found in this token's workspace
+// DELETE /api/pr-reviews/run?runId=<id> (Authorization: Bearer sck_...)
+// Cancels an in-flight PR-review run (called by the Action's SIGTERM/SIGINT
+// trap on workflow cancel so the worker stops and skips posting a comment).
+// Returns 202 when honoured, 200 `{ skipped: true }` if already terminal.
 http.route({
   path: '/api/pr-reviews/run',
   method: 'DELETE',
@@ -544,19 +488,9 @@ http.route({
   }),
 });
 
-// GET /api/pr-reviews/run?runId=<id>
-// Authorization: Bearer sck_…
-//
-// Wraps `prReviewRuns.pollStatusByToken`. Returns the run's current status
-// plus enough metadata to render the PR comment without the Action having to
-// dial Backend's query API separately:
-//   200 { status, currentPhase, previewLinks, lastError,
-//         surveyedJourneyCount, notRenderedJourneys, updatedAt, workspaceId }
-//   400 { error }  — missing runId
-//   401 { error }  — missing/invalid bearer
-//   403 { error }  — token lacks pr-review:run scope
-//   404 { error }  — run not found in this token's workspace
-//   500 { error }  — upstream Backend query failed
+// GET /api/pr-reviews/run?runId=<id> (Authorization: Bearer sck_...)
+// Thin wrapper over `prReviewRuns.pollStatusByToken` returning run status and
+// previewLinks so the Action uses a single base URL.
 http.route({
   path: '/api/pr-reviews/run',
   method: 'GET',
@@ -601,21 +535,11 @@ http.route({
   }),
 });
 
-// -----------------------------------------------------------------------------
-// GitHub App webhook + user-to-server OAuth callback.
-//
-// The App's webhook URL is `<backend-site>/api/github/webhook`. GitHub signs
-// each delivery with HMAC-SHA256 keyed by `GITHUB_APP_WEBHOOK_SECRET`; we
-// verify before parsing. Events of interest are `installation` and
-// `installation_repositories`; everything else returns 202 silently so GitHub
-// stops retrying.
-//
-// The OAuth callback at `<backend-site>/api/github/oauth-callback` is used only
-// by the manage-repos UI's user-to-server OAuth flow (separate from sign-in,
-// which uses the OAuth App in `backend/auth.ts`). It exchanges the code for an
-// access token and redirects back to the editor with the token in the URL
-// fragment, so the SPA can read it without it ever being logged by the server.
-// -----------------------------------------------------------------------------
+// GitHub App webhook (`/api/github/webhook`, HMAC-SHA256 verified via
+// `GITHUB_APP_WEBHOOK_SECRET`; handles `installation` and
+// `installation_repositories`, returns 202 for others) and manage-repos
+// user-to-server OAuth callback (`/api/github/oauth-callback`, returns the
+// short-lived token to the SPA in the URL fragment so it is never server-logged).
 
 import { verifyWebhookSignature as verifyGithubWebhookSignature } from './lib/githubApp';
 import { githubWebUrl } from './lib/providerUrls';
@@ -816,18 +740,9 @@ http.route({
   }),
 });
 
-// -----------------------------------------------------------------------------
-// GitLab OAuth callback (issue #207 Phase 2).
-//
-// Mirrors the GitHub callback above with one difference that matters: this one
-// persists the token, encrypted, server-side. The GitHub route hands its
-// token back to the browser in a URL fragment and stores nothing, because that
-// token is only for the manage-repos modal the user is standing in front of. A
-// GitLab token has to outlive the request, since the agent worker uses it hours
-// later, so it goes to `gitConnections` and the redirect carries nothing.
-//
-//   GET /api/gitlab/oauth-callback?code=…&state=…
-// -----------------------------------------------------------------------------
+// GET /api/gitlab/oauth-callback?code=...&state=...
+// Exchanges the GitLab OAuth code and stores the encrypted tokens server-side
+// in `gitConnections` (never returned in the redirect URL).
 
 http.route({
   path: '/api/gitlab/oauth-callback',
@@ -884,27 +799,11 @@ http.route({
   }),
 });
 
-// -----------------------------------------------------------------------------
-// In-editor Claude chat — streaming Anthropic proxy.
-//
-// The chat agent loop runs in the browser (its tools mutate the active
-// project's yjs doc). The Anthropic API key can't reach the browser, so each
-// model turn is proxied here: we authenticate the user (bearer JWT from
-// `server/auth`), check workspace membership, resolve the user's (or the
-// deployment's) key server-side, and forward the Anthropic SSE stream
-// verbatim back to the browser. See backend/editorAgent.ts + src/agent/*.
-//
-//   POST /api/editor-agent/stream
-//   Authorization: Bearer <backend-auth-jwt>
-//   { workspaceId, model?, system, messages, tools, maxTokens? }
-//
-//   200 text/event-stream  — forwarded Anthropic SSE
-//   400 { error }          — malformed body
-//   401 { error }          — unauthenticated
-//   402 { error, action }  — no key available
-//   403 { error }          — not a member, or a viewer
-//   502 { error }          — upstream Anthropic error
-// -----------------------------------------------------------------------------
+// POST /api/editor-agent/stream (Authorization: Bearer <backend-auth-jwt>)
+// Streaming Anthropic proxy for the in-browser chat loop (`backend/editorAgent.ts`,
+// `src/agent/*`). Verifies workspace editor membership, resolves the BYO or
+// deployment Anthropic key server-side, and forwards the Anthropic SSE stream.
+// Statuses: 200 SSE, 400 bad body, 401 unauth, 402 no key, 403 forbidden, 502 upstream.
 
 // Accepted client model-echo pattern so multi-turn tool loops stay locked to
 // the exact model ID turn 1 resolved (signed `thinking` blocks are model-bound).
@@ -934,11 +833,9 @@ function statusForAppError(err: unknown): { status: number; body: unknown } | nu
   }
 }
 
-// The editor app calls this route cross-origin (editor.* → backend.site), so the
-// browser preflights. Reflect the request Origin when it's an allowed editor
-// origin (reusing the GitHub-OAuth allowlist) and allow the bearer + JSON
-// headers. Disallowed origins get no CORS headers and are blocked by the
-// browser.
+// When the editor calls this route cross-origin, reflect the request Origin if
+// it is on the allowed editor origin list and allow bearer + JSON headers.
+// Disallowed origins receive no CORS headers and are blocked by the browser.
 function editorChatCorsHeaders(req: Request): Record<string, string> {
   const origin = req.headers.get('origin');
   if (origin && isAllowedEditorOrigin(origin)) {
@@ -1109,20 +1006,11 @@ http.route({
   }),
 });
 
-// Serve a multi-asset (code-split / Web Worker) design-system bundle under one
-// path-addressable base. A single-file bundle loads from a signed storage URL,
-// but a code-split bundle's entry references its worker + chunks by relative
-// URL (`new Worker(new URL('./assets/x.js', import.meta.url))` and the
-// worker's lazy `import('./assets/grammar.js')`), which only resolve when every
-// asset sits under one shared directory. This route is that directory:
-//   GET /api/ds-assets/<designSystemId>/<contentHash>/<relativePath>
-// The `<contentHash>` serves as the capability (unguessable; same threat model
-// as a signed storage URL, since a cross-origin module worker can't carry a
-// Backend session, so access is scoped by the hash rather than workspace auth)
-// and as the cache key (it changes whenever any asset changes, so responses are
-// `immutable`).
-// CORS is open because the canvas iframe is cross-origin and a module worker
-// fetched cross-origin requires it.
+// GET /api/ds-assets/<designSystemId>/<contentHash>/<relativePath>
+// Serves multi-asset (code-split / Web Worker) DS bundles under one relative-URL
+// base so worker and chunk imports resolve. `<contentHash>` acts as both
+// unguessable capability (cross-origin module workers carry no session) and
+// immutable cache key; open CORS + CORP are required for cross-origin canvas iframes.
 const DS_ASSET_PREFIX = '/api/ds-assets/';
 
 function dsAssetCorsHeaders(): Record<string, string> {

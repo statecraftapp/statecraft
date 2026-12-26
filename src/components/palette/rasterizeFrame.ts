@@ -74,51 +74,19 @@ function faceCoversLatin(block: string): boolean {
 }
 
 /**
- * Builds the @font-face CSS, with font binaries inlined, once for a whole
- * capture session. Passing the result as `fontEmbedCSS` on every subsequent
- * capture skips the library's per-call font discovery and fetch entirely.
+ * Build inlined `@font-face` CSS once per capture session for `fontEmbedCSS`.
  *
- * Three passes, and each is needed:
+ * Three passes:
+ * 1. `getFontEmbedCSS(root)` (discarded) triggers html-to-image to fetch
+ *    cross-origin `<link>` sheets and `insertRule()` inlined data: URIs into
+ *    the frame's first inline stylesheet so they become readable.
+ * 2. Enumerate all declared font families via `doc.fonts` (fallback: styleSheets).
+ * 3. Re-run against a single probe node carrying ALL families on its own inline
+ *    `font-family` — NOT one child per family, because `getUsedFonts()` descends
+ *    via `child instanceof HTMLElement`, which is false across iframe realms.
  *
- *  1. `getFontEmbedCSS(root)`, DISCARDED. Its only job is a side effect inside
- *     getCSSRules(): the frame's Google/Fontshare <link> sheets are
- *     cross-origin, so reading `sheet.cssRules` throws; html-to-image catches
- *     that, fetches the href itself, inlines each url() as a data: URI, and
- *     insertRule()s the result into the document's first *inline* stylesheet.
- *     The frame always has one (the base reset written by buildFrameSrcdoc), so
- *     it never falls through to `document.styleSheets[0]`, which would be the
- *     parent document. After this pass the cross-origin faces are readable
- *     rules on a same-origin sheet.
- *
- *  2. Enumerate every family the frame declares. `doc.fonts` (FontFaceSet)
- *     exposes CSS-connected faces including ones from cross-origin sheets;
- *     walking styleSheets for FONT_FACE_RULEs is the fallback.
- *
- *  3. Re-run against a probe node that names all of them. This is the load-
- *     bearing pass, and its shape is not arbitrary — see the note below.
- *     `getUsedFonts()` collects families by walking the node you hand it, so
- *     priming against an empty or single-component root returns CSS for only
- *     the fonts that component happens to use, and every other component then
- *     renders in a fallback face, in every screenshot, silently.
- *
- * THE PROBE MUST CARRY EVERY FAMILY IN ITS OWN INLINE `font-family`, not one
- * child per family. `getUsedFonts` reads `node.style.fontFamily` first and only
- * then descends, and it descends with a bare `child instanceof HTMLElement` —
- * which is false for every node here, because the nodes belong to the iframe's
- * realm and `HTMLElement` is this realm's constructor. So the walk never leaves
- * the node it is given. (html-to-image has `isInstanceOfElement`, a
- * constructor-name comparison written for exactly this, but `getUsedFonts` does
- * not use it.) Measured against a frame declaring Inter + JetBrains Mono: a
- * probe with one span per family returns 0 bytes; the same families on one
- * div's own font-family returns 60 faces, in both WebKit and Chromium. Zero
- * bytes is not an error — it is the honest "no webfonts" value (below) — so
- * this failure is completely silent and shows up only as previews rendering in
- * the wrong typeface.
- *
- * Returns '' when the frame declares no webfonts, which is a meaningful value:
- * html-to-image's `if (cssText)` guard treats an empty string as "nothing to
- * embed" and skips the whole font path, while `undefined` would make it go
- * looking. Do not "fix" it to undefined.
+ * Returns `''` (never `undefined`) when no webfonts exist so html-to-image's
+ * `if (cssText)` guard skips per-capture font discovery.
  */
 export async function primeFontEmbedCss(doc: Document, root: HTMLElement): Promise<string> {
     const opts = { preferredFontFormat: 'woff2' as const, cacheBust: false };
@@ -289,21 +257,10 @@ export async function rasterizeFrame(args: {
         skipAutoScale: true,
         // A failed cross-origin image leaves a hole rather than aborting.
         imagePlaceholder: TRANSPARENT_1PX,
-        // Deliberately NOT set:
-        //   backgroundColor — leave the PNG transparent. The tile paints the
-        //     sampled DS frame background behind it, which is what the live
-        //     preview did, so the same PNG stays correct if the tile chrome
-        //     changes. If the DS paints an opaque body background, the clone
-        //     carries it inline anyway.
-        //   skipFonts — the clone renders inside an isolated <img> document
-        //     with no access to the parent's fonts, so skipping the embed makes
-        //     every DS font fall back to serif.
-        //   includeStyleProperties — util.js caches the property list at module
-        //     scope on first call, so passing it once makes it sticky for the
-        //     whole session. It is the biggest available speed lever in Safari
-        //     (empty computed cssText -> ~340 getPropertyValue calls per
-        //     element), and it is held in reserve as a tuning knob rather than
-        //     shipped blind.
+        // Deliberately unset:
+        // - `backgroundColor`: keep PNG transparent so the tile chrome paints the DS background.
+        // - `skipFonts`: cloned SVG <img> has no access to parent fonts; skipping breaks webfonts.
+        // - `includeStyleProperties`: cached at module scope by html-to-image once passed.
     });
 
     const analysis = analyzeCanvas(canvas);

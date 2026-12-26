@@ -78,14 +78,10 @@ export interface Comment {
     parentId?: string;       // undefined = root comment, set = threaded reply
 
     /**
-     * Component names in view when this was written, if it was written while
-     * previewing pending component edits (issue #164, decision 6).
-     *
-     * The preview is session-scoped and is deleted the moment the last pending
-     * edit clears, so only the comment survives. Without this field, "this new
-     * Button breaks our header" would read a week later as a claim about the
-     * shipped design, to someone with no way to know it wasn't. Undefined on
-     * every ordinary comment.
+     * Component names in view when written while previewing pending component
+     * edits. The preview is session-scoped and cleared once pending edits
+     * resolve, so this preserves context that the comment wasn't about the
+     * shipped design. Undefined on ordinary comments.
      */
     previewComponents?: string[];
 
@@ -145,28 +141,20 @@ export interface Project {
     // setup>` sources). Optional for back-compat with projects that predate
     // Vue support; consumers must treat absent as 'react'.
     framework?: 'react' | 'vue';
-    // Provenance: 'manual' for Home-page "Create" projects, 'journey-import'
-    // for projects materialised by the journey-import worker, 'pr-review'
-    // for projects spawned by a PR-review run, 'figma-import' for frames
-    // recreated from a Figma file (issue #243), 'trace' for a page rebuilt via
-    // Trace (issue #225), 'component-import' for a DS component opened for
-    // editing (issue #164). Absent on rows that predate the tag; readers treat
-    // absent as "unknown" and render no badge.
+    // Provenance tag for how the project was created. Absent on legacy rows;
+    // readers treat absent as unknown and render no badge.
     source?: 'manual' | 'journey-import' | 'pr-review' | 'figma-import' | 'trace' | 'component-import';
-    // Change-request coordinates, only set when `source === 'pr-review'`. The
-    // editor's project card uses this to render a small "PR #N" / "MR !N" badge
-    // linking out to the originating pull or merge request. `provider` absent ⇒
-    // github.com (issue #207 Phase 3).
+    // Change-request coordinates, only set when `source === 'pr-review'`.
+    // `provider` absent ⇒ github.com.
     prContext?: {
         repo: string;
         prNumber: number;
         provider?: 'github' | 'gitlab';
         host?: string;
     };
-    // Only set when `source === 'component-import'` (issue #164). Binds the
-    // project to the component it is the pending edit for, and drives the
-    // editor's component banner. Its presence carries the whole status: a
-    // component either has a pending edit or it doesn't.
+    // Only set when `source === 'component-import'`. Binds the project to the
+    // component it is the pending edit for and drives the editor's component
+    // banner; its presence carries the whole status.
     componentContext?: {
         designSystemId: string;
         componentName: string;
@@ -175,14 +163,9 @@ export interface Project {
 }
 
 /**
- * Where a design system's or a run's source tree comes from (issue #207).
- *
- * `github` and `git` are both remote: cloned over HTTPS, handed off as a pull
- * request or merge request. They differ only in how the credential is resolved,
- * which is a Backend concern, so UI never needs to tell them apart. `folder` is
- * the user's own working tree over the #223 relay, and it differs in that the
- * handoff writes to disk instead of opening a PR. Every consumer therefore
- * tests `=== 'folder'` rather than `=== 'github'`, since the local arm is the
- * odd one out.
+ * Source of a design system's or run's tree. `github` and `git` are both remote
+ * (cloned over HTTPS, handed off as a PR/MR), whereas `folder` is a local
+ * working tree whose handoff writes to disk. Consumers should test
+ * `=== 'folder'` rather than `=== 'github'`.
  */
 export type RepoSourceKind = 'github' | 'git' | 'folder';

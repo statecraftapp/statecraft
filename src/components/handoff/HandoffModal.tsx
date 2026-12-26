@@ -81,12 +81,9 @@ export const HandoffModal: React.FC<{
 }> = ({ workspaceId, projectId, kind, scope, onClose }) => {
   const { projects } = useProject();
   const project = projects.find((p) => p.id === projectId);
-  // Issue #244: a folder-served design system's handoff writes into the user's
-  // own working tree rather than opening a pull request, so the daemon has to
-  // be at the relay before the run starts.
-  //
-  // A collective handoff (issue #164) names its design system directly, since
-  // it has no source project to resolve one from.
+  // Folder-served design systems write into the user's working tree via the
+  // daemon relay. Collective handoffs name their design system directly since
+  // they have no single source project.
   const activeProject = projects.find((p) => p.id === projectId);
   const scopedDesignSystemId =
     scope.kind === 'components' ? scope.designSystemId : activeProject?.designSystemId;
@@ -100,16 +97,9 @@ export const HandoffModal: React.FC<{
 
   const writesCode = artifactOf(kind) === 'code';
 
-  // The `local-folder` destination writes into the user's own working tree
-  // (#244) rather than opening a change request. There is no repo, no pull
-  // request and no base branch, and asking for them blocked the run: `repo` and
-  // a connected GitHub install were required to submit, for a run that never
-  // touches GitHub. `create` ignores `targetRepo` on this path.
-  //
-  // Read off the destination the user picked rather than the design system.
-  // Those were the same question while a folder-served system could only write
-  // locally; it can now open a pull request instead, and the popover is where
-  // that was decided.
+  // `local-folder` writes into the user's working tree (no repo, PR, or base
+  // branch; `create` ignores `targetRepo`). Derived from the chosen destination
+  // rather than the design system, since folder-served systems can also open PRs.
   const isLocalWrite = kind === 'local-folder';
   const localLabel = folderTarget?.label ?? 'your local folder';
 
@@ -357,20 +347,9 @@ export const HandoffModal: React.FC<{
   // Notion: the parent page to create under.
   const [parentId, setParentId] = React.useState('');
 
-  // Which hosts this destination can accept. A GitLab project can't receive a
-  // pull request and a GitHub repo can't receive a merge request, so the
-  // destination decides. Offering both would let you pick something you then
-  // can't submit.
-  //
-  // The split is write versus read. A destination that writes to the repo (a PR,
-  // an MR, or an issue on the repo's own tracker) needs that host's REST API,
-  // which exists only for GitHub and GitLab. A plan destination (Markdown/
-  // Linear/Notion) only clones the repo to ground itself, so any readable host
-  // works, including a generic 'Other git host' (Bitbucket, Gitea, self-hosted).
-  // That is how a Bitbucket repo can ground a plan (issue #207 read gap).
-  //
-  // No `local-folder` arm: that destination renders no `RepoField` at all, so it
-  // falls through to the permissive default and never reaches anything.
+  // Write destinations (PR, MR, repo issue) require GitHub or GitLab's REST
+  // API; read-only plans (Linear/Notion/Markdown) only clone to ground, so any
+  // readable host works. `local-folder` renders no `RepoField` and falls through.
   const allowedHosts = React.useMemo<RepoFieldProvider[]>(() => {
     if (kind === 'merge-request') return ['gitlab'];
     if (kind === 'pull-request') return ['github'];
@@ -383,8 +362,6 @@ export const HandoffModal: React.FC<{
   }, [kind]);
 
   // A GitLab path may nest, so the two-segment shape only applies to GitHub.
-  // (This regex once left the submit button permanently disabled with no
-  // message at all when it failed. See issue #207's notes.)
   const repoValid = gitSource ? true : /^[^/\s]+\/[^/\s]+$/.test(repo.trim());
   const coordsReady = kind === 'linear' ? !!teamId : kind === 'notion' ? !!parentId : true;
   const workerNeedsKey = !agentRoute.loading && agentRoute.route === 'needsKey';

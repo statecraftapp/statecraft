@@ -1,22 +1,9 @@
-//! The repo's own dev server for one design system.
+//! Repo dev server for a single design system (`build_driver.mjs <input> serve`).
 //!
-//! On the machine that has the repo, frames load the design system's
-//! components, React and CSS from this server, so edits show without a build:
-//!
-//! - Component code: Vite's own hot updates. With webpack or Rspack, the
-//!   bundler rebuilds in watch mode and frames reload.
-//! - Frames: the server points CSS tools that scan files for class names, such
-//!   as Tailwind, at the synced frame folders. A class a frame starts using
-//!   gets its CSS within about 100 ms of the frame file being saved.
-//!
-//! The build driver runs the server (`build_driver.mjs <input> serve`). It
-//! listens on 127.0.0.1 only and stops when the daemon closes its stdin.
-//!
-//! The sync daemon owns each server. It runs in its own process group, and the
-//! daemon writes a record of it to `~/.statecraft/dev-servers/`, so
-//! `statecraft live rm` can ask the daemon to stop it, check that it stopped,
-//! and stop it from the record when no daemon is running. See
-//! [`stop_for_removed_source`].
+//! Serves components, runtime, and CSS (scanning synced frame folders for Tailwind
+//! classes) on `127.0.0.1` only, stopping when stdin closes. Each server runs in its
+//! own process group owned by the sync daemon, with a record under
+//! `~/.statecraft/dev-servers/` so `statecraft live rm` can stop it ([`stop_for_removed_source`]).
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -866,22 +853,12 @@ pub async fn serve_manifest(
     start(plan).await
 }
 
-// Records and stop requests, for `statecraft live rm`.
+// Records and stop requests for `statecraft live rm` (file-based IPC in `~/.statecraft/`):
+// - `dev-servers/<workspace>__<slug>.json`: running server pid, start time, and input file.
+// - `dev-server-stop-requests/<workspace>__<slug>.json`: CLI stop request polled every `STOP_REQUEST_POLL`.
 //
-// The CLI is a separate, short-lived process, so it reaches the daemon through
-// files in `~/.statecraft/`, like `live build` does:
-//
-// - `dev-servers/<workspace>__<slug>.json`: the running server's process id,
-//   start time and input file. The daemon writes it when it starts a server
-//   and removes it when it stops one.
-// - `dev-server-stop-requests/<workspace>__<slug>.json`: a request from the
-//   CLI. The daemon checks for requests every [`STOP_REQUEST_POLL`].
-//
-// A process matches a record only when its command line holds the record's
-// input file, which is unique to that design system's scratch folder, and,
-// for the group leader, when its start time is the recorded one. A process id
-// the system has given to something else never matches, so it is never
-// signalled.
+// A process matches a record only if its command line contains the unique scratch input
+// file (and, for the group leader, its start time matches), preventing signalling recycled PIDs.
 
 const RECORD_DIR: &str = "dev-servers";
 const STOP_REQUEST_DIR: &str = "dev-server-stop-requests";

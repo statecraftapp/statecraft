@@ -18,39 +18,14 @@
 //             clipping a tall form is the bug this addresses).
 export type PreviewFit = 'clip' | 'scale';
 
-// Relaxes the frame's base height pins so the preview content isn't forced into
-// the frame's top-left full-height flow. Injected the instant the iframe is
-// ready (before the component's first paint) so it never flashes uncentered.
+// Relaxes base height pins before first paint; both fits position #frame-root
+// out of flow via transform (see `placeFrameRoot`).
 //
-// Both fits centre the same way: #frame-root is taken out of flow, sized to its
-// content, and placed by a measured transform (see placeFrameRoot below).
-//
-// Clip mode once centred by making <html> and <body> grid containers with
-// `place-items:center`. Do not reintroduce that. Making the root element a grid
-// container broke painting in WebKit: the frame laid out correctly (identical
-// geometry, viewport and scroll origin to a healthy one) but Safari painted only
-// part of the layer, in practice a quadrant, and never invalidated the rest, so
-// tiles in the Components dock sat half-drawn until something dirtied them. The
-// tile button's `transition: all` hover write repainted whichever tile you
-// pointed at and only that one, which made it look like a lazy-loading bug. It
-// also did not centre what it claimed to: as a centred grid item in an
-// auto-sized track, body's `width/height:100%` resolve against an indefinite
-// size and are dropped, so body ended up content-sized rather than filling the
-// frame. The two fits now differ only in the scale factor, so they share one
-// code path, the one the DS detail page was already on.
-//
-// The height is `auto` rather than `max-content`. Do not "tidy" it to match the
-// width. #frame-root is absolutely positioned with `top:0` and no `bottom`, so
-// the two mean the same thing (content height), but Safari resolves
-// `height:max-content` to 0 here when the content arrives through a
-// `display:contents` wrapper. Twenty UI's frame does exactly that (its
-// ThemeProvider with `applyToRoot={false}` renders `<div
-// style="display:contents">`), and a zero height parks every placement behind
-// the `!w || !h` guard below: the transform is never written and the component
-// sits in the frame's corner at natural size. Chrome measured the same element
-// 107×32 and centred it; Safari measured 107×0 and didn't. Width is unaffected,
-// since `width:max-content` measures correctly through the same wrapper and
-// `width:auto` would shrink-to-fit the containing block and wrap text.
+// Do not centre with `display:grid; place-items:center` on html/body: WebKit
+// partially paints grid root layers and drops body's `width/height:100%`.
+// Keep `height:auto` (not `max-content`): Safari measures `height:max-content`
+// as 0 through `display:contents` wrappers (e.g. ThemeProvider), stalling the
+// `!w || !h` guard below. `width:max-content` is unaffected and avoids wrapping.
 const PALETTE_CENTER_STYLE_ID = 'sc-palette-center';
 const PALETTE_FRAME_CSS =
     'html,body{height:100%!important;width:100%!important;margin:0!important;' +
@@ -83,7 +58,7 @@ export function injectPaletteCenterCss(doc: Document, fit: PreviewFit): void {
         style.textContent = css;
         doc.head.appendChild(style);
     } catch {
-        /* same-origin srcdoc; guard is belt-and-braces */
+        /* same-origin srcdoc */
     }
 }
 
@@ -137,25 +112,15 @@ export function sampleFrameBackground(doc: Document, win: Window): string | null
         if (isOpaque(bodyBg)) return bodyBg;
         if (isOpaque(htmlBg)) return htmlBg;
     } catch {
-        /* same-origin srcdoc; guard is belt-and-braces */
+        /* same-origin srcdoc */
     }
     return null;
 }
 
 /**
- * rAF loop that places #frame-root until its measurement holds still.
- *
- * Waits for the size to be unchanged for `settleFrames` consecutive frames
- * rather than running a flat count from mount. A zero measurement means "not
- * painted yet", and a design system heavy enough to paint after a fixed window
- * closes would be left parked in the frame's corner with nothing logged, which
- * is the same symptom as the WebKit bug above. `capFrames` bounds the wait
- * regardless.
- *
- * The live ghost keeps 24/120 (~2s cap) because a visible tile that settles
- * late looks broken. The capture rig uses a shorter window: it has nothing else
- * to do, and a capture taken too early is caught by blank detection and retried
- * as a live tile.
+ * Repeatedly places `#frame-root` until its non-zero size holds steady for
+ * `settleFrames` consecutive ticks, bounded by `capFrames`. Waiting on steady
+ * non-zero dimensions avoids parking late-painting design systems in the corner.
  */
 export function awaitFrameSettled(args: {
     doc: Document;

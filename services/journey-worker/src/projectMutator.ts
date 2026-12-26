@@ -126,11 +126,7 @@ export class ProjectMutator {
    */
   async attachExistingProject(projectId: Id<'projects'>): Promise<void> {
     this.projectId = projectId;
-    // List update ids (metadata only) in creation order, then fetch bytes in
-    // chunks. Each `yjsUpdates` row's bytes is <= ~1 MB, so ~8 ids/call keeps
-    // every Backend query well under the 16 MB per-execution read limit. A
-    // single all-at-once fetch would throw "Too many bytes read" on a
-    // heavily-edited project.
+    // List update IDs in creation order, then fetch bytes in bounded chunks.
     const metas = await this.client.raw.query(
       this.runApi.listYjsIdsForRun,
       { serviceToken: this.serviceToken, runId: this.runId },

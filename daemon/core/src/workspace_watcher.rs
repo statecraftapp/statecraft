@@ -30,25 +30,17 @@ use crate::workspace_sync_engine::{BuildTrigger, WorkspaceSyncEngine};
 
 type SharedDebouncer = Arc<Mutex<Debouncer<RecommendedWatcher, FileIdMap>>>;
 type LocalRoots = Arc<Mutex<HashMap<PathBuf, String>>>;
-/// Repo roots we've already logged as missing, so the every-5s reconcile
-/// doesn't re-emit the same "no longer exists" warning forever (issue #189:
-/// 5 stale `/private/tmp/` entries produced 43,625 warning lines in a day).
-/// In-memory, per daemon run; an entry is cleared when its root reappears so a
-/// later re-disappearance warns once more.
+/// Repo roots already logged as missing, so the 5s reconcile doesn't repeat
+/// the same warning indefinitely. Cleared when a root reappears.
 type WarnedMissing = Arc<Mutex<HashSet<PathBuf>>>;
 
 /// How often the reconcile loop re-reads the registry to pick up new
-/// `init-live` registrations from another terminal. Cheap (one JSON file
-/// + a HashSet diff), so a tight cadence keeps the lag-to-pickup small
-/// without burning resources.
+/// `init-live` registrations from another terminal.
 const RECONCILE_INTERVAL: Duration = Duration::from_secs(5);
 
-/// Path components we never want to fire the build loop for. Most repos
-/// have constant write activity in these directories from tooling
-/// (formatters, type-checkers, build outputs) that has nothing to do with
-/// the engineer's source edits, and failing to skip them would trigger
-/// runaway rebuilds. Re-exported because the resume-on-startup mtime walk
-/// in [`crate::live_source::build_loop`] needs the same exclusion list.
+/// Path components that never trigger live rebuilds (tooling caches, build
+/// outputs, install churn). Re-exported so the startup mtime walk in
+/// [`crate::live_source::build_loop`] shares the same exclusion list.
 pub const IGNORED_DIR_NAMES: &[&str] = &[
     "node_modules",
     ".git",
@@ -56,78 +48,29 @@ pub const IGNORED_DIR_NAMES: &[&str] = &[
     ".nuxt",
     ".svelte-kit",
     ".turbo",
-    // nx rewrites `<repo>/.nx/workspace-data/` on EVERY invocation, so a
-    // manifest with `install.workspaceBuildCommand: nx run-many …` writes into
-    // the tree it is building, every time. The filenames are
-    // `project-graph.json~<8-hex>` / `file-map.json~<8-hex>` with a fresh hash
-    // per run, which defeats both of the other defences: the dot is on the
-    // directory rather than the filename, so the `starts_with('.')` filter in
-    // `handle_path` never sees them; and `build_echo` suppresses by path
-    // identity, so a name that is never the same twice can never be in
-    // `touched_last_build`. Measured on dialpad/dialtone (nx 19, pnpm
-    // workspace, #277): 29 builds in 11m47s, every one ending `local build
-    // no-op` on the same hash, four watcher events per cycle and never the same
-    // path. Same generated-output reasoning as `.turbo` above, but note this is
-    // the ONLY layer that can break a loop whose paths are unique per
-    // iteration — see the "Known cost" note in `live_source::build_echo`.
+    // nx rewrites `.nx/workspace-data/*~<8-hex>` on every invocation with fresh
+    // hashes, so neither dotfile filtering nor path-based `build_echo` catches it.
     ".nx",
-    // Nuxt 3's build output, the sibling of `.nuxt` above: `nuxt prepare`
-    // writes `.nuxt/`, `nuxt build` writes `.output/` and nothing else.
-    // Unmeasured — no repo we have imported has one — and added anyway on the
-    // same convention grounds as `styled-system-studio` below, because it is
-    // invisible to the filename filter for the identical reason and a Nuxt repo
-    // with a `workspaceBuildCommand` would loop exactly like the nx case.
-    // Deliberately NOT `output`: a directory of that name without the dot is
-    // ordinary source (`out` is already covered above).
+    // Nuxt 3 build output (deliberately not `output`, which can be user source).
     ".output",
     ".cache",
     "dist",
     "build",
     "out",
     "coverage",
-    // Postinstall scripts write here (husky's `husky install`, plus
-    // some monorepo prepare scripts) which used to retrigger the watcher
-    // mid-install and pile up parallel `yarn install` processes against
-    // the same node_modules (round-3 trial-run install retry-thrash).
-    // The lock in `WorkspaceSyncEngine::schedule_live_build` is the
-    // correctness fix; ignoring `.husky` here just keeps us from doing
-    // wasted scheduling cycles.
+    // Postinstall scripts (e.g. husky) write here mid-install.
     ".husky",
-    // Yarn 4's content-addressed cache + `install-state.gz` +
-    // `releases/yarn-*.cjs` all live under `.yarn/`. Cache and
-    // install-state churn during every install; releases churn when
-    // the engineer upgrades yarn (rare; a rebuild then is fine but a
-    // burst of events mid-install is not).
+    // Yarn 4 cache/install-state churn during install.
     ".yarn",
-    // pnpm's content store. Like `.yarn/`, it churns during install and is
-    // never the source of a meaningful watcher event.
+    // pnpm content store churn during install.
     ".pnpm-store",
     ".statecraft",
     ".statecraft-import-scratch",
     ".statecraft-live-build",
-    // The CI scratch base. Only exists on runners today, so this is inert on
-    // the daemon path — but the two scratches are now built by one function
-    // and can nest under `install.installCwd`, so a name-based ignore that
-    // covers one should cover the other. Matching is by directory name at any
-    // depth, so nesting needs no change here.
     ".statecraft-ci-build",
-    // Legacy scratch dir name. Kept alongside the post-rename one for the
-    // hard-cutover transition window so a daemon racing the migration
-    // doesn't index transient build files mid-rename. Dropped in the
-    // follow-up PR once telemetry confirms the migration has run on all
-    // active machines.
+    // Legacy scratch dir name kept during rename transition.
     ".statecraft-local-build",
-    // Panda CSS's generated output. `cssEngine: panda` runs a `panda
-    // codegen` subprocess from `install_cwd` (the repo root) before every
-    // Vite build, which rewrites the `outdir`: `styled-system` by Panda's
-    // default convention (`styled-system-studio` for `panda studio`). That
-    // output lands inside the watched repo tree, so each build's codegen
-    // write fired the watcher, which scheduled another build, whose codegen
-    // rewrote it again, producing an unbreakable rebuild loop (observed on
-    // demo-slack-panda, 2026-05). Same generated-output-dir reasoning as
-    // `dist` / `.next` above, and the same retrigger pattern that motivated
-    // `.husky` / `.yarn` / `.pnpm-store`. Non-default `outdir`s aren't
-    // covered here; the convention default fixes the common case.
+    // Panda CSS codegen default output dirs; rewritten before every Vite build.
     "styled-system",
     "styled-system-studio",
 ];
@@ -164,8 +107,7 @@ impl WorkspaceFolderWatcher {
         let sync_root = Arc::new(sync_root);
         let sync_root_for_cb = Arc::clone(&sync_root);
 
-        // Dedupe set for the "registered repo no longer exists" warning (#189),
-        // shared across the initial seed and every reconcile tick.
+        // Dedupe set for "registered repo no longer exists" warnings across ticks.
         let warned_missing: WarnedMissing = Arc::new(Mutex::new(HashSet::new()));
 
         let rt = tokio::runtime::Handle::current();
@@ -302,56 +244,32 @@ impl Drop for WorkspaceFolderWatcher {
     }
 }
 
-/// The three actions a reconcile tick can take, derived purely from the
-/// current `local_roots` routing map vs. the desired (registry-derived) map.
-/// Extracted so the diff logic is unit-testable without a live watcher,
-/// registry, or engine.
+/// Actions a reconcile tick derives by diffing `local_roots` against the registry.
 #[derive(Debug, Default, PartialEq, Eq)]
 struct ReconcileDiff {
-    /// `(repo_root, slug)` present in the registry but not yet in the routing
-    /// map: OS-watch (guarded by `is_dir()`), insert, and nudge a first build.
+    /// Present in registry but not yet in `local_roots`: watch, insert, and
+    /// schedule a build (on `Tick` only).
     to_watch: Vec<(PathBuf, String)>,
-    /// `(repo_root, slug)` already watched but whose slug changed: update the
-    /// map entry and nudge a build for the new slug. This is the case the
-    /// old `contains_key`-and-skip logic missed: a slug change on a watched
-    /// repo left the map pointing at the dead old slug, so file events routed
-    /// nowhere and the build loop went silent until an app restart (#183 Bug B).
+    /// Already watched but slug changed: reroute map entry and schedule a build.
     to_update: Vec<(PathBuf, String)>,
-    /// `repo_root` in the routing map but no longer in the registry (the DS
-    /// was removed). Drop the map entry so stale events route nowhere.
+    /// No longer in registry: drop from `local_roots`.
     to_drop: Vec<PathBuf>,
 }
 
-/// Pure diff of the routing map (`current`) against the registry-derived
-/// desired state. Deterministic and side-effect-free; the caller applies the
-/// resulting actions against the live watcher/map/engine.
 /// Which pass of the routing reconcile we're in.
 ///
-/// `local_roots` is in-memory and starts empty on every
-/// `WorkspaceFolderWatcher::start`, so on a cold boot every registered repo
-/// looks "newly watched" to this function, indistinguishable from a
-/// `statecraft live register` that happened thirty seconds ago. Firing a
-/// build for both turned a daemon start into N queued Vite builds (issue
-/// #265) and silently overrode the resume sweep's decision: the sweep runs
-/// first, correctly skips every slug whose files are unchanged since
-/// `last-built.json`, and then `Seed` scheduled them all anyway, because
-/// `BuildSlot::Pending` lets a later schedule abort an earlier one.
-///
-/// An enum rather than a `bool` so the two call sites read as documentation.
+/// `local_roots` starts empty on startup, so `Seed` sees every registered repo
+/// as newly watched; it must not schedule builds because the boot decision
+/// belongs to `build_loop::resume_live_builds_if_needed`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ReconcilePhase {
-    /// The one-shot pass inside `WorkspaceFolderWatcher::start`.
+    /// One-shot pass inside `WorkspaceFolderWatcher::start`.
     Seed,
-    /// Every subsequent `RECONCILE_INTERVAL` tick.
+    /// Subsequent `RECONCILE_INTERVAL` ticks.
     Tick,
 }
 
-/// Whether this pass may schedule builds.
-///
-/// Pure so the rule is testable without a live watcher, the same reason
-/// `reconcile_diff` was extracted. The boot decision belongs to
-/// `build_loop::resume_live_builds_if_needed`, which consults the build marker;
-/// this pass only decides what to watch.
+/// Only `Tick` may schedule builds; `Seed` only registers OS watches.
 pub(crate) fn should_schedule(phase: ReconcilePhase) -> bool {
     matches!(phase, ReconcilePhase::Tick)
 }
@@ -378,12 +296,9 @@ fn reconcile_diff(
     diff
 }
 
-/// Fully sync the watcher's `local_roots` routing map to the registry each
-/// tick. New roots are watched; a watched root whose slug changed is rerouted
-/// (the missing case behind #183 Bug B); a root that left the registry is
-/// dropped from the map. The OS watch for a dropped/changed root is left in
-/// place, since `notify` exposes no stable per-path unwatch across platforms
-/// and a watched-but-unmapped root is harmless (events route nowhere).
+/// Sync `local_roots` to the registry. OS watches for dropped roots are left
+/// in place (`notify` has no stable cross-platform per-path unwatch, and
+/// unmapped events are dropped).
 fn reconcile_local_roots(
     debouncer: &SharedDebouncer,
     local_roots: &LocalRoots,
@@ -401,18 +316,13 @@ fn reconcile_local_roots(
         }
     };
 
-    // Desired routing: repo_root -> slug. If two entries share a repo_root
-    // (rare; a monorepo registering two slugs at one root), last wins. The
-    // map is keyed by root and holds one slug, the same single-slug-per-root
-    // assumption the longest-prefix dispatch already makes.
     let desired: HashMap<PathBuf, String> = entries
         .into_iter()
         .map(|e| (e.repo_root, e.slug))
         .collect();
 
-    // Clear the warned-missing dedupe for any root that exists again, so a
-    // repo that comes back (e.g. an external volume remounts) and later
-    // disappears once more is warned about afresh (#189).
+    // Clear warned-missing entries for roots that reappeared so a future
+    // disappearance warns again.
     {
         let mut warned = lock_recover(&warned_missing);
         warned.retain(|root| !root.is_dir());
@@ -425,12 +335,8 @@ fn reconcile_local_roots(
     let mut updated = 0usize;
     let mut dropped = 0usize;
 
-    // New registrations. `is_dir()` guard so a registry entry whose repo was
-    // moved/deleted is retried next tick rather than poisoning the map.
     for (root, slug) in &diff.to_watch {
         if !root.is_dir() {
-            // Warn once per missing root, not every 5s tick (#189). `insert`
-            // returns true only the first time we see this root missing.
             if lock_recover(&warned_missing).insert(root.clone()) {
                 warn!(
                     "[ws-watcher] registered repo {} no longer exists — skipping until next init-live",
@@ -451,21 +357,10 @@ fn reconcile_local_roots(
                     root.display(),
                     slug,
                 );
-                // On a `Tick`, a newly-watched repo means a fresh
-                // `statecraft live register` has just been discovered. Without
-                // this nudge the engine learns about the slug only via its
-                // Backend poll cycle, sometimes 30+ seconds later, which made
-                // batch-2 trial runs feel as if the first build never started.
-                // `schedule_live_build` is idempotent: `BuildSlot::Pending`
-                // collapses duplicates if the poller also fires it.
-                //
-                // On the `Seed` pass every registered repo is newly watched, so
-                // the same line would rebuild the whole machine on every daemon
-                // start. Three gated paths already own the boot decision and all
-                // still run: `resume_live_builds_if_needed` (build marker),
-                // `needs_initial_build` in `pull_and_apply`, and
-                // `schedule_unbuilt_local_slugs`. None of them rebuild something
-                // already built and unchanged.
+                // On `Tick`, nudge an initial build immediately instead of
+                // waiting for the next Backend poll cycle (`BuildSlot::Pending`
+                // deduplicates). On `Seed`, boot builds are owned by the
+                // marker-gated resume sweep.
                 if may_schedule {
                     tracing::info!(
                         "[ws-watcher] scheduling initial build for newly-watched slug `{}`",
@@ -486,16 +381,9 @@ fn reconcile_local_roots(
         }
     }
 
-    // Slug changed on an already-watched root (e.g. `design-system rm` +
-    // re-`import` with a different `--slug`). The OS watch already exists; we
-    // only need to reroute the map and nudge a build for the new slug. Without
-    // this the daemon recovered only on an app restart (#183 Bug B).
     for (root, slug) in &diff.to_update {
         lock_recover(&local_roots).insert(root.clone(), slug.clone());
         updated += 1;
-        // Unreachable during `Seed`, since `current` is empty so nothing can
-        // have changed, but gated anyway so the rule holds unconditionally: the
-        // seed pass never schedules a build.
         if may_schedule {
             tracing::info!(
                 "[ws-watcher] slug for watched repo {} changed → `{}`; rerouting + scheduling build",
@@ -506,8 +394,6 @@ fn reconcile_local_roots(
         }
     }
 
-    // Root no longer in the registry. Drop the routing entry so stale events
-    // route nowhere. OS watch deliberately left in place (see fn docs).
     for root in &diff.to_drop {
         lock_recover(&local_roots).remove(root);
         dropped += 1;
@@ -517,9 +403,6 @@ fn reconcile_local_roots(
         );
     }
 
-    // One line for the whole seed instead of one per slug: the per-slug
-    // "scheduling initial build" lines were the loudest thing in a boot log and
-    // described work that should not have been happening.
     if phase == ReconcilePhase::Seed && added > 0 {
         tracing::info!(
             "[ws-watcher] seeded {added} local repo watch(es) for workspace {workspace_id}; \
@@ -533,10 +416,8 @@ fn reconcile_local_roots(
     }
 }
 
-/// Map an event path back to a registered slug. The match is
-/// longest-prefix on `repo_root` so a nested registration would still
-/// resolve correctly (rare but possible in a monorepo with a shared
-/// outer package and an inner UI library).
+/// Map an event path back to a registered slug by longest matching `repo_root`
+/// prefix (handles nested monorepo registrations).
 fn slug_for_path(map: &HashMap<PathBuf, String>, path: &Path) -> Option<String> {
     let mut best: Option<(usize, String)> = None;
     for (root, slug) in map.iter() {
@@ -550,8 +431,7 @@ fn slug_for_path(map: &HashMap<PathBuf, String>, path: &Path) -> Option<String> 
     best.map(|(_, s)| s)
 }
 
-/// Where a watcher event should be dispatched. Extracted from
-/// [`handle_path`] so the precedence rules are unit-testable.
+/// Where a watcher event should be dispatched.
 #[derive(Debug, PartialEq, Eq)]
 enum EventRoute {
     Drop,
@@ -561,39 +441,19 @@ enum EventRoute {
     SyncYaml,
 }
 
-/// Routing precedence for a single (already name-filtered) event path.
+/// Routing precedence for a single (already name-filtered) event path:
 ///
-/// A file inside a registered repo root is a build-input change for that
-/// slug, including the repo's `statecraft.yaml` manifest. The repo match
-/// must win over the yaml-extension branch: dispatching yaml by extension
-/// alone sent manifests to the sync-folder handler, where the filename stem
-/// (`statecraft`) resolved to no known design system and the event was
-/// silently dropped, making both manifest edits and the CLI's `live build`
-/// mtime nudge no-ops (#172).
-///
-/// `is_dir` events are dropped on the repo path. fsevents fires for the
-/// directory whose contents changed in addition to the child file event, and
-/// the child carries the real change. Ignoring directories also closes the
-/// pnpm self-trigger loop's second leg: even with `_tmp_*` files filtered,
-/// unlinking the temp bumps the repo-root dir itself. (`Path::is_dir`
-/// returns false for unlinked paths, which we want treated as file events,
-/// since a delete of tracked source should trigger.)
-///
-/// A path inside `sync_root` (the daemon's own synced folder) is never a
-/// live-source build input: everything there is daemon output, the per-build
-/// `_design-systems/_status.md` / `_reference.md` / `.exports.txt`, project
-/// JSON + `states/*.jsx` round-trips, `.sync-state.json`, regenerated
-/// AGENTS.md. When a sync folder is nested inside a registered `kind: live`
-/// repo root (the dogfood case, where the repo contains its own sync
-/// folder), the recursive repo watch would otherwise route every one of
-/// those writes to `LiveBuild`; the build then rewrites `_status.md`,
-/// retriggering itself in an unbreakable loop. Excluding the sync-root
-/// subtree from the live-build branch breaks the loop. A design-system
-/// `*.yaml` under the sync folder still falls through to the `SyncYaml`
-/// branch below (its own self-echo guard in `handle_yaml_path` prevents a
-/// loop there), and a repo's own `statecraft.yaml` manifest, which lives at
-/// the repo root outside the sync folder, is unaffected, so the #172
-/// manifest-routing fix still holds.
+/// 1. Paths inside a registered repo root (excluding `sync_root`, directories,
+///    and ignored dirs) route to `LiveBuild`. This must precede the `.yaml`
+///    branch so edits/touches to a repo's `statecraft.yaml` trigger a rebuild
+///    rather than being dropped by the sync-folder YAML handler.
+/// 2. `is_dir` events are dropped on the repo path (FSEvents emits parent dir
+///    events alongside child file events, and unlinking pnpm `_tmp_*` files
+///    touches the repo root dir; deleted files have `is_dir() == false`).
+/// 3. Paths inside `sync_root` are excluded from `LiveBuild` so a sync folder
+///    nested inside a live repo doesn't loop on `_status.md` writes; `*.yaml`
+///    inside `sync_root` still falls through to `SyncYaml` (guarded by its own
+///    self-echo check).
 fn classify_event(
     local_roots: &HashMap<PathBuf, String>,
     sync_root: &Path,
@@ -674,10 +534,6 @@ mod tests {
 
     #[test]
     fn is_ignored_path_catches_install_thrash_dirs() {
-        // The motivating cases from the round-3 trial run. Every one of
-        // these triggered the watcher mid-install in at least one trial,
-        // and the resulting parallel yarn-install pile-up was the
-        // single biggest source of frustration.
         let repo = Path::new("/repo");
         assert!(is_ignored_path(&repo.join("node_modules/foo/index.js")));
         assert!(is_ignored_path(&repo.join(".husky/pre-commit")));
@@ -688,34 +544,22 @@ mod tests {
         assert!(is_ignored_path(&repo.join("dist/bundle.js")));
         assert!(is_ignored_path(&repo.join(".turbo/cache/foo")));
         assert!(is_ignored_path(&repo.join(".next/cache/foo")));
-        // Daemon's own scratch: would loop on our bundle output.
         assert!(is_ignored_path(&repo.join(".statecraft-live-build/slug/dist/bundle.js")));
-        // Panda codegen output — rewritten every build, looped on
-        // demo-slack-panda before this was ignored.
         assert!(is_ignored_path(&repo.join("styled-system/helpers.mjs")));
         assert!(is_ignored_path(&repo.join("styled-system/css/css.mjs")));
         assert!(is_ignored_path(&repo.join("styled-system-studio/index.html")));
-        // Nuxt 3's build output, added alongside `.nx` (#277).
         assert!(is_ignored_path(&repo.join(".output/server/index.mjs")));
     }
 
     #[test]
     fn is_ignored_path_catches_nx_workspace_data_churn() {
-        // The measured steady-state loop from #277 (dialpad/dialtone, nx 19).
-        // Kept apart from the install-thrash test above because the interesting
-        // property here is not the directory, it is that the FILENAME is
-        // different on every run — see `nx_churn_filenames_are_not_dotfiles`.
         let repo = Path::new("/repo");
-        // The four events that fired on every one of 29 build cycles, with two
-        // of the real rotating suffixes from the daemon log.
         assert!(is_ignored_path(
             &repo.join(".nx/workspace-data/project-graph.json~6f9f8d13")
         ));
         assert!(is_ignored_path(
             &repo.join(".nx/workspace-data/file-map.json~5270c3fc")
         ));
-        // The un-suffixed writes, which fire on non-steady cycles. These are
-        // why stripping the suffix in `build_echo` would not have been enough.
         assert!(is_ignored_path(&repo.join(".nx/workspace-data/lockfile.hash")));
         assert!(is_ignored_path(&repo.join(".nx/workspace-data/nx_files.nxt")));
         assert!(is_ignored_path(
@@ -733,11 +577,8 @@ mod tests {
 
     #[test]
     fn nx_churn_filenames_are_not_dotfiles() {
-        // This reads like a test of the standard library. It is a test of the
-        // seam, and it is the assertion that stops the next reader concluding
-        // the dotfile filter in `handle_path` already covers nx. The dot is on
-        // the DIRECTORY; the filename is ordinary, so every name-level filter
-        // we have lets it through and only `is_ignored_path` can catch it.
+        // The dot is on the directory, not the filename, so filename-level
+        // filters in `handle_path` let these through; `is_ignored_path` must catch them.
         for p in [
             ".nx/workspace-data/project-graph.json~6f9f8d13",
             ".nx/workspace-data/file-map.json~5270c3fc",
@@ -752,21 +593,15 @@ mod tests {
 
     #[test]
     fn is_ignored_path_lets_real_edits_through() {
-        // Legitimate source edits must not be ignored.
         let repo = Path::new("/repo");
         assert!(!is_ignored_path(&repo.join("src/components/Button.tsx")));
         assert!(!is_ignored_path(&repo.join("statecraft-entry.tsx")));
         assert!(!is_ignored_path(&repo.join("statecraft-frame.vue")));
         assert!(!is_ignored_path(&repo.join("package.json")));
         assert!(!is_ignored_path(&repo.join(".yarnrc.yml"))); // sibling of .yarn, NOT inside
-        // Same shape for nx: the config is source, the cache dir is not. An
-        // `nx.json` edit changes the project graph and SHOULD rebuild.
         assert!(!is_ignored_path(&repo.join("nx.json")));
         // `.output` is ignored; a plain `output` directory is ordinary source.
-        // Worth pinning because `out` IS in the list and `output` is not.
         assert!(!is_ignored_path(&repo.join("src/output/format.ts")));
-        // The old `.statecraft/live.json` is ignored too. It is not user
-        // source, and Statecraft no longer writes it.
         assert!(is_ignored_path(&repo.join(".statecraft/live.json")));
     }
 
@@ -779,13 +614,10 @@ mod tests {
 
     #[test]
     fn reconcile_diff_handles_add_change_and_remove() {
-        // Watched baseline: repo A → slug `grommet`, repo B → `neo-brutalism`.
         let current = roots(&[
             ("/repos/grommet", "grommet"),
             ("/repos/neo", "neo-brutalism"),
         ]);
-        // Registry now: repo A's slug changed to `grommet-storybook`, repo B is
-        // unchanged, and a brand-new repo C appeared.
         let desired = roots(&[
             ("/repos/grommet", "grommet-storybook"),
             ("/repos/neo", "neo-brutalism"),
@@ -794,13 +626,10 @@ mod tests {
 
         let diff = reconcile_diff(&current, &desired);
 
-        // New repo C → watch.
         assert_eq!(
             diff.to_watch,
             vec![(PathBuf::from("/repos/carbon"), "carbon".to_string())],
         );
-        // Slug change on watched repo A → update (the #183 Bug B case). repo B
-        // is unchanged so it must not appear.
         assert_eq!(
             diff.to_update,
             vec![(
@@ -808,14 +637,11 @@ mod tests {
                 "grommet-storybook".to_string(),
             )],
         );
-        // Nothing removed.
         assert!(diff.to_drop.is_empty());
     }
 
     #[test]
     fn reconcile_diff_drops_unregistered_root() {
-        // repo A was registered and watched; the registry no longer lists it
-        // (the DS was `design-system rm`'d).
         let current = roots(&[("/repos/grommet", "grommet")]);
         let desired = roots(&[]);
 
@@ -828,7 +654,6 @@ mod tests {
 
     #[test]
     fn reconcile_diff_steady_state_is_noop() {
-        // Identical maps → no actions at all.
         let map = roots(&[("/repos/grommet", "grommet")]);
         let diff = reconcile_diff(&map, &map);
         assert_eq!(diff, ReconcileDiff::default());
@@ -836,28 +661,16 @@ mod tests {
 
     #[test]
     fn the_seed_pass_never_schedules_a_build() {
-        // Issue #265. `local_roots` starts empty on every watcher start, so on
-        // a cold boot every registered repo lands in `to_watch`, which used to
-        // mean one queued Vite build per registered repo, ahead of anything the
-        // user asked for. The boot decision belongs to the marker-gated resume
-        // sweep; this pass only decides what to watch.
         assert!(!should_schedule(ReconcilePhase::Seed));
     }
 
     #[test]
     fn a_later_tick_still_schedules_a_freshly_registered_slug() {
-        // The other half, and the reason `Seed` can't just be "always off": a
-        // `statecraft live register` against a *running* daemon is picked up by
-        // the 5s reconcile, and the resume sweep has long since finished. Lose
-        // this and a fresh registration waits on the Backend poll cycle.
         assert!(should_schedule(ReconcilePhase::Tick));
     }
 
     #[test]
     fn the_phase_does_not_change_what_gets_watched() {
-        // `reconcile_diff` decides watches; `should_schedule` decides builds.
-        // Keeping them independent is what makes the seed safe: a seeded repo is
-        // fully watched, so the next real file save still builds it.
         let current = roots(&[]);
         let desired = roots(&[("/repos/grommet", "grommet")]);
         let diff = reconcile_diff(&current, &desired);
@@ -868,22 +681,15 @@ mod tests {
 
     #[test]
     fn warned_missing_dedupes_then_rewarns_after_reappear() {
-        // Exercises the exact two operations `reconcile_local_roots` uses to
-        // tame the #189 log spam: warn-once via `insert`, and clear-on-reappear
-        // via the top-of-tick `retain(|r| !r.is_dir())`.
         let existing = std::env::temp_dir(); // a real directory
         let missing = existing.join("statecraft-sc189-does-not-exist");
         assert!(!missing.exists());
 
         let mut warned: HashSet<PathBuf> = HashSet::new();
 
-        // Missing root: first sighting warns, repeat sighting is deduped.
         assert!(warned.insert(missing.clone()), "first sighting warns");
         assert!(!warned.insert(missing.clone()), "repeat sighting deduped");
 
-        // Top-of-tick retain clears any root that exists again. `missing` still
-        // doesn't exist so it stays; an existing root is dropped so it can warn
-        // afresh if it disappears later.
         warned.insert(existing.clone());
         warned.retain(|root| !root.is_dir());
         assert!(warned.contains(&missing), "still-missing root stays warned");
@@ -892,7 +698,6 @@ mod tests {
             "reappeared root cleared → can re-warn",
         );
 
-        // After being cleared, a fresh disappearance warns once more.
         assert!(
             warned.insert(existing.clone()),
             "re-disappearance warns once more",
@@ -901,17 +706,12 @@ mod tests {
 
     #[test]
     fn manifest_inside_repo_routes_to_live_build() {
-        // The #172 regression case: the repo's `statecraft.yaml` (edited
-        // by hand, or mtime-bumped by `statecraft live build`) must
-        // schedule a rebuild, not fall into the sync-folder yaml path.
         let map = roots(&[("/repos/primer", "primer-react")]);
-        // Sync folder disjoint from the repo: the common case.
         let sync = Path::new("/sync");
         assert_eq!(
             classify_event(&map, sync, Path::new("/repos/primer/statecraft.yaml"), false),
             EventRoute::LiveBuild("primer-react".into()),
         );
-        // Plain source edits keep working.
         assert_eq!(
             classify_event(&map, sync, Path::new("/repos/primer/src/Button.tsx"), false),
             EventRoute::LiveBuild("primer-react".into()),
@@ -931,26 +731,18 @@ mod tests {
             ),
             EventRoute::SyncYaml,
         );
-        // Non-yaml files outside any repo root are noise.
         assert_eq!(
             classify_event(&map, sync, Path::new("/sync/my-workspace/notes.md"), false),
             EventRoute::Drop,
         );
     }
 
-    /// The runaway rebuild loop from the field: a live-source repo root that
-    /// contains the daemon's own sync folder (dogfood, the Statecraft repo
-    /// registered as a `kind: live` root, sync folder at `<repo>/status`). Every
-    /// build writes `_design-systems/_status.md` (and project `states/*.jsx`)
-    /// into that nested sync folder; without the sync-root exclusion the
-    /// recursive repo watch routes each write to `LiveBuild`, which rebuilds and
-    /// rewrites `_status.md` forever. All of these must `Drop`, while a genuine
-    /// source edit elsewhere in the repo still builds.
+    /// A sync folder nested inside a live repo must not trigger live builds on
+    /// daemon output writes, while real source edits and the repo manifest still do.
     #[test]
     fn writes_into_nested_sync_folder_do_not_trigger_builds() {
         let map = roots(&[("/repos/statecraft", "statecraft-admin")]);
         let sync = Path::new("/repos/statecraft/status");
-        // The exact retriggering file from the incident.
         assert_eq!(
             classify_event(
                 &map,
@@ -960,7 +752,6 @@ mod tests {
             ),
             EventRoute::Drop,
         );
-        // Project round-trip churn under the sync folder.
         assert_eq!(
             classify_event(
                 &map,
@@ -970,9 +761,6 @@ mod tests {
             ),
             EventRoute::Drop,
         );
-        // A design-system `*.yaml` under the sync folder still routes to the
-        // yaml push handler (not a live build); its self-echo guard handles
-        // the daemon's own writes.
         assert_eq!(
             classify_event(
                 &map,
@@ -982,8 +770,6 @@ mod tests {
             ),
             EventRoute::SyncYaml,
         );
-        // But a real source edit outside the sync folder still builds, and so
-        // does the repo's own manifest at the repo root.
         assert_eq!(
             classify_event(&map, sync, Path::new("/repos/statecraft/src/Button.tsx"), false),
             EventRoute::LiveBuild("statecraft-admin".into()),
@@ -998,7 +784,6 @@ mod tests {
     fn churn_and_dir_events_inside_repo_are_dropped() {
         let map = roots(&[("/repos/primer", "primer-react")]);
         let sync = Path::new("/sync");
-        // Ignored-dir churn never schedules a build…
         assert_eq!(
             classify_event(
                 &map,
@@ -1008,9 +793,6 @@ mod tests {
             ),
             EventRoute::Drop,
         );
-        // …including nx's per-run task-graph churn (#277), which is pinned at
-        // the routing level and not just on the predicate, because the route is
-        // what actually schedules the build.
         assert_eq!(
             classify_event(
                 &map,
@@ -1020,8 +802,6 @@ mod tests {
             ),
             EventRoute::Drop,
         );
-        // …and neither do directory-level events (pnpm second-leg fix),
-        // including the repo root itself.
         assert_eq!(
             classify_event(&map, sync, Path::new("/repos/primer/src"), true),
             EventRoute::Drop,
@@ -1062,22 +842,12 @@ async fn handle_path(
     if name.starts_with('.') || name.ends_with(".tmp") {
         return Ok(());
     }
-    // pnpm's atomic-write pattern is `<dir>/_tmp_<pid>_<hex>`;
-    // pnpm renames the temp into place after a successful write to
-    // package.json / pnpm-lock.yaml / .pnpm-store metadata. The temp
-    // files appear at the repo root during `pnpm install`, so without
-    // this filter every workspace-build-driven install spawns a fresh
-    // wave of events that re-trigger the build → install → events
-    // loop. Conservative: only matches the literal `_tmp_` prefix
-    // (not `_tmp` or `_tmpfoo`) so legitimate user-named files with
-    // `_tmp_*` are still surfaced if anyone has them.
+    // pnpm atomic-write temp files (`_tmp_<pid>_<hex>`) appear at the repo root
+    // during `pnpm install`; skip so installs don't re-trigger builds.
     if name.starts_with("_tmp_") {
         return Ok(());
     }
 
-    // Dispatch precedence (repo match before yaml, dir/churn filters)
-    // lives in `classify_event` — see its docs for the why, including
-    // the #172 manifest-routing fix.
     let route = {
         let map = lock_recover(&local_roots);
         classify_event(&map, sync_root, path, path.is_dir())
@@ -1089,29 +859,16 @@ async fn handle_path(
         }
         EventRoute::SyncYaml => handle_yaml_path(engine, path).await,
         EventRoute::LiveBuild(slug) => {
-            // `statecraft live build` and the tray's Rebuild button both reach
-            // us as an mtime bump on `statecraft.yaml`, which is byte-identical
-            // to a save. The marker they leave beside it is the only thing that
-            // distinguishes "a human is waiting for this" from "prettier ran";
-            // see `manual_trigger`. Consumed here, so one request buys one
-            // promoted build.
-            //
-            // Claimed before the echo check, and exempt from it: someone
-            // sitting there watching a rebuild gets one even if the request
-            // landed mid-build on a path our last build also wrote.
+            // Claim before the echo check: a manual rebuild request (marker
+            // beside the manifest mtime bump) is exempt from echo suppression.
             let manual =
                 crate::live_source::manual_trigger::take_manual_request(&engine.workspace_id, &slug);
 
-            // Today's events are the candidate echoes for the next build, so
-            // record every one, including the ones suppressed below.
+            // Record every event as a candidate echo for the next build.
             crate::live_source::build_echo::note_event(&engine.workspace_id, &slug, path);
 
-            // Our own build writes inside the repo it is building: a lockfile
-            // the package manager rewrote and `LockfileGuard` rewrote back,
-            // or whatever the author's plugins regenerate. Reading that back
-            // as a save is a rebuild loop that never ends. Same class as the
-            // `_tmp_` filter above and `is_suppressed` on the YAML route; see
-            // `build_echo` for why it is a path set and not a filename list.
+            // Suppress files our own build wrote (e.g. LockfileGuard restores
+            // or repo plugin outputs) so builds don't re-trigger themselves.
             if !manual
                 && crate::live_source::build_echo::is_build_echo(&engine.workspace_id, &slug, path)
             {
@@ -1121,8 +878,6 @@ async fn handle_path(
                 );
                 return Ok(());
             }
-            // Builds kept changing files that started the next build, and the
-            // user has been told. A change during a build no longer starts one.
             if !manual && crate::live_source::build_echo::loop_stopped_now(&engine.workspace_id, &slug) {
                 debug!(
                     "[ws-watcher] not rebuilding {slug} (rebuild loop stopped): {}",
@@ -1130,12 +885,8 @@ async fn handle_path(
                 );
                 return Ok(());
             }
-            // INFO, not debug. Every watcher-driven build was scheduled by a
-            // `debug!` line, and the daemon's log carries no DEBUG at all — so
-            // when three repos rebuilt 9,738 times in 8.5 hours (#273) nothing
-            // said why, and the cause was read as "something we cannot see".
-            // Placed after the suppression check, so the volume is one line per
-            // real save rather than one per echo.
+            // Logged at INFO (after echo suppression) so watcher-triggered
+            // builds are visible in default daemon logs.
             info!(
                 "[ws-watcher] local-source change for slug={slug} at {} (manual={manual})",
                 path.display()

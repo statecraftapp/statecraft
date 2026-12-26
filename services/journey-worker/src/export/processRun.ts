@@ -1,11 +1,6 @@
-// Export run processor (issue #186). A thin descriptor over the shared outbound
-// envelope (`../outbound/runOutboundProcessor`): read the project out of its
-// Y.Doc, clone the work branch (with base-branch fallback), run the agent
-// (which writes code, verifies it against the repo's own toolchain, and opens a
-// PR), and land idle. The envelope owns attempt fencing, GitHub-token
-// branching, clone-with-fallback, DS load, terminal cancel/stale
-// classification, and cleanup. This file supplies only the export-specific
-// Backend adapter and config.
+// Export run processor: a thin descriptor over `runOutboundProcessor`.
+// Reads the project from Y.Doc, clones the work branch (with base fallback),
+// runs the code-export agent, and lands idle.
 
 import { githubAppConfigured } from '../githubRemedy.js';
 import { readFileSync } from 'node:fs';
@@ -35,17 +30,9 @@ import { copyHandoffImages, type CopiedImage } from './handoffImages.js';
 import { fetchRunKey } from '../runKey.js';
 
 /**
- * Does this run end without opening a pull request?
- *
- * There is one such case today: a folder-served design system has no repo to
- * open one against (#244), so it ends by applying the verified change to the
- * user's own tree. (Preview builds also end at a passing verify, but they are
- * their own run family, `preview/processRun.ts`, and no longer ride this one.)
- *
- * A named predicate rather than an inline test, because two consumers have to
- * agree: the tool list (which withholds `open_pr`) and the system prompt (which
- * tells the agent how to finish). When they disagreed, a folder run was told to
- * open a PR with no tool to do it.
+ * True when this run finishes by applying locally instead of opening a PR
+ * (folder-served design systems have no repo). Shared by the tool list
+ * (which withholds `open_pr`) and the system prompt so they never disagree.
  */
 function hasNoPr(r: ClaimedExportRun): boolean {
   return r.repoSource?.kind === 'folder';
@@ -61,10 +48,8 @@ export async function processExportRun(
   const runId = run._id;
   const attemptId = run.attemptId ?? '';
   const api = client.api;
-  // Hoisted so `finalize` can read the agent's final verify state. A
-  // folder-served run (#244) has no `outcome.pr` to key the terminal
-  // disposition on. A passing verify is the precondition for writing anything
-  // to the user's machine, and `finalize` is where that check lives.
+  // Hoisted so `finalize` can check whether the agent reached a passing verify
+  // before applying changes locally on folder-served runs (no `outcome.pr`).
   let verifyState: { value: boolean } | undefined;
   // Set only on a collective component handoff, by `readDesign` below, because
   // the prompt needs to name each component and where it lives.
@@ -125,26 +110,21 @@ export async function processExportRun(
     // `repoSource` is authoritative. `targetRepo` is a display string that,
     // for a folder handoff, is not a repo at all.
     getRepoRef: (r) => toRepoRef(r.repoSource) ?? { kind: 'github', repo: r.targetRepo },
-    // Issue #244. A folder-served design system has no repo to clone. The tree
-    // is materialized over the #223 relay, and the handoff ends by writing the
-    // change into the user's own working tree instead of opening a PR.
+    // Folder-served design systems materialize over the relay (or copy locally)
+    // and apply changes back to the working tree instead of opening a PR.
     resolveFolderSource: (r) =>
       r.repoSource?.kind === 'folder'
         ? { attemptId: r.attemptId, relayUrl: folderRelayUrl, serviceToken, localPath: localFolderPathFor(r) }
         : null,
-    // On a refinement, clone the accumulated work branch (issue #211) so the
-    // agent edits real prior-turn state and `verify` runs against the same tree
-    // the PR carries. The envelope degrades to the base branch if the work
-    // branch was deleted upstream. The first run clones base directly
-    // (primary === fallback, so no retry).
+    // On refinement, clone the accumulated work branch so the agent edits real
+    // prior-turn state and `verify` runs against the PR tree; falls back to
+    // base if the work branch was deleted upstream.
     resolveCloneRefs: (r) => ({
       primary: r.prNumber !== undefined && r.workBranch ? r.workBranch : r.baseBranch,
       fallback: r.baseBranch,
     }),
-    // A collective component handoff (issue #164) reads N component projects
-    // into one design, and anything else keeps the envelope's single-project
-    // default. The preview build uses the same helper, so the two cannot
-    // drift.
+    // Collective component handoffs merge N component projects into one design
+    // using the same helper as preview builds.
     readDesign: async (r) => {
       if (!r.coveredComponents?.length) return readProjectFromYjs(backend.hydration!);
       const ctxRow = await client.raw.query(api.exportRuns.getComponentSetForRun, {
@@ -220,11 +200,8 @@ export async function processExportRun(
         repo: r.targetRepo,
         baseBranch: r.baseBranch,
         allowDependencyChanges: r.allowDependencyChanges ?? false,
-        // Has to come from the same `hasNoPr` test that filters the tool list
-        // below, or the agent is told to end by opening a pull request while
-        // `open_pr` is withheld, then calls a tool that is not there and
-        // improvises. A folder run publishes nothing (#244): its ending is a
-        // passing verify, followed by a mechanical apply in `finalize`.
+        // Must agree with the `hasNoPr` tool filter below so the agent is never
+        // told to open a PR when `open_pr` is withheld.
         ending: hasNoPr(r) ? 'local-apply' : 'pull-request',
         componentSet: briefs.length
           ? {
@@ -245,9 +222,6 @@ export async function processExportRun(
       const nameStr = typeof meta.name === 'string' ? meta.name.trim() : '';
       const slugStr = typeof meta.slug === 'string' ? meta.slug.trim() : '';
       const goalStr = typeof meta.goal === 'string' ? meta.goal.trim() : '';
-      // Null on a folder-served run (issue #244), which has no repo identity
-      // and no credential. `open_pr` is withheld from the tool list below in
-      // that case, so nothing needing it is reachable.
       const toolCtx: ExportToolContext = {
         repoRoot,
         writeApi,
@@ -264,11 +238,8 @@ export async function processExportRun(
         projectGoal: goalStr || undefined,
         allowDependencyChanges: r.allowDependencyChanges ?? false,
         // Component runs are confined to the design system's own source tree
-        // (issue #164, risk 7). Derived from the manifest's `entry` in the
-        // freshly-cloned repo, so it is repo content rather than agent output,
-        // and it is resolved before the agent's first turn. An explicit scope on
-        // the run row wins. An unresolvable one leaves the run unscoped (and
-        // logged) rather than silently denying every write.
+        // (derived from the manifest's `entry` before the first turn; explicit
+        // scope on the run row wins; unresolvable leaves the run unscoped).
         allowedPathPrefixes:
           r.allowedPathPrefixes ??
           (r.exportUnit === 'component' ? resolveDsSourceTree(repoRoot, rid) : undefined),
@@ -298,22 +269,9 @@ export async function processExportRun(
         },
         images,
       };
-      // Stop-after-verify (issue #164): withhold `open_pr` entirely rather than
-      // letting the agent call it and ignoring the result. The verify-before-PR
-      // invariant lives inside `open_pr`, so removing the tool is the only
-      // change that cannot weaken it, and the agent has no way to publish a PR
-      // from a preview run.
       const allTools = makeExportTools(toolCtx);
-      // Withhold `open_pr` when there is nothing to open: a preview stops one
-      // step early (#164), a folder-served design system has no repo at all
-      // (#244), and since issue #207 a host may have no change-request API we
-      // implement. Removing the tool cannot be weakened, because the
-      // verify-before-publish invariant lives inside `open_pr`, so leaving it
-      // callable and ignoring the result would be weaker.
-      //
-      // Keying on `writeApi` as well as `hasNoPr` also makes the non-null
-      // assertion inside `open_pr` true by construction rather than by
-      // assumption.
+      // Withhold `open_pr` when there is no PR target (folder-served DS or
+      // unsupported host). Also ensures `writeApi` is non-null inside `open_pr`.
       const tools =
         hasNoPr(r) || !writeApi ? allTools.filter((t) => t.name !== 'open_pr') : allTools;
       return { tools, outcome };
@@ -324,16 +282,9 @@ export async function processExportRun(
         return;
       }
 
-      // --- Local apply (issue #244) -----------------------------------------
-      // A folder-served design system has nowhere to open a pull request, so
-      // the verified change goes where the code lives and the engineer reviews
-      // it with `git diff`.
-      //
-      // This runs in `finalize` rather than as an agent tool. An apply is
-      // mechanical, with no title or body to compose, so the agent needs no
-      // capability to write to the user's machine. The verify-before-publish
-      // invariant that `open_pr` enforces internally is enforced here instead,
-      // by the same `verifyState` the preview branch below reads.
+      // Local apply for folder-served design systems: runs mechanically in
+      // `finalize` (rather than as an agent tool) so the agent has no direct
+      // write capability to the user's machine; enforces `verifyState` here.
       if (hasNoPr(r)) {
         if (!verifyState?.value) {
           await fail(

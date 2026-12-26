@@ -69,32 +69,12 @@ export function readFrameMessage(
 }
 
 /**
- * Watch a state frame's boot → import → render → mount progression, and its
- * runtime errors, from the parent side.
- *
- * Why this exists: `IframeReadyPayload` fires on the iframe's `load` event, so
- * it means only "the srcdoc document parsed and contains `#frame-root`" — true
- * before the design-system bundle has even been fetched. Gating a loading
- * overlay on it (as both Play routes used to) lifts the overlay over a blank
- * frame, which is indistinguishable from a design system that failed to load
- * (issue #264). This hook supplies the signal that actually means "there is
- * something to look at".
- *
- * Two sources, because neither alone is sufficient:
- *
- * - **The frame's own postMessage protocol** (`sc:vue-ready` / `sc:vue-mounted`
- *   / `sc:vue-error` from `buildVueFrameSrcdoc`, and the `sc:react-*` set from
- *   `buildReactFrameSrcdoc`). This is the only source of *errors*, and the only
- *   one that can distinguish `importing` from `rendering`.
- * - **A `MutationObserver` on `#frame-root`.** The `ready` message can be
- *   posted before the parent has attached its listener (the bootstrap module
- *   runs before the iframe's `load` event, which is what produces the payload
- *   we key off), and the legacy React portal path in `buildFrameSrcdoc` emits
- *   no mount signal at all — it renders into `#frame-root` from the parent
- *   realm. A first child in `#frame-root` means painted on every path.
- *
- * The `__sc.ready` probe covers the same race for the `rendering` stage, the
- * way `vueLiveRuntime` / `reactLiveRuntime` already do.
+ * Tracks a state frame's `booting -> importing -> rendering -> mounted` lifecycle
+ * and runtime errors. `IframeReadyPayload` fires on `load` before the DS bundle
+ * imports, so this combines two signals:
+ * - Frame `postMessage` events (`sc:vue-*` / `sc:react-*`) for errors and `importing` vs `rendering`.
+ * - A `MutationObserver` on `#frame-root` (plus a `__sc.ready` probe for pre-listener races),
+ *   since the legacy React portal path emits no mount message; a first child means painted.
  */
 export function useFrameMountStatus(
     framePayload: IframeReadyPayload | null,

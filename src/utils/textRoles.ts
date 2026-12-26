@@ -1,21 +1,8 @@
 /**
- * Shared role↔tag table for the Smart Text tool, plus the snippet helpers for
- * the Text and Div placement tools.
- *
- * A "text role" is the designer-facing semantic name (Heading 1, Paragraph,
- * Quote…) that maps to a plain HTML element. The role switcher in the inspector
- * uses this to re-tag a text element via `changeElementTag`, and the Text tool
- * uses `isTextTag` to decide when a selected element is re-roleable.
- *
- * This module is deliberately parser-free (no Babel / @vue/compiler-dom) so both
- * the editor bundle and the cross-origin canvas bundle can import it cheaply. It
- * holds the *policy* — what a style governs, which one an element is wearing, how
- * a class list or a style object merges — while each AST module exports the
- * `SnippetParser` for its own framework. That split is not only about bundle
- * size: a snippet's attribute values have to be classified exactly as that
- * framework's own `getElementInfo` classifies the same syntax on a real element,
- * or `matchTextStyle` is comparing unlike things. Only the parser next to
- * `getElementInfo` can promise that.
+ * Role↔tag table and snippet helpers for the Text and Div tools.
+ * Kept parser-free so editor and canvas bundles can import it cheaply; each
+ * framework's AST module exports a `SnippetParser` that classifies attribute
+ * values identically to its own `getElementInfo` so `matchTextStyle` stays exact.
  */
 
 import { parseClassName } from './tailwind/classStyles';
@@ -299,31 +286,15 @@ export interface TextElementDescriptor {
 }
 
 /**
- * Canonical form for comparing two expression sources: all whitespace removed.
- *
- * The round trip is exact by construction — `applyTextStyle` splices the
- * snippet's attribute source byte-for-byte — so an element that got its style
- * from the switcher matches without this. It earns its keep on the other side:
- * a hand-written or Prettier-wrapped multi-line `style={{ … }}` on an imported
- * screen, which is the common case on a design system whose scale is inline
- * objects. Canonicalising *both* sides can only produce false positives
- * (`'a b'` colliding with `'ab'`), never false negatives, and the output only
- * decides which row of a dropdown is highlighted — so a cosmetic collision is
- * strictly cheaper than failing to recognise the style the element is wearing.
+ * Strip whitespace so hand-written or Prettier-wrapped inline expressions
+ * (e.g. multi-line `style={{ ... }}`) match the snippet's expression source.
  */
 const normaliseExpr = (code: string): string => code.replace(/\s+/g, '');
 
 /**
- * Which declared style a selected element is currently wearing, as a `TextStyle`
- * id — or `''` for none, which the switcher shows as "Custom…".
- *
- * Class tokens identify a style when it has them and the tag identifies it when
- * it does not. That is what makes a class-based type scale work: a design system
- * whose whole scale is `text-base` / `text-base-medium` on the same tag puts the
- * colour in the same attribute as the type, so the element's class list is a
- * superset of the snippet's and never equal to it. A subset test also lets a
- * `<div>` carrying a type class report its style, which matters because in a
- * real screen most text sits in one.
+ * Return the id of the declared style `el` is wearing, or `''` for none.
+ * Uses subset matching on class tokens and inline style properties so extra
+ * user classes/styles (like color or padding) don't break matching.
  */
 export const matchTextStyle = (
     styles: readonly ParsedTextStyle[],
@@ -441,17 +412,9 @@ export const mergeStyleProps = (
 };
 
 /**
- * Why a declared style cannot be applied to this element, or null when it can.
- *
- * Asked per style rather than per list, because a design system may declare a
- * class-based scale and a prop-based one side by side: the prop-based styles
- * apply perfectly well to an element whose class list is computed, and reporting
- * the whole switcher as blocked hides them. Asked *before* the click, so the
- * dropdown can disable the row and say why instead of accepting the choice and
- * silently doing nothing.
- *
- * `applyTextStyle` still refuses on its own — this predicate is what the panel
- * shows, not what enforces it.
+ * Why a declared style cannot be applied to `el`, or null when it can.
+ * Evaluated per style so prop-based styles remain available when an element's
+ * class list is computed. Advisory for disabling UI rows; `applyTextStyle` enforces independently.
  */
 export const textStyleProblem = (
     style: ParsedTextStyle,

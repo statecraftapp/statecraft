@@ -1,59 +1,16 @@
 /**
- * Let a design system resolve a relative URL inside a state frame.
+ * Allows relative URL resolution inside `about:srcdoc` state frames.
  *
- * Every state frame is an `about:srcdoc` document, which has an **opaque
- * origin** — so `window.location.origin` is the *string* `"null"`, and the very
- * ordinary
+ * `about:srcdoc` documents have an opaque origin (`window.location.origin === "null"`),
+ * so `new URL(href, window.location.origin)` throws `TypeError: Invalid base URL`.
+ * Because `Location` properties are `[LegacyUnforgeable]` (pinned by
+ * `scripts/check-opaque-origin-guard.mjs`), we subclass `window.URL` instead and
+ * substitute `document.baseURI` (inherited from the isolated `canvas.` parent)
+ * only when the base is `"null"` or `"about:srcdoc"`. Actual `null`/`undefined`
+ * bases are left untouched so genuine caller bugs still throw.
  *
- * ```js
- * new URL(href, window.location.origin)
- * ```
- *
- * throws `TypeError: Invalid base URL`. Khan Academy's Wonder Blocks does
- * exactly this in `link-core.tsx` on every render, so the frame died on the
- * first `<Link>` — which is to say on essentially every screen (issue #299).
- *
- * This is the same class as `historyGuard`: a property of our render
- * environment rather than of any one library. A design system reading
- * `location.origin` to resolve a relative href is doing something that works in
- * every real browser context and fails only in ours.
- *
- * **The obvious fix is not available, and that was measured rather than
- * assumed.** Issue #299 proposed giving the frame a usable `location.origin`.
- * `Location`'s members are `[LegacyUnforgeable]` — own, non-configurable
- * properties — so in a real `about:srcdoc` frame both
- * `Object.defineProperty(window.location, 'origin', …)` and
- * `Object.defineProperty(window, 'location', …)` throw
- * `TypeError: Cannot redefine property`. `check-opaque-origin-guard.mjs` pins
- * that, so if a browser ever relaxes it we find out rather than carrying a
- * workaround forever.
- *
- * So the base is repaired at the point of use instead. `window.URL` is an
- * ordinary writable property, and a `URL` subclass keeps `instanceof URL`,
- * `URL.createObjectURL` and every other static intact.
- *
- * `document.baseURI` is the substitute because a srcdoc document inherits its
- * base URL from the parent, so inside a frame it is the editor's own absolute
- * URL. Verified in a real frame, not inferred.
- *
- * **Narrow on purpose.** Only a base that is unusable *because of this
- * environment* is replaced — the string `"null"` from `location.origin`, and
- * `"about:srcdoc"` from `location.href`. A base of `undefined` or `null` is
- * left alone, because `new URL('/a', null)` is a caller error everywhere and
- * silently making it work would hide a real bug. The test therefore reads the
- * value before converting it: `String(null)` is the string `"null"`, which is
- * the one value this guard exists to catch, so converting first makes a
- * caller's bug indistinguishable from ours. What this cannot repair is string
- * concatenation (`location.origin + '/api'` is `"null/api"` before any of our
- * code sees it); nothing can, given `origin` is unforgeable.
- *
- * The principled alternative is the same one `historyGuard` names: serve frames
- * from a real same-origin URL, which would retire both guards and the WebKit
- * module-base workarounds. That is a much larger change.
- *
- * Injected inside <head>, before the bundle is imported. Both the React
- * (`buildFrameSrcdoc`) and Vue (`buildVueFrameSrcdoc`) builders embed it
- * verbatim — it patches a browser global, so it is framework-agnostic.
+ * Injected into `<head>` before the design-system bundle loads by both
+ * `buildFrameSrcdoc` and `buildVueFrameSrcdoc`.
  */
 export const OPAQUE_ORIGIN_URL_GUARD = `<script>(() => {
     const Native = window.URL;

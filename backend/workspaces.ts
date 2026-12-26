@@ -668,13 +668,9 @@ export const remove = mutation({
 // side table. `deleteAccount` shares this path, so the leak applied to account
 // deletion too.
 //
-// `yjsUpdateBodies` is the newest table on this path (issue #266) and is
-// deliberately not deleted here: `deleteProjectCascade` drops the metadata rows
-// inline and schedules `yjsLogSweep.sweepProject` to collect the bodies in
-// bounded batches, because a body must be read to be deleted and a large log
-// exceeds Backend's 16 MB per-execution cap. Before that split this whole
-// function threw on any workspace containing such a project, so account
-// deletion failed outright rather than leaking.
+// `yjsUpdateBodies` is not deleted inline here: `deleteProjectCascade` drops
+// metadata rows immediately and schedules `yjsLogSweep.sweepProject` to reclaim
+// the body blobs in batches.
 export async function cascadeDeleteWorkspace(
   ctx: MutationCtx,
   workspaceId: Id<'workspaces'>,

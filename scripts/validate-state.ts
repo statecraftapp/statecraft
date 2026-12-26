@@ -1,33 +1,13 @@
-// Node CLI entry that the daemon shells out to for state-JSX validation.
-// Bundled by `vite.state-validator.config.ts` into a single `.mjs` that the
-// Rust crate includes via `include_str!` and drops into `$TMPDIR` at runtime.
+// Stdin/stdout CLI adapter around `./stateValidatorCore.ts`, bundled by
+// `vite.state-validator.config.ts` and embedded in the Rust daemon
+// (`daemon/core/src/state_validator.rs`).
 //
-// The validator logic lives in `./stateValidatorCore.ts` so the journey-
-// worker can import it directly. This file is the stdin/stdout CLI adapter
-// only.
-//
-// Contract with the Rust caller (see `daemon/core/src/state_validator.rs`):
-// - Input: JSON envelope on stdin via `--stdin-json` (single-shot) or
-//   `--ndjson` (persistent line-delimited JSON server, one request object per
-//   line, one JSON response object per line, clean exit 0 on stdin EOF).
-//   Request shape:
-//     { code: string, scope: string[], scopeNamespaces: string[],
-//       framework: 'react'|'vue',
-//       scopeAliases?: string[], bundleExports?: string[] }
-//   `scope` is the union of components reachable in this state's design
-//   system; `scopeNamespaces` is the list of namespace aliases (e.g. "Icons"
-//   from `additionalModules[].scopeNamespace`). Both empty when the project
-//   has no DS — in that case the unresolved-identifier check downgrades to
-//   a `scopeUnknown` warning (severity:'warning'), exit code still 0.
-//   `bundleExports` and `scopeAliases` are optional; older daemons that
-//   don't send them get the v1 behavior.
-// - Output: a single JSON object on stdout (per request in `--ndjson` mode)
-//   with shape:
-//     { ok: boolean, errors: ErrorJson[] }
-// - Exit codes (single-shot): 0 = ok (no errors of severity 'error'),
-//   1 = had errors, 2 = infra failure (couldn't read input, parser bundle bug).
-// - Exit codes (`--ndjson`): 0 = clean EOF on stdin, 2 = infra failure.
-// - Stderr: human-readable progress / error context. Free-form.
+// Modes: `--stdin-json` (single-shot; exit 0=ok, 1=errors, 2=infra) or
+// `--ndjson` (line-delimited server; exit 0 on stdin EOF, 2=infra).
+// Request: `{ code, scope, scopeNamespaces, framework: 'react'|'vue',
+//   scopeAliases?, bundleExports? }` (empty scope downgrades unresolved
+//   identifiers to `scopeUnknown` warning).
+// Response on stdout: `{ ok: boolean, errors: ErrorJson[] }`; stderr is free-form.
 
 import { argv, exit, stderr, stdin, stdout } from 'node:process';
 import { createInterface } from 'node:readline';
@@ -39,19 +19,9 @@ interface Args {
   ndjson: boolean;
 }
 
-// The Rust caller deserializes every error into its own `ErrorClass` enum
-// (`daemon/core/src/state_validator.rs`), which knows these four names and
-// nothing else — an unrecognized one fails `serde_json::from_str` on the
-// WHOLE result, so one warning the daemon can't name turns a healthy state
-// into an `InfraError`. So this list is that enum's contract, not a
-// per-class opinion: a class the core adds is invisible to the CLI until
-// it is added on both sides. The core still emits the full set for
-// in-process callers (e.g. the journey-worker).
-//
-// `scopeUnknown` is the original member and also preserves the v1 contract
-// ("empty scope = skip the check entirely"); `unknownClassName` and
-// `colorLiteralMatchesToken` are inert from here anyway, since this
-// envelope never populates `cssClassNames` or `tokens`.
+// Must match the `ErrorClass` enum in `daemon/core/src/state_validator.rs`:
+// an unrecognized class fails `serde_json::from_str` for the whole result as
+// `InfraError`. New classes from `stateValidatorCore` must be added on both sides.
 const RUST_KNOWN_CLASSES: ReadonlySet<string> = new Set([
   'bannedIdentifier',
   'parse',

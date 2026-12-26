@@ -21,30 +21,10 @@ export interface PrMetadata {
   headRef: string;
   headSha: string;
   changedFiles: number;
-  // True when the host told us `changedFiles` is a floor rather than a count:
-  // GitLab answers `changes_count` as `"<n>+"` instead of a number. GitHub
-  // always gives an exact count, so this is always false there.
-  //
-  // The threshold is not a fixed file count. Measured on gitlab.com 2026-07-22
-  // against a real MR (registry row P16), because two successive readings of
-  // GitLab's docs both predicted this wrongly:
-  //
-  //   120 files x 1 line    ->  "120"    exact
-  //   1,001 files x 1 line  ->  "1001"   exact, past the documented 1,000-file
-  //                                      hard limit, and still exact
-  //   120 files x 2,500 lines (11.5 MB)  ->  "39+"
-  //
-  // The suffix tracks diff size: the number it carries is how many files
-  // GitLab persisted before the stored diff overflowed (39 here, not a
-  // constant). Parse it rather than assuming a threshold (`parseInt` +
-  // `endsWith('+')` below do exactly that).
-  //
-  // `raw_diffs` is a separate source from `changes_count`: in all three cases
-  // above it returned every file, complete, including the 11.5 MB one that
-  // reported "39+". The count reflects the persisted merge-request diff; the
-  // endpoint recomputes from git. A floor here is evidence that we cannot
-  // confirm completeness, not evidence of truncation, which is how
-  // `assessDiffCoverage` treats it.
+  // True when the host reports `changedFiles` as a floor (`"<n>+"` from GitLab
+  // when its stored diff overflows on size; always false on GitHub). `raw_diffs`
+  // recomputes from git and may still be complete, so a floor means completeness
+  // cannot be confirmed rather than confirmed truncation.
   changedFilesApproximate: boolean;
   author: string;
 }
@@ -340,48 +320,13 @@ export interface DiffCoverage {
 }
 
 /**
- * Did we get the whole diff, or only as much of it as the host felt like
- * sending?
+ * Compare parsed diff files against host-reported counts to detect silent
+ * server-side truncation (e.g. GitLab `raw_diffs` returning HTTP 200 with a
+ * partial diff, unlike our own `MAX_PR_DIFF_BYTES` cap which fails with 413).
  *
- * Our own `MAX_PR_DIFF_BYTES` cap refuses rather than truncates: an
- * over-large diff throws a 413 and the run fails visibly. GitLab's
- * server-side limits work differently: `raw_diffs` is documented as subject
- * to merge-request diff limits, and past them it "returns limited results",
- * a blob that is shorter than the truth but perfectly well-formed. It parses
- * cleanly and nothing about it looks wrong.
- *
- * This codebase already avoided a related failure once: `/changes` was
- * rejected because a diff that parses to zero files makes a review that
- * surveyed nothing look like a review that found nothing. A truncated diff
- * is the same problem at a smaller scale: the agent surveys 100 of 300 files
- * and reports on them with total confidence.
- *
- * So this function compares what we parsed against what the host claims
- * exists. Either of two signals is sufficient:
- *   - GitLab flagged the count itself as approximate (`changes_count: "<n>+"`).
- *   - We parsed fewer files than the host reported.
- *
- * The reverse (parsed > reported) is not treated as partial: GitHub counts a
- * rename as one file where the diff carries both paths, so a small overshoot
- * is normal and means we have more than enough, not less.
- *
- * The approximate branch is checked first and deliberately ignores that
- * rule. Overshooting an exact count is evidence of completeness; overshooting
- * a floor is not, because the host will not say what the true total was.
- *
- * Measured cost (P16, gitlab.com, 2026-07-22): a real 11.5 MB MR reported
- * `changes_count: "39+"` while `raw_diffs` returned all 120 of its files,
- * complete. This function correctly calls that partial, which is a false
- * positive here since the diff was whole. It is unavoidable: from inside the
- * response there is nothing that distinguishes "39+, and you have all of
- * them" from "39+, and you have half", so the agent is warned off a
- * completeness claim it would have been entitled to make.
- *
- * That cost is worth accepting because the failure modes are asymmetric: our
- * own MAX_PR_DIFF_BYTES cap refuses with a 413 and fails visibly, where
- * GitLab answers 200 with no indication in the diff itself. A partial
- * preview of a 300-file MR is still worth having; a confidently wrong one is
- * not.
+ * Flags partial if `changedFilesApproximate` is set (checked first: overshooting
+ * a `"<n>+"` floor cannot prove completeness) or if `parsedFiles < reportedFiles`.
+ * Overshooting an exact count is not partial (e.g. GitHub counts renames once).
  */
 export function assessDiffCoverage(
   parsed: ParsedDiffFile[],

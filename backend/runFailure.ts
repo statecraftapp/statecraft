@@ -126,7 +126,7 @@ export async function cancelRunRow(
   return 'cancelled';
 }
 
-// Operator tool: `npx backend run runFailure:markRunFailed '{...}'`.
+// Internal mutation to force-mark a stuck run as failed.
 export const markRunFailed = internalMutation({
   args: {
     runId: v.string(),

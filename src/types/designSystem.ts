@@ -158,11 +158,10 @@ export interface DesignSystemAdapter {
      */
     builtinKey?: string;
     /**
-     * Provenance only, set when the backing row is a dated clone of a gallery
-     * built-in (the template `key`, e.g. 'grommet'). Never used for adapter
-     * resolution. It is purely classification, so the new-project DS picker can
-     * tell an installed clone apart from an honest import of the same name
-     * (issue #182). Absent for user-authored/imported rows.
+     * Provenance only, set when the backing row is a clone of a gallery
+     * built-in (template `key`, e.g. 'grommet'). Never used for adapter
+     * resolution; lets the new-project DS picker distinguish an installed clone
+     * from an independent import of the same name. Absent for user imports.
      */
     installedFromBuiltinKey?: string;
     /**
@@ -182,28 +181,21 @@ export interface DesignSystemAdapter {
      */
     docs?: string;
     /**
-     * Set when this adapter is backing a PR-review preview row. PR-review v2
-     * mints an ephemeral `designSystems` row per (PR, headSha) and keeps it
-     * alive past the run's terminal state so preview links stay viewable,
-     * since the editor needs the adapter resolvable for rendering. The DS
-     * picker UIs (Home create-project dropdown, journey-import repo form,
-     * Design Systems route gallery) filter on this so ephemerals don't clutter
-     * the workspace's normal DS list. See `backend/designSystems.ts::listForWorkspace`
-     * comment for the resolution vs. presentation split.
+     * Set when backing an ephemeral PR-review preview row. Kept resolvable for
+     * preview links; DS picker UIs filter these out (see
+     * `backend/designSystems.ts::listForWorkspace`).
      */
     prReviewRunId?: string;
     /**
-     * Set when this row is a component-editing preview of another design system
-     * (issue #164). Points at the parent's row id. Picker UIs filter these out;
-     * the editor uses them to offer a Live ⇄ Preview toggle.
+     * Set when this row is a component-editing preview of another design system.
+     * Points at the parent's row id. Picker UIs filter these out; the editor
+     * uses them to offer a Live ⇄ Preview toggle.
      */
     previewOfDesignSystemId?: string;
     /**
-     * The component names this preview bundle was built from. Set alongside
-     * `previewOfDesignSystemId`; absent on every other row.
-     *
-     * Carried on the adapter so a comment written while previewing can record
-     * what was in view without a second query (issue #164, decision 6).
+     * Component names this preview bundle was built from. Set alongside
+     * `previewOfDesignSystemId` so comments written while previewing can record
+     * what was in view without a second query.
      */
     previewCoveredComponents?: string[];
     /**
@@ -290,63 +282,32 @@ export interface DesignSystemAdapter {
         customCss?: string;
     };
     /**
-     * Vue-only: instructs the iframe to dynamically import this URL on
-     * boot and use the result to populate the Vue scope (instead of the
-     * parent realm doing the import via `dynamicEsmImport`). Set for any
-     * Vue design system whose source kind requires loading a JS module
-     * (`local`, `npm`, `url`). `css` and `none` Vue designs don't need
-     * it.
-     *
-     * The import happens iframe-side because the bundle bare-imports
-     * `vue`, which is only in the iframe's importmap (the host React
-     * app's importmap doesn't include `vue`). Loading it parent-side
-     * throws "specifier vue was not remapped". Even if it didn't, Vue
-     * components built with the parent realm's runtime can't be rendered
-     * by the iframe's runtime (cross-realm singleton constraint; see
-     * comments in `buildVueFrameSrcdoc.ts`).
-     *
-     * For React + every source kind, this stays undefined; React keeps
-     * loading the bundle parent-side as before because `react` and
-     * `react-dom` are in the host importmap.
+     * Vue-only: instructs the iframe to dynamically import `bundleJsUrl` on
+     * boot to populate the Vue scope (used for `local`, `npm`, and `url`
+     * sources). Runs iframe-side because `vue` is only in the iframe importmap
+     * and Vue components must share the iframe's runtime realm (see
+     * `buildVueFrameSrcdoc.ts`). Undefined for React and `css`/`none` Vue DSes.
      */
     vueIframeLoad?: {
         bundleJsUrl: string;
-        /** YAML `scope[]` entries the iframe validates against the
-         * loaded bundle's exports. Mismatches surface via the existing
-         * `sc:vue-error` postMessage so the parent's _status.md Layer 2
-         * pipeline picks them up. */
+        /** YAML `scope[]` entries validated against the loaded bundle's exports;
+         * mismatches surface via `sc:vue-error` postMessage. */
         scopeNames: string[];
-        /** YAML `scopeNamespace`. When set, the iframe binds the entire
-         * loaded module under this name (mirrors `buildScope`'s
-         * namespace-alias behaviour). */
+        /** YAML `scopeNamespace`. When set, binds the entire loaded module under
+         * this name (mirrors `buildScope`'s namespace-alias behaviour). */
         scopeNamespace?: string;
         /** Optional exact Vue version (`vueVersion:` / `--vue-version`).
-         * Swaps the iframe importmap's `vue` esm.sh URL to this version so the
-         * runtime matches the version the bundle's SFCs were compiled against
-         * (the scratch `@vue/compiler-sfc` is pinned to the same value).
-         * `undefined` → host `DEFAULT_VUE_VERSION` (issue #177). */
+         * Overrides the iframe importmap's `vue` pin to match the SFC compiler
+         * version; `undefined` uses `DEFAULT_VUE_VERSION`. */
         vueVersion?: string;
-        /** DS-declared peers (YAML `peers:`, Mechanism 2), merged into the
-         * iframe importmap by `buildFrameImportmapEntries`, which lets them
-         * override any host pin that is not `locked` (issue #276).
-         *
-         * Externalising and the importmap entry are the two halves of one
-         * contract — `computeBaseExternals` for `kind: npm`/`url`,
-         * `default_externals` for `kind: live` — so without this the bare
-         * import has nothing to resolve against and the frame goes blank with
-         * `Module name, '<spec>' does not resolve to a valid URL`. React has
-         * carried this since the iframe path landed; Vue did not until
-         * 2026-09-02, and nothing could catch it. The agent render harness
-         * resolves peers from the worker's own `node_modules`, so an override
-         * is still invisible to it, and `scripts/check-peer-parity.ts` only
-         * sees the static `HOST_PEERS` table, never a design system's own
-         * YAML. */
+        /** DS-declared peers (YAML `peers:`), merged into the iframe importmap
+         * by `buildFrameImportmapEntries`, overriding non-locked host pins.
+         * Must stay paired with bundle externalisation. */
         peers?: Array<{ specifier: string; url: string }>;
-        /** Packages the bundle itself provides, as specifier to URL: the
-         * design system's own Vue, with its template compiler, built by its
-         * own bundler. It replaces the host's esm.sh Vue in the frame's
-         * importmap, so frames and components share one Vue. Absent for
-         * bundles from the built-in bundler. */
+        /** Packages the bundle itself provides (specifier -> URL): the design
+         * system's own Vue and template compiler, built by its own bundler.
+         * Replaces the host's bundled Vue in the frame's importmap so frames
+         * and components share one Vue. Absent for the built-in bundler. */
         ownPeers?: Record<string, string>;
         /** Scripts to run before the bundle, in order. Set only when the frame
          * loads from the design system's dev server. */
@@ -356,36 +317,21 @@ export interface DesignSystemAdapter {
         devServerOrigin?: string;
     };
     /**
-     * Fields `reactIframeLoad` carries that `vueIframeLoad` deliberately does
-     * not, so the next person adding one to either has a prompt to consider
-     * the other: `providers`, `additionalModules`, `cssWrappers` and `assets`.
-     * All four describe a React provider/module tree the parent realm used to
-     * rebuild; the Vue iframe reconstructs its own frame from the bundle's
-     * `frameComponent` + `installFrame` instead and has no use for them.
-     * `peers`, by contrast, is bundle resolution data and applies equally to
-     * both, so its absence was a bug rather than a design decision.
-     */
-    /**
-     * React state-isolation path (Proposal A). When present, the React state
-     * frame loads the design-system bundle and reconstructs its scope +
-     * provider tree inside the iframe's own realm, instead of the parent
-     * realm pre-loading the module and reaching in via `createPortal`. This
-     * is the React mirror of `vueIframeLoad`: everything here is serialisable
-     * (URLs, names, YAML provider/css specs), so the iframe rebuilds the live
-     * React components locally with its own `React`. Mounting is driven via
-     * `window.__sc.mount` (see `reactLiveRuntime.ts` + `buildReactFrameSrcdoc`).
+     * React state-isolation path. When present, the React state frame imports
+     * the DS bundle and reconstructs scope + providers inside its own realm
+     * (via `window.__sc.mount`; see `reactLiveRuntime.ts` and
+     * `buildReactFrameSrcdoc`) instead of parent-realm `createPortal`.
      *
-     * Absent on the legacy shared-realm path, where the adapter instead
-     * carries pre-resolved `scope` / `ThemeWrapper` / `CacheWrapper`.
+     * Carries `providers`, `additionalModules`, `cssWrappers`, and `assets`
+     * that `vueIframeLoad` omits (Vue frames use `frameComponent` +
+     * `installFrame`). Absent on the legacy shared-realm path.
      */
     reactIframeLoad?: ReactIframeLoad;
 }
 
 /**
  * Serialisable inputs the in-iframe React bootstrap needs to rebuild scope
- * and the provider/theme wrapper tree locally. Mirrors what the parent-realm
- * resolver builds today (`buildScope` / `resolveProviders` / `buildCssScope`),
- * but as plain data the iframe can act on with its own realm's React.
+ * and the provider/theme wrapper tree locally with its own realm's React.
  */
 export interface ReactIframeLoad {
     /** Primary bundle to dynamically import inside the iframe. Absent for
@@ -411,18 +357,15 @@ export interface ReactIframeLoad {
     cssWrappers?: ReactCssWrapperSpec[];
     /** Asset URL map exposed to snippets as `assets.<name>`. */
     assets?: Record<string, string>;
-    /** DS-declared peer importmap entries. Merged into the iframe's own
-     * importmap by `buildFrameImportmapEntries` so bare specifiers in the
-     * bundle (e.g. `@tanstack/react-query`) resolve inside the iframe realm,
-     * and so a non-locked host pin can be overridden (issue #276 —
-     * styled-components v6 against the host's v5). Used to live in the parent
-     * document's importmap, but the parent no longer evaluates the bundle. */
+    /** DS-declared peer importmap entries merged into the iframe's importmap by
+     * `buildFrameImportmapEntries` so bare specifiers resolve in-realm and
+     * non-locked host pins can be overridden. */
     peers?: Array<{ specifier: string; url: string }>;
-    /** Shared packages the bundle itself provides, as specifier to URL: the
-     * design system's own React, react-dom and routers, built by its own
-     * bundler. They replace the host's esm.sh pins in the frame's importmap,
-     * locked ones included, so the frame runs one React: the design system's.
-     * Absent for bundles from the built-in bundler. */
+    /** Shared packages the bundle itself provides (specifier -> URL): the
+     * design system's own React, react-dom, and routers, built by its own
+     * bundler. Replaces the host's bundled peer pins in the frame's importmap,
+     * locked ones included, so the frame runs the design system's React.
+     * Absent for the built-in bundler. */
     ownPeers?: Record<string, string>;
     /** Scripts to run before the bundle, in order. Set only when the frame
      * loads from the design system's dev server: Vite's client, for hot

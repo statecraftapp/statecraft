@@ -1,31 +1,11 @@
-// Imports carried out by the user's own coding agent.
+// Design-system and journey imports executed by the user's own coding agent via
+// `statecraft mcp` (no server Anthropic key). Uses ordinary `dsImport` / `journeyImport`
+// rows with `codingAgent` set; the worker ignores them (`isCodingAgentRun`).
 //
-// A design-system or journey import normally runs in the worker with an
-// Anthropic key. This module lets the user's coding agent (Claude Code, Codex,
-// Cursor, ...) carry out the same run through `statecraft mcp`, signed in as
-// the user, with no key on the server.
-//
-// The run is an ordinary `dsImport` or `journeyImport` row with `codingAgent`
-// set. The worker never claims or sweeps it (`isCodingAgentRun` in
-// `lib/runs.ts`). The run page, review, publish and refinement work as for a
-// worker run. The agent reads the user's decisions from the same fields the
-// worker would:
-//
-// - Design system: `start_design_system_import` makes the run.
-//   `check_local_design_system` reports each check through `recordCheck`.
-//   `wait_for_user` hands the run to the user for review, then returns
-//   "publish" once they press Publish (status `publishing`) or "change" once
-//   they ask for changes (`submitRefinement` puts the run back to `analyzing`
-//   with phase `refinement_queued`). `publish_local_design_system` then calls
-//   `beginPublish`, and `completePublish` or `failPublish`.
-// - Journey: `start_journey_import` makes the run. A survey run lists its
-//   candidates with `propose_journeys`; `wait_for_user` returns the child runs
-//   once the user picks (`journeyImports.markJourneysPicked`).
-//   `create_project` with a `runId` links the project to its run, and
-//   `finish_import` ends it.
-//
-// The MCP tools themselves are in `mcp.ts`. The CLI's local tools call the
-// public mutations at the end of this file.
+// - DS import: start_design_system_import -> recordCheck -> wait_for_user (publish | change)
+//   -> beginPublish -> completePublish / failPublish.
+// - Journey import: start_journey_import -> propose_journeys -> wait_for_user (picked children)
+//   -> create_project (with runId) -> finish_import.
 
 import { v } from '../server/runtime/values';
 import { internalMutation, internalQuery, mutation, query } from './_generated/server';

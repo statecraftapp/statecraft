@@ -1,6 +1,6 @@
 // Single frame-host component for isolated origins (`canvas.*` and `play.*`).
 // Never mount this in the editor bundle (`editor.*`), where `srcdoc` frames
-// would inherit the editor's origin and auth state (issue #311).
+// would inherit the editor's origin and auth state.
 import React, { useEffect, useImperativeHandle, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { LiveProvider } from 'react-live';
@@ -89,12 +89,13 @@ interface Props {
 }
 
 /**
- * Renders a state frame inside a same-origin iframe. React is reused from the
- * parent via `createPortal`, so ProjectContext / DesignSystemContext /
- * callbacks pass through the boundary unchanged.
+ * Renders a state frame inside an iframe same-origin with the isolated canvas
+ * host (`canvas.<domain>`, which carries no editor auth session). React is
+ * reused from the canvas host via `createPortal` on the legacy path, while
+ * `useReactRealm` and Vue boot their own in-iframe runtime.
  *
  * The iframe owns its own <head>, stylesheet list, fonts, and frame-scoped
- * outline/hover CSS — nothing leaks into the host document.
+ * outline/hover CSS — nothing leaks into the canvas host document.
  */
 export const IframeStateFrame: React.FC<Props> = ({
     codeToRender,
@@ -120,8 +121,7 @@ export const IframeStateFrame: React.FC<Props> = ({
         },
         [adapter, scrollable, framework, useReactRealm],
     );
-    // #222: bound runaway reloads — freeze past a rolling-window cap.
-    // `guardedSrcdoc` is what actually reaches the iframe.
+    // Bound runaway reloads — freeze past a rolling-window cap.
     const guardedSrcdoc = guardFrameSrcdoc(stateId, srcdoc);
     // Frames that run their code inside the iframe (Vue, and the React realm
     // path) keep the document they loaded until a replacement has rendered
@@ -132,20 +132,14 @@ export const IframeStateFrame: React.FC<Props> = ({
     const activeSrcdoc = inFrameRuntime ? shown.srcdoc : guardedSrcdoc;
     const handle = useIframeContainer(iframeRef, activeSrcdoc, shown.key);
 
-    // Security: if the banned-identifier walker flagged this state, render
-    // a benign placeholder instead of handing the source to react-live or
-    // the Vue runtime. Either evaluator would otherwise eval a policy-
-    // violating reference into the editor realm where it can read
-    // localStorage auth tokens. `useParseError` is debounced so transient
-    // mid-typing bans don't flicker, matching what the editor banner shows.
+    // If the banned-identifier walker flagged this state, render a benign
+    // placeholder instead of handing the source to react-live or the Vue
+    // runtime. `useParseError` is debounced so transient mid-typing bans
+    // don't flicker, matching what the editor banner shows.
     const parseError = useParseError(stateId);
-    // Run the banned-identifier walker at the render boundary so the canvas is
-    // self-protecting regardless of which surface authored the edit. This used
-    // to be driven only by the in-iframe code editor's keystroke handler; with
-    // the editor lifted out (issue #154), validating here covers code edits
-    // from the floating Code window, Properties, agents, and the sync folder
-    // alike. Writes `banned-identifier` to the canvas-side parseErrorStore,
-    // which the `useParseError(stateId)` read above then swaps to a placeholder.
+    // Validate at the render boundary so edits from any surface (Code window,
+    // Properties, agents, sync folder) are checked. Flags `banned-identifier`
+    // in parseErrorStore, which swaps `safeCodeToRender` to a placeholder.
     useEffect(() => {
         if (framework === 'vue') validateVueTemplate(stateId, codeToRender);
         else validateStateJsx(stateId, codeToRender);
@@ -179,21 +173,10 @@ export const IframeStateFrame: React.FC<Props> = ({
     }, [handle, onReady]);
 
     /**
-     * Stamp the source markers — `data-element-id`, `data-pid` and
-     * `data-transition` — onto every DOM node in the rendered preview,
-     * including nodes whose React component dropped them on the floor by not
-     * spreading props onto its root element. Without this, engineer-authored
-     * components (`function Card({ title, children }) { return <div>...</div>;
-     * }`) couldn't be click-selected, commented on, or wired to a transition,
-     * because the markers arrived as props and never reached the DOM.
-     *
-     * The MutationObserver covers re-renders, async updates, and lazy
-     * mounts: any new DOM node gets stamped as soon as it's inserted.
-     * Observers don't cross shadow boundaries, so the stamper hands back every
-     * open shadow root it finds and we observe those too. Cheap idempotent path
-     * for well-behaved components — they already carry the markers via prop
-     * forwarding, so the stamper's `hasAttribute` guard short-circuits before
-     * any fiber lookup.
+     * Stamps `data-element-id`, `data-pid`, and `data-transition` onto rendered DOM
+     * nodes whose React components didn't forward props onto their root element.
+     * Observes mutations on `innerContainer` and any discovered open shadow roots;
+     * `hasAttribute` fast-paths nodes that already received markers via props.
      */
     useEffect(() => {
         if (!handle) return;
@@ -221,10 +204,8 @@ export const IframeStateFrame: React.FC<Props> = ({
         return () => observers.forEach((obs) => obs.disconnect());
     }, [handle]);
 
-    // Mirror the current theme mode onto the iframe's root element as
-    // `data-theme`, which is what the `[data-theme="dark"]` rules emitted by
-    // `tokensCssFromYaml` (Phase B) key off. Runs whenever the handle or
-    // mode changes — including the initial iframe load.
+    // Mirror `themeMode` onto the iframe root as `data-theme`, which
+    // `[data-theme="dark"]` rules from `tokensCssFromYaml` key off.
     const { themeMode } = useDesignSystem();
     const swap = useFrameSwap({
         enabled: inFrameRuntime,
@@ -243,19 +224,10 @@ export const IframeStateFrame: React.FC<Props> = ({
     }, [handle, themeMode]);
 
     /**
-     * React realm path: drive the in-iframe runtime via createReactRuntimeHandle.
-     * The iframe boots with `window.__sc.mount` published by its bootstrap
-     * module (see buildReactFrameSrcdoc); this bridges parent-side code/theme
-     * changes into that surface and forwards runtime errors. Skipped unless the
-     * realm flag + reactIframeLoad opt us in, so the legacy createPortal path
-     * stays the sole driver otherwise (no double-mount).
-     *
-     * Both diagnostic channels land in the shared `runtimeErrorStore`, which is
-     * what the RuntimeErrorCard, the StatesPanel dot, `attachErrorBridge` →
-     * `stateRenderStatus` → `_status.md` and `statecraft project errors` all
-     * read. Until this was wired the realm path only ever wrote to the console,
-     * so a state that threw at render was a silent blank frame while every
-     * other surface reported it healthy.
+     * React realm path: drives `window.__sc.mount` via `createReactRuntimeHandle`
+     * when `useReactRealm` is active (skipped otherwise so legacy `createPortal`
+     * remains the sole driver). Routes render errors and status into
+     * `runtimeErrorStore` for the error card, StatesPanel dot, and `_status.md`.
      */
     const reactRuntimeRef = useRef<ReactRuntimeHandle | null>(null);
     useEffect(() => {
@@ -312,9 +284,8 @@ export const IframeStateFrame: React.FC<Props> = ({
         };
         const forward = (e: KeyboardEvent) => {
             if (isEditable(iframeDoc.activeElement)) return;
-            // Cancel WebKit's "Backspace navigates back" default (issue #221):
-            // inside the desktop WKWebView a Backspace here pops the top-level
-            // history, silently discarding editor state. No-op in browsers.
+            // Cancel WebKit's "Backspace navigates back" default in WKWebView
+            // so Backspace cannot pop top-level history and discard editor state.
             if (e.key === 'Backspace') e.preventDefault();
             window.dispatchEvent(new KeyboardEvent('keydown', {
                 key: e.key,
@@ -374,15 +345,8 @@ export const IframeStateFrame: React.FC<Props> = ({
     }, [handle]);
 
     /**
-     * Vue path: drive the in-iframe runtime via createVueRuntimeHandle. The
-     * iframe boots with `window.__sc.mount` published by its bootstrap
-     * module; this effect bridges parent-side code/scope changes into that
-     * surface and forwards runtime errors to the existing
-     * `stateRenderStatus` channel via the same shape react-live errors use.
-     *
-     * Skipped entirely when framework === 'react' so the React render path
-     * (LiveProvider + createPortal below) stays the sole driver and there's
-     * zero risk of double-mount.
+     * Vue path: drives `window.__sc.mount` via `createVueRuntimeHandle` and forwards
+     * errors to `runtimeErrorStore`. Skipped for React so `LiveProvider` stays the sole driver.
      */
     const vueRuntimeRef = useRef<VueRuntimeHandle | null>(null);
 
@@ -424,11 +388,6 @@ export const IframeStateFrame: React.FC<Props> = ({
         runtime.setSource(safeCodeToRender, adapter.scope ?? EMPTY_SCOPE);
     }, [framework, handle, safeCodeToRender, adapter.scope, stateId]);
 
-    // Selection / hover outline CSS for Vue. Mirrors the <style> block inside
-    // the React `liveContent` tree below — but Vue early-returns the bare
-    // <iframe>, so there is no parent React tree painting into the iframe doc.
-    // Imperatively manage a single <style data-sc="vue-selection"> element in
-    // the iframe head and rewrite its content as selection state changes.
     useEffect(() => {
         // Imperative selection/hover outline for the in-iframe runtimes (Vue
         // and the React realm path), which have no parent React tree painting

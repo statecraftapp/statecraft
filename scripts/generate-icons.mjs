@@ -22,7 +22,7 @@ const TAURI_ICON_DIR = path.join(REPO_ROOT, "daemon", "tray", "src-tauri", "icon
 const TRAY_DIR = path.join(TAURI_ICON_DIR, "tray");
 const BUILD_DIR = path.join(LOGO_DIR, ".build");
 
-// Brand tokens (keep in sync with src/marketing/landing.css)
+// Brand palette tokens
 const MONO_DARK = "#121316";
 const MONO_LIGHT = "#efe9dc";
 const TEMPLATE_BLACK = "#000000";

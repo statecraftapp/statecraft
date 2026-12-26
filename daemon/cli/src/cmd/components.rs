@@ -181,21 +181,11 @@ pub(crate) fn revert_target(
     Ok(pending_edit_for(edits, component, declared).map(|e| e.component_name.clone()))
 }
 
-/// The components a design system declares, read out of its YAML, by name.
+/// Components declared under `components:` in the design system YAML, keyed by `tagName`.
 ///
-/// Reads `components:` only, deliberately not the bundle's export list. A
-/// component the design system does not declare is not in the canvas palette
-/// either, so offering to edit it would produce a project whose frames can
-/// never render.
-///
-/// `components:` is a sequence of maps rather than a mapping keyed by name.
-/// See `ComponentZ` and `components: z.array(ComponentZ)` in
-/// `src/adapters/yamlSchema.ts`, the schema's only definition. The name is each
-/// entry's `tagName`, because that is what the design system page's Edit
-/// action uses (`componentTarget` in
-/// `src/components/componentEditing/componentTarget.ts`) and therefore what is
-/// stored as `componentContext.componentName`. The server finds an open
-/// component project by that name, so the CLI must use the same one.
+/// Uses `components:` (not bundle exports) because undeclared components are not
+/// in the canvas palette, and `tagName` to match `componentContext.componentName`
+/// on the server (`src/adapters/yamlSchema.ts`, `componentTarget.ts`).
 pub(crate) fn declared_components(yaml: &str) -> Vec<DeclaredComponent> {
     let Ok(doc) = serde_yaml::from_str::<serde_yaml::Value>(yaml) else {
         return Vec::new();
@@ -258,13 +248,8 @@ pub(crate) fn resolve_declared_component<'a>(
     }
 }
 
-/// Where this machine keeps the design system's checkout.
-///
-/// Two registries, because a design system arrives one of two ways: `kind:
-/// live` registers a repo root for continuous publishing, and a folder import
-/// (#223) records a binding for serving over the relay. Either is a real
-/// checkout, and neither is on the server, which is why `--repo` exists as a
-/// third option.
+/// Resolve the local checkout path for `ds` from `--repo`, the live-source
+/// registry, or the folder-source registry.
 pub(crate) fn resolve_local_checkout(ds: &DesignSystemRow, explicit: Option<PathBuf>) -> Result<PathBuf> {
     if let Some(path) = explicit {
         if !path.is_dir() {
@@ -287,20 +272,12 @@ pub(crate) fn resolve_local_checkout(ds: &DesignSystemRow, explicit: Option<Path
     )
 }
 
-/// Find the component's source file inside the design system's own tree.
+/// Locate and validate a component's source file inside the design system tree.
 ///
-/// Scoped to the tree the manifest's `entry` points at rather than the whole
-/// repo. That is the same boundary the write guard uses, so what the CLI will
-/// read and what a handoff will write cannot disagree.
-///
-/// Returns an error rather than guessing when there are several candidates. The
-/// path is persisted as the handoff's write scope, so a wrong pick does not
-/// fail now; it fails much later by rewriting the wrong file. `--source` is the
-/// escape hatch, per "ask, don't detect".
-///
-/// Either way, the file's real path must be in the repository and outside
-/// every `node_modules` folder ([`check_component_source`]). The returned
-/// path is that real path, relative to the repository.
+/// Scoped to the manifest's `entry` tree (matching the handoff write guard) and
+/// validated via [`check_component_source`] to ensure the canonical path stays
+/// inside the repo and outside `node_modules`. Errors on ambiguity; pass `--source`
+/// to disambiguate.
 ///
 /// [`check_component_source`]: statecraft_sync_core::component_source::check_component_source
 pub(crate) fn locate_component_source(
@@ -559,11 +536,8 @@ pub(crate) async fn cmd_component_edit(
         println!("The pending edit for '{component}' now uses {source_path} as its source file.");
     }
 
-    // Seed the folder directly, exactly as `project create` does and for the
-    // same reason: the daemon's reconcile is the only other path and it lagged
-    // 3-15 minutes in trial runs, which is unusable for a verb whose entire
-    // output is a folder you're about to work in. The daemon adopts what it
-    // finds; nothing here writes content it owns.
+    // Seed the project folder immediately rather than waiting for the daemon's
+    // periodic reconcile; the daemon adopts the linked folder on its next tick.
     if let Some(sync_root) = sync_root {
         let linked = link_new_project(
             &client,

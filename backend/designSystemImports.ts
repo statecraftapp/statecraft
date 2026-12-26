@@ -367,22 +367,9 @@ async function validateStagedBundleBlobs(
   };
 }
 
-// -----------------------------------------------------------------------------
-// Design-System Import — agent-loop flow that mirrors journeyImports.ts.
-//
-// The agent reads a GitHub repo, figures out the configuration that
-// `statecraft live register` would normally prompt for (framework / entry / install /
-// tailwind / cssEngine / resolveConditions / frame), curates `scope:` +
-// `components:`, then publishes a working DS to the workspace. Server worker
-// only — local-repo imports stay on the CLI path.
-//
-// Scope reuse: these mutations require `journey:run`, the existing
-// service-token scope, rather than introducing a parallel `dsImport:run`. The
-// same worker process polls both run types, and the scope is a label rather than
-// a trust boundary. If the worker is ever forked, splitting the scope is a clean
-// refactor: add a new literal in `backend/serviceTokens.ts`, gate these mutations
-// on it, and re-mint.
-// -----------------------------------------------------------------------------
+// Design-system import agent runs (mirrors `journeyImports.ts`). Server worker
+// only; local-repo imports use the CLI. Reuses the `journey:run` service-token
+// scope since the same worker process polls both run types.
 
 // -----------------------------------------------------------------------------
 // User-facing: create / cancel / refine / queue intervention
@@ -395,13 +382,11 @@ export const create = mutation({
     // Give this or `repoSource`.
     repoUrl: v.optional(v.object({ url: v.string(), branch: v.optional(v.string()) })),
     repoSource: v.optional(v.object({
-      // - 'github' → shallow-cloned on the Fly worker.
-      // - 'folder' → issue #223: the user's daemon serves files over the relay,
-      //   the worker materializes them into a temp tree; no GitHub grant. Only a
-      //   display `label` is kept, and the local path never reaches us.
-      // - 'git'    → issue #207: any HTTPS host, reached with a stored
-      //   credential (gitConnections). Carries `host`/`repoPath` instead of
-      //   `repo`, because a GitLab path may be nested.
+      // - 'github' → shallow-cloned on the worker.
+      // - 'folder' → daemon serves files over the folder relay; only a display
+      //   `label` is stored (the local path never reaches the backend).
+      // - 'git'    → any HTTPS host using a stored `gitConnections` credential;
+      //   carries `host`/`repoPath` to support nested GitLab groups.
       kind: v.union(v.literal('github'), v.literal('git'), v.literal('folder')),
       repo: v.optional(v.string()),
       ref: v.optional(v.string()),
@@ -426,14 +411,9 @@ export const create = mutation({
     }
     const args = { ...rest, repoSource };
 
-    // Repo-source shape validation. Folder runs (issue #223) carry no repo and
-    // no GitHub install: the user's daemon serves files over the relay, and the
-    // real path stays on their machine (only an optional display `label`). The
-    // union has no `path` field, so a client bug can't send one (Backend rejects
-    // undeclared keys). github runs validate owner/name shape only and do not
-    // require a GitHub App install (public repos clone anonymously in the
-    // worker; a private repo with no install fails later with a friendly
-    // message; see repoIngest/github.ts classifyCloneError).
+    // Repo-source validation: folder runs carry no repo/path; github runs
+    // validate `owner/name` shape without requiring an App install (public repos
+    // clone anonymously); git runs require a stored credential.
     if (args.repoSource.kind === 'folder') {
       if (args.repoSource.repo) {
         throwAppError('VALIDATION', {
@@ -442,9 +422,7 @@ export const create = mutation({
         });
       }
     } else if (args.repoSource.kind === 'git') {
-      // Issue #207: any HTTPS host with a stored credential. See the identical
-      // arm in `journeyImports.create` for why the credential is required here
-      // while a GitHub install isn't.
+      // Any HTTPS host with a stored credential (see `journeyImports.create`).
       const checked = await assertGitRepoSource(ctx, member.userId, args.repoSource, 'design-system-import');
       // An address carries no connection; record the one that will be used.
       // The checked path too, so a path typed as `group/name.git` is
@@ -692,29 +670,11 @@ export const _expireFolderDispatch = internalMutation({
 
 export const appendQueuedPrompt = makeRunAppendQueuedPrompt(KIND);
 
-// Phase 4: the "user confirms publish" event. The worker's finalize step now
-// only stages the manifest on the row (status → `idle`) and waits. The user
-// reviews the proposed config + components and clicks "Publish to workspace"
-// to actually mint the designSystems row.
-//
-// Validation is not re-run server-side: the worker's Phase 2.5 validator
-// already ran against the cached manifest before it landed on the row, and
-// adding a third copy of the schema (after worker + src/adapters) is more
-// surface than the defense-in-depth is worth. If the cached manifest is
-// somehow stale or hand-edited, the editor's load-time validator will surface
-// the issue at first canvas mount.
-//
-// When the user clicks "Publish to workspace", this mutation flips the run to
-// `publishing` and the worker picks it up via the `publish` claim in
-// `workerClaims.ts`. The worker then runs a real `statecraft publish`
-// (install, build, upload, and attach the bundle via
-// `publishLiveManifestViaToken`); the DS row only exists once
-// the bundle has uploaded successfully. An earlier version of this mutation
-// created the `designSystems` row inline with just the YAML field set and no
-// bundle, which left every imported DS rendering `ReferenceError:
-// <ComponentName> is not defined` on the canvas because the resolver
-// couldn't find a bundle URL to load; the worker-side real publish closes
-// the loop.
+// User-confirmed publish: flips the staged run to `publishing` so the worker
+// claims it (`workerClaims.ts`) and runs `statecraft publish` (install, build,
+// upload, and attach the bundle via `publishLiveManifestViaToken`). Validation
+// is not re-run server-side; the worker already validated the staged manifest
+// and the editor validates on canvas mount.
 export const publishToWorkspace = mutation({
   args: { runId: runIdArg },
   handler: async (ctx, { runId }) => {
@@ -958,11 +918,8 @@ export const prepareImportDesignSystemRow = mutation({
       framework: dsFramework,
       createdBy: row.userId,
       updatedAt: now,
-      // Persist repo identity onto the row (issue #164, decision 8). This is
-      // the one moment it's known for free — the import run carries it. Both
-      // component-editing halves need it later: the handoff opens a PR against
-      // this repo, and the preview build clones it. `kind: 'folder'` rows carry
-      // no recoverable path by design, so those degrade to a non-PR destination.
+      // Persist repo identity onto the row for component-editing previews and
+      // PR handoff (`kind: 'folder'` carries no recoverable path).
       repoSource: row.repoSource,
       // CI-managed marker so the editor's YAML editor flips read-only
       // (the authoritative source is `statecraft.yaml` in the repo,
@@ -1215,27 +1172,11 @@ export const getById = makeRunGetById(KIND);
 export const listForWorkspace = makeRunListForWorkspace(KIND);
 
 /**
- * The import first use should drop you back into, if any.
- *
- * First use keeps its step in the query string (`?run=<id>`), which survives a
- * reload but not a fresh launch of the app: reopening lands on `/`, and the
- * gate sends you to a bare `/start`. Without this you would be asked to import
- * your components while your import was still running.
- *
- * "Resumable" is narrower than "not finished". A run that failed, was cancelled,
- * or whose render check vetoed the bundle must not be resumed onto: first use's
- * Building screen offers no way back to the sources, so a dead run would trap
- * you on a screen whose only exit is the full run page. The notification and the
- * email cover those outcomes. A published run (`done`) cannot reach here,
- * because the workspace then has a design system and the gate never fires.
- *
- * Scoped to the caller's own runs: a teammate's import is not what this person
- * just started, and resuming onto it would be confusing.
- *
- * Degrades to `null` for a non-member rather than throwing. This is a
- * reactively-subscribed query, and a mid-session membership change would
- * otherwise blank the app through the root error boundary (see
- * `membershipRole`).
+ * Returns the caller's active or awaiting-review DS import run so onboarding
+ * resumes it across fresh app launches. Excludes failed/cancelled/vetoed/done
+ * runs (so first-use never traps on a dead run), PR-review DS builds, and other
+ * members' runs. Returns `null` for non-members rather than throwing since this
+ * is a reactive query.
  */
 export const resumableForFirstUse = query({
   args: { workspaceId: v.id('workspaces') },
@@ -1430,8 +1371,7 @@ export const setProposedComponents = mutation({
   },
 });
 
-// Worker appends one build-attempt entry. In Phase 1 the worker stubs this
-// (synthesises an `ok: true` row); Phase 3 wires the real bundler.
+// Worker appends one build-attempt entry for a design-system import run.
 export const recordBuildAttempt = mutation({
   args: {
     serviceToken: v.string(),
@@ -1505,21 +1445,6 @@ export const recordComponentRenderStatus = mutation({
   },
 });
 
-// Phase 4: worker calls this when the agent's `finalize` tool fires. Stages
-// the rendered + validated manifest on the run row and lands the run in
-// `idle` so the user can review the proposed config + components before
-// confirming the publish via `publishToWorkspace`.
-//
-// The worker decides "the agent is done iterating"; the user decides "yes,
-// actually commit this as a DS in my workspace." That gate matters because
-// the agent is currently the only judge of correctness. Without a user
-// review step, the user only finds out the DS is wrong after it's already
-// in their workspace gallery.
-//
-// Idempotent: if the worker re-claims after a refinement and the agent
-// finalize fires again, this overwrites the previous staged manifest with
-// the new one. `findDesignSystemId` is left untouched so a later publish
-// still creates exactly one DS row.
 // Worker calls this right before `markReadyForPublish` to mint presigned upload
 // URLs for the clean publish-ready bundle from the last green `try_build`.
 // Reuses the same bundle byte limits and max asset count as `designSystems.ts`.
@@ -1559,6 +1484,9 @@ export const generateStagedBundleUploadUrls = mutation({
   },
 });
 
+// Stages the agent's finalized manifest (and optional pre-built bundle) on the
+// run row and lands it in `idle` for user confirmation via `publishToWorkspace`.
+// Idempotent across refinements (`finalDesignSystemId` stays untouched).
 export const markReadyForPublish = mutation({
   args: {
     serviceToken: v.string(),
@@ -1566,7 +1494,7 @@ export const markReadyForPublish = mutation({
     // Generated YAML + manifest the agent assembled. Surfaced to the UI's
     // "Download config files" CTA and consumed by `publishToWorkspace` when
     // the user confirms. Server doesn't re-render or re-validate — the
-    // worker's Phase 2.5 validator already gated this manifest.
+    // worker validator already gated this manifest.
     generatedManifest: v.object({
       statecraftYaml: v.string(),
       dsYaml: v.string(),
@@ -1648,7 +1576,7 @@ export const getRepoCredentialForRun = action({
       serviceToken,
       runId,
     });
-    // Read-only (issue #210 Finding 4): DS-import only clones.
+    // Read-only: DS-import only clones.
     return resolveRepoCredential(ctx, resolved.userId, resolved.repoRef, {
       permissions: { contents: 'read', metadata: 'read' },
       scopeToRepo: false,
@@ -1686,14 +1614,8 @@ export const _devGetStatus = internalQuery({
   },
 });
 
-// Admin escape hatch for runs stuck in non-terminal states because the
-// worker that was processing them died (OOM, kernel kill, etc.) before
-// reaching a terminal write. Force-flips the row to `failed`. Run via:
-//   npx backend run --prod designSystemImports:_devForceFailRun \
-//     '{"runId":"<id>","reason":"worker OOMed during smoke"}'
-// Internal-only — no public-facing equivalent because a stuck row is
-// always either a worker bug or a deployment-incident artifact, not a
-// normal user-recoverable state.
+// Internal escape hatch for runs stuck in non-terminal states after a worker
+// crash. Force-flips the row to `failed`; not callable from browser clients.
 export const _devForceFailRun = internalMutation({
   args: {
     runId: runIdArg,

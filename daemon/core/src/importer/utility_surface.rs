@@ -1,78 +1,16 @@
-//! The canonical Tailwind utility surface for Statecraft states.
+//! Canonical Tailwind / UnoCSS utility safelist for Statecraft states.
 //!
-//! # Why this exists
-//!
-//! Tailwind is JIT: it emits CSS only for classes it finds by scanning the
-//! source globs it is given, and those globs cover the design system's own repo
-//! and nothing else. A Statecraft state's JSX lives in Backend rather than on the
-//! DS's disk, so Tailwind never sees it. Any utility the DS's own components do
-//! not happen to use gets no CSS emitted at all, and the class silently does
-//! nothing on the canvas.
-//!
-//! Measured on a real shadcn-flavoured DS before this fix: 40 of the 96
-//! utilities used across one workspace's states were missing from the built
-//! bundle, across 311 class-token instances. Those included `px-8` (page
-//! padding), `text-foreground` (base text colour), `h-14` (header height) and
-//! every `grid-cols-*` (so grids rendered as plain blocks).
-//!
-//! The fix is a safelist: tell Tailwind up front about the utilities a
-//! designer might plausibly use, independent of what the repo scan finds.
-//!
-//! # Why a safelist rather than scanning the sync folder
-//!
-//! The daemon does have the states on disk in the sync folder, so pointing
-//! `@source` there would work locally. It would not work in CI
-//! (`statecraft publish`), which has no sync folder, so the design would render
-//! correctly on the author's machine and break in the PR-review runner. A
-//! safelist behaves identically in both paths.
-//!
-//! # Single source of truth
+//! Tailwind and UnoCSS are JIT and only scan the design system repo, never
+//! Statecraft state JSX (which lives in Backend). Scanning the local sync
+//! folder would break parity with CI (`statecraft publish`), which has no sync
+//! folder, so the importer safelists the canonical utility surface up front.
 //!
 //! [`SURFACE_JSON`] is `include_str!`-ed from `src/utils/tailwind/utilitySurface.json`,
-//! which the editor's Properties inspector also reads as its candidate list when
-//! probing the canvas for resolved values. One file feeds both, so the inspector
-//! cannot offer a utility the build did not emit. That property holds by
-//! construction, so no drift check is needed.
+//! shared with the editor's Properties inspector so the inspector only offers
+//! utilities the build emits. The built-in `defaultPalette*` block is kept as
+//! fallback for design systems without semantic theme tokens.
 //!
-//! # What it costs
-//!
-//! Measured against a real design system (Tailwind v4.3.3, 31 theme
-//! colours harvested), building the real entry with and without the safelist:
-//!
-//! | | rules | raw | gzip |
-//! |---|---|---|---|
-//! | without | 1 750 | 218 KB | 29.8 KB |
-//! | with | 4 983 | 436 KB | 54.7 KB |
-//!
-//! So roughly +25 KB gzipped, and utility coverage of that workspace's states
-//! goes from 58/96 to 96/96. No rule is lost or altered; the output is strictly
-//! additive, verified by diffing selector-to-declaration maps between the two
-//! builds, where `:root` gains theme variables and drops none.
-//!
-//! Of that, the built-in colour palette (`defaultPalette*`, ~726 classes)
-//! accounts for ~7.8 KB gzipped and is not used by any state in any workspace
-//! today, since they all reach for semantic theme tokens instead. It is kept as
-//! insurance for a design system with no semantic palette of its own, where
-//! `bg-blue-500` is the natural thing to write. If bundle size becomes the
-//! binding constraint, that is the first block to reconsider.
-//!
-//! # What it costs on UnoCSS
-//!
-//! The same surface feeds UnoCSS since issue #267, where a state's utilities
-//! were as dead as they had been on Tailwind before this module existed.
-//! Measured on a minimal UnoCSS design system (one component using two
-//! utilities, `presetWind3` + `presetIcons`), building the same manifest with
-//! the CLI before and after:
-//!
-//! | | raw | gzip | `px-8` | `i-mdi:server` |
-//! |---|---|---|---|---|
-//! | without | 2 174 B | 426 B | absent | absent |
-//! | with | 141 869 B | 21 788 B | present | present |
-//!
-//! ~21 KB gzipped, the same order as the Tailwind figure above. Without it a
-//! state's utilities emit no CSS at all.
-//!
-//! Re-measure after editing the surface with:
+//! Dump the expanded surface with:
 //! `cargo run -p statecraft-sync-core --example dump_utility_surface -- <globals.css>`
 
 use serde::Deserialize;
@@ -223,19 +161,10 @@ pub fn v3_safelist_entries(theme_colors: &[String]) -> String {
 
 /// The same surface as a UnoCSS `safelist` array body (no brackets).
 ///
-/// UnoCSS is JIT for the same reason Tailwind is, and its default preset
-/// speaks a near-Tailwind vocabulary, so a state's `px-8` was as dead on an
-/// UnoCSS design system as it was on a Tailwind one before this module
-/// existed. The surface is shared verbatim rather than forked: an entry that
-/// UnoCSS has no rule for simply produces nothing, which costs one unused
-/// safelist line and never fails a build.
-///
-/// `extra` carries the classes only the manifest knows about: the author's
-/// `unocss.build.safelist:` plus icon tokens harvested from `components[].snippet`.
-/// Icon utilities cannot come from the surface: `presetIcons` resolves
-/// `i-mdi:server` against an installed `@iconify-json/<collection>`, so the set
-/// is unbounded and collection-dependent, and only the design system's author
-/// knows which ones their palette offers.
+/// Shares the Tailwind surface verbatim: unmatched entries emit nothing and
+/// never fail a build. `extra` carries manifest-specific classes
+/// (`unocss.build.safelist` and icon tokens from `components[].snippet`), since
+/// `presetIcons` icon sets are collection-dependent and unbounded.
 pub fn unocss_safelist_entries(theme_colors: &[String], extra: &[String]) -> String {
     let mut classes: BTreeSet<String> = expanded_classes(theme_colors).into_iter().collect();
     classes.extend(extra.iter().cloned());

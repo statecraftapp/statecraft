@@ -1,22 +1,12 @@
-//! Single-stream folder watcher for the whole sync root (#189).
+//! Single-stream recursive folder watcher for the sync root.
 //!
-//! Earlier this was one watcher per project — one `RecommendedWatcher`, which
-//! on macOS is one `FSEventStream` plus one dedicated `CFRunLoop` thread. With
-//! dozens of projects that meant dozens of kernel event streams in one process,
-//! and macOS starves per-stream event delivery at that count — the watcher went
-//! silently deaf under load and recreating an individual stream couldn't fix
-//! aggregate pressure. Scale-grade sync apps (Dropbox, Spotlight) instead watch
-//! one recursive stream over the whole folder and route internally; FSEvents is
-//! designed for exactly that (the practical ceiling is ~4096 *paths*, not
-//! files). Since every project lives under one sync root, one recursive
-//! [`RootWatcher`] now covers them all and routes each event to the engine
-//! whose `project_folder` is the longest matching prefix.
+//! Uses one recursive `RecommendedWatcher` (`FSEventStream` on macOS) over the
+//! sync root instead of one watcher per project, avoiding macOS per-stream
+//! starvation under many projects. Events are routed to the engine whose
+//! `project_folder` is the longest matching prefix.
 //!
-//! Still paired with a canary-based liveness loop as a backstop: it touches a
-//! dotfile at the root and, if the watcher fails to deliver the event, forces a
-//! rescan of every routed engine (the correctness net) and rebuilds the
-//! debouncer in place. With a single stream this should rarely fire. The sync
-//! engine's periodic disk rescan remains the ultimate correctness backstop.
+//! Paired with a periodic canary-file liveness loop that rescans all routed
+//! engines and rebuilds the debouncer if the OS stream stalls.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -35,33 +25,21 @@ use crate::sync_engine::SyncEngine;
 
 type SharedDebouncer = Arc<Mutex<Debouncer<RecommendedWatcher, FileIdMap>>>;
 
-/// Live map from a project's sync folder to its engine, shared between the tray
-/// (which inserts/removes entries as projects are added/removed) and the
-/// [`RootWatcher`] callback (which reads it to route events). A `std::Mutex`
-/// because the watcher callback is synchronous; locks are held only briefly.
+/// Live map from a project's sync folder to its engine, shared between the
+/// supervisor and the synchronous [`RootWatcher`] callback.
 pub type EngineRoutes = Arc<Mutex<HashMap<PathBuf, Arc<SyncEngine>>>>;
 
 /// How often the liveness loop probes the watcher with a canary write.
-///
-/// Public so supervisors derive their staleness grace from it rather than
-/// hardcoding a number that silently stops matching if this changes.
+/// Public so supervisors derive their staleness grace from it.
 pub const CANARY_INTERVAL: Duration = Duration::from_secs(30);
 /// How long to wait for the canary's filesystem event before declaring the
-/// watcher deaf and rebuilding it.
+/// watcher stalled and rebuilding it.
 const CANARY_TIMEOUT: Duration = Duration::from_secs(3);
-/// Dotfile the liveness loop touches to prove the watcher still delivers
-/// events. A dotfile so `handle_path` ignores it for sync and
-/// `write_ydoc_to_folder` never scans it — it exists purely to generate an
-/// event the watcher callback can observe.
+/// Dotfile touched by the liveness loop to generate an observable event
+/// (ignored by sync and `write_ydoc_to_folder`).
 const CANARY_FILE: &str = ".statecraft-watch-canary";
 
-/// A point-in-time read of a [`RootWatcher`]'s health, cheap enough to take on
-/// every supervisor tick (four relaxed atomic loads and a clone).
-///
-/// Exists because the tray used to have no way to ask this question at all: it
-/// started a watcher `if root_watcher.is_none()` and never looked again, so a
-/// watcher that was alive but deaf, dead, or pointed at a stale sync root was
-/// never replaced — and the menu bar still read "Synced".
+/// Snapshot of a [`RootWatcher`]'s health (four relaxed atomic loads + root clone).
 #[derive(Debug, Clone)]
 pub struct WatcherHealth {
     /// False once the liveness task has ended. The loop is infinite, so the
@@ -213,22 +191,11 @@ fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
-/// Run `f`, containing any panic. Returns whether a panic was caught.
+/// Run `f`, containing any panic so a bad file cannot kill the debouncer OS thread.
 ///
-/// The watcher callback runs on the debouncer library's own OS thread, and a
-/// panic there unwinds out of the thread and kills it silently. The `Debouncer`
-/// handle stays alive, so nothing upstream can tell that events have stopped
-/// being delivered. Containing panics per unit of work turns "sync is dead until
-/// relaunch" into "one file failed, was logged, and was repaired".
-///
-/// `AssertUnwindSafe` is a deliberate judgement: everything shared across this
-/// boundary is behind a `Mutex`, and `locks::lock_recover` makes a poisoned one
-/// usable again, so the trade is possibly observing a torn value (repaired by a
-/// rescan) against sync stopping permanently.
-///
-/// `panic_log`'s hook has already logged the payload, location and backtrace by
-/// the time this returns; the message here supplies the context the hook cannot
-/// know.
+/// Shared state across this boundary uses `Mutex` + `locks::lock_recover`, trading
+/// a possible torn value (repaired by rescan) against permanently dead sync.
+/// `panic_log` has already logged the panic payload and backtrace.
 fn guard_panic(panics: &AtomicU64, what: &str, f: impl FnOnce()) -> bool {
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
         Ok(()) => false,
@@ -240,11 +207,8 @@ fn guard_panic(panics: &AtomicU64, what: &str, f: impl FnOnce()) -> bool {
     }
 }
 
-/// Build a debouncer wired to the routing map. The callback bumps
-/// `last_event_at` on every delivery — before any filtering — so the liveness
-/// loop can tell the watcher thread is still alive even when the only events
-/// are ignored dotfiles (the canary). Shared by initial start and stall-recovery
-/// recreation.
+/// Build a debouncer wired to the routing map. Bumps `last_event_at` before
+/// filtering so canary dotfile deliveries refresh liveness.
 fn build_debouncer(
     routes: EngineRoutes,
     last_event_at: Arc<AtomicU64>,
@@ -254,7 +218,7 @@ fn build_debouncer(
         Duration::from_millis(150),
         None,
         move |res: Result<Vec<DebouncedEvent>, Vec<notify::Error>>| {
-            // Any delivery — even an error batch or an ignored dotfile — proves
+            // Any delivery — even an error batch or ignored dotfile — proves
             // the watcher is still alive. Record it before inspecting payload.
             last_event_at.store(now_ms(), Ordering::Relaxed);
             let events = match res {
@@ -267,14 +231,12 @@ fn build_debouncer(
                 }
             };
             for ev in &events {
-                // FSEvents told us it dropped events (kernel/user buffer
-                // overflow, or a must-scan-subdirs flag). We can't know *which*
-                // changes were lost, so fall back to a full rescan of every
-                // routed engine — the single-stream belt's suspenders (#189).
+                // FSEvents dropped events (buffer overflow / must-scan-subdirs):
+                // rescan every routed engine.
                 if ev.need_rescan() {
                     warn!("[watcher] FSEvents signalled dropped events — rescanning all projects");
-                    // Snapshot the engines, then drop the lock before the disk
-                    // work so routing/reconcile aren't blocked during the rescan.
+                    // Snapshot the engines, then drop the lock before disk work
+                    // so routing/reconcile aren't blocked during the rescan.
                     let engines: Vec<Arc<SyncEngine>> =
                         lock_recover(&routes).values().cloned().collect();
                     for engine in engines {
@@ -286,21 +248,14 @@ fn build_debouncer(
                     continue;
                 }
                 for path in &ev.paths {
-                    // Resolve the owning project by longest-prefix match. Events
-                    // outside any project folder (DS folders, _archived/, the
-                    // sync-root canary, AGENTS.md) resolve to None and are
-                    // ignored.
+                    // Longest-prefix match; paths outside any project folder are ignored.
                     let engine = {
                         let map = lock_recover(&routes);
                         longest_prefix(map.keys(), path).and_then(|f| map.get(f).cloned())
                     };
                     let Some(engine) = engine else { continue };
-                    // Per *path*, not per batch: one poisonous file in project A
-                    // must not stop project B's events that arrived in the same
-                    // delivery. Before this, a panic anywhere under `handle_path`
-                    // killed the debouncer's thread outright — the `Debouncer`
-                    // struct stayed alive, so nothing noticed, and file sync was
-                    // dead for every project until the app was relaunched.
+                    // Guard per path so a panic on one file does not drop other projects'
+                    // events in the same batch or kill the debouncer thread.
                     let label = format!("{} (project {})", path.display(), engine.project_id);
                     let recovered = guard_panic(&panics, &label, || {
                         if let Err(err) = handle_path(&engine, path) {
@@ -308,10 +263,8 @@ fn build_debouncer(
                         }
                     });
                     if recovered {
-                        // yrs commits on `TransactionMut::drop`, so a panic partway
-                        // through `apply_text_diff` can leave a half-applied edit in
-                        // the doc. Disk is authoritative for source, so re-reading it
-                        // is the repair.
+                        // yrs commits on `TransactionMut::drop`, so a mid-diff panic can
+                        // leave a partial edit; rescanning disk repairs it.
                         guard_panic(&panics, "post-panic rescan", || engine.check_files());
                     }
                 }
@@ -322,9 +275,7 @@ fn build_debouncer(
 }
 
 /// The registered project folder that is the deepest ancestor of `path`, or
-/// `None` when `path` lies outside every project folder. Longest prefix wins, so
-/// a nested project would resolve to the inner one. Pure and unit-tested; the
-/// routing callback wraps it to fetch the engine.
+/// `None` when `path` lies outside every project folder.
 fn longest_prefix<'a, I>(folders: I, path: &Path) -> Option<&'a PathBuf>
 where
     I: Iterator<Item = &'a PathBuf>,
@@ -353,16 +304,11 @@ fn watch_folder(
         .with_context(|| format!("watching {}", folder.display()))
 }
 
-/// Periodically prove the watcher still delivers events; on a stall, force a
-/// rescan of every routed engine (correctness) and rebuild the debouncer in
-/// place (low-latency recovery).
+/// Periodically probe the watcher via a canary write; on stall, rescan all
+/// routed engines and rebuild the debouncer in place.
 ///
-/// Structured so the two `sleep`s stay at the top level and every fallible step
-/// happens inside [`recover_stalled`], which is contained by `catch_unwind`.
-/// This loop is the *only* in-process recovery mechanism, and it used to die
-/// permanently and silently from a poisoned-mutex `unwrap` — its `JoinHandle`
-/// is never awaited, so tokio swallowed the panic whole and the watcher was
-/// left with no supervision at all.
+/// Keeps `sleep`s at top level and runs fallible recovery inside `catch_unwind`
+/// so a panic cannot silently kill this unawaited supervisor task.
 async fn liveness_loop(
     routes: EngineRoutes,
     debouncer: SharedDebouncer,
@@ -377,12 +323,8 @@ async fn liveness_loop(
         let before = last_event_at.load(Ordering::Relaxed);
         // Touch the canary to generate a filesystem event.
         if let Err(err) = std::fs::write(&canary, now_ms().to_string().as_bytes()) {
-            // This used to be a bare `continue`, which ALSO skipped the stall
-            // check below — so a vanished or read-only sync root disabled the
-            // entire liveness net without a single log line. Record it instead:
-            // supervisors read `canary_failing` to tell "the folder is gone"
-            // (don't restart, tell the user) from "the watcher is deaf"
-            // (restart it).
+            // Record failure so supervisors distinguish a missing/read-only sync
+            // root from a stalled watcher (avoiding an infinite rebuild loop).
             let n = canary_failures.fetch_add(1, Ordering::Relaxed) + 1;
             warn!(
                 "[watcher] canary write to {} failed ({n} in a row): {err} — \
@@ -417,10 +359,7 @@ async fn liveness_loop(
 }
 
 /// Rescan every routed project, then rebuild the FSEvents stream.
-///
-/// Split out of [`liveness_loop`] so the whole fallible body sits behind one
-/// `catch_unwind`, and so it holds no `await` points, since the debouncer swap
-/// must not straddle one.
+/// Synchronous so it runs behind one `catch_unwind` without holding locks across `.await`.
 fn recover_stalled(
     routes: &EngineRoutes,
     debouncer: &SharedDebouncer,
@@ -428,10 +367,7 @@ fn recover_stalled(
     panics: &Arc<AtomicU64>,
     sync_root: &Path,
 ) {
-    // Correctness first: a deaf watcher means we may have missed edits and
-    // deletes for *every* project under the root. Rescan reads disk directly
-    // (no FSEvents), so it works even while the stream is deaf. Snapshot under
-    // the lock, then rescan without holding it.
+    // Snapshot engines under lock, then rescan disk directly without holding it.
     let engines: Vec<Arc<SyncEngine>> = lock_recover(routes).values().cloned().collect();
     for engine in engines {
         engine.check_files();
@@ -470,17 +406,8 @@ fn recover_stalled(
     }
 }
 
-/// Deliberately panic on a path whose filename contains
-/// `$STATECRAFT_PANIC_ON_WATCH`.
-///
-/// The real trigger for a watcher-thread panic is rare and unknown, so the
-/// containment in [`guard_panic`] can't be verified by waiting for one. An
-/// environment variable rather than a cargo feature because the thing that
-/// needs testing is the shipped `.app` — a feature-gated build isn't the
-/// binary the user runs. (`open` won't pass env; launch
-/// `Statecraft.app/Contents/MacOS/statecraft-tray` directly.)
-///
-/// Costs one `env::var_os` per event when unset.
+/// Fault-injection hook for testing [`guard_panic`] against a shipped binary:
+/// panics when `path`'s filename contains `$STATECRAFT_PANIC_ON_WATCH`.
 fn maybe_inject_panic(path: &Path) {
     let Some(needle) = std::env::var_os("STATECRAFT_PANIC_ON_WATCH") else {
         return;
@@ -554,9 +481,6 @@ mod tests {
         assert_eq!(needs_restart(Some(&health("/sync")), Path::new("/sync"), GRACE), None);
     }
 
-    /// The liveness loop is infinite, so a finished task means it panicked.
-    /// Nothing used to notice: the tray's only restart trigger was
-    /// `root_watcher.is_none()`, which never became true again.
     #[test]
     fn dead_liveness_task_forces_a_restart() {
         let mut h = health("/sync");
@@ -567,8 +491,6 @@ mod tests {
         );
     }
 
-    /// Today's incident: the CLI rewrote the sync folder, the tray kept
-    /// watching the old root for 94 minutes, and nothing could tell.
     #[test]
     fn stale_sync_root_forces_a_restart() {
         assert_eq!(

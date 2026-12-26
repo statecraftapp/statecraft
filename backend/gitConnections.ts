@@ -1,18 +1,9 @@
-// Credentials for non-GitHub git hosts (issue #207): gitlab.com, self-hosted
-// GitLab, Gitea, Bitbucket, any HTTPS remote.
-//
-// Deliberately modelled on `integrations.ts` rather than on `githubApp.ts`:
-// the same `lib/secretBox` crypto, the same never-persist-an-unverified-token
-// discipline, the same "only label/last4 reach the browser, plaintext travels
-// to the worker exclusively over the service-token channel" split. What differs
-// is cardinality: `integrationCredentials` is one row per (user, provider),
-// while a user can hold credentials for several git hosts at once, so this
-// gets its own table instead of widening that one's unique index.
-//
-// The GitHub App is not folded in here and shouldn't be. Nothing about it is
-// held at rest: tokens are minted on demand from a private key, live ~1h, and
-// are scoped per-repo per-permission. See `lib/gitCredential.ts`, which
-// dispatches between the two.
+// Credentials for non-GitHub git hosts (gitlab.com, self-hosted GitLab, Gitea,
+// Bitbucket, any HTTPS remote). Uses `lib/secretBox` encryption and never returns
+// plaintext to the browser (only to the worker over service-token channels).
+// Stored separately from `integrationCredentials` because a user can hold
+// credentials for multiple hosts/repos. GitHub App tokens are minted on demand
+// and dispatched via `lib/gitCredential.ts` instead.
 
 import { v } from '../server/runtime/values';
 import {
@@ -96,32 +87,12 @@ function requireRepoPath(raw: string, field: string): string {
   return parsed.path;
 }
 
-// -----------------------------------------------------------------------------
-// Verification, and the line it draws.
-//
-// The host tells us what it is; the token tells us what it can do. Those
-// used to be the same question: one 200 from `/api/v4/user` both proved the
-// token worked and proved the host was a GitLab. GitLab's fine-grained personal
-// access tokens (beta 18.10, GA 19.2) broke that, because `/user` needs
-// `read_user` on the User boundary and a properly-minimal token (one project,
-// `download_code`) doesn't have it. Inferring from that 403 that gitlab.com
-// isn't a GitLab stored the connection as `generic`, which silently withdrew
-// merge requests, issues and MR review while imports carried on working.
-//
-// The two questions are now answered separately:
-//
-//   What is the host: the user says, on the connect form.
-//     `probeGitlabIdentity` may confirm it and may upgrade 'generic' →
-//     'gitlab', but its failure is never fatal and it can never downgrade.
-//   Does the token work: one probe for every host, the git smart-HTTP ref
-//     discovery endpoint, authenticating exactly the way the clone will. It
-//     needs only `download_code`, which is the floor for any useful token here.
-//   What may the token do: `personal_access_tokens/self`, best-effort. See
-//     `introspectGitlabToken`.
-//
-// The worker sends all 3 requests, because they carry the token
-// (`lib/gitHostProbes.checkGitCredential`, queued by `gitHostRequests.ts`).
-// -----------------------------------------------------------------------------
+// Verification splits host identity, token validity, and permissions into three checks
+// (all executed on the worker via `lib/gitHostProbes.checkGitCredential`):
+// - Host type: chosen by the user; `probeGitlabIdentity` may upgrade `generic` → `gitlab`
+//   but never downgrades (fine-grained GitLab PATs with only `download_code` lack `/user`).
+// - Token validity: git smart-HTTP ref discovery using the same auth scheme as `git clone`.
+// - Permissions: best-effort `personal_access_tokens/self` introspection (`introspectGitlabToken`).
 
 interface VerifiedCredential {
   provider: GitProvider;
@@ -451,26 +422,11 @@ export const _decryptForConnection = internalQuery({
   },
 });
 
-// -----------------------------------------------------------------------------
-// GitLab OAuth (issue #207 Phase 2). A "Connect GitLab" button matching the
-// GitHub App's connect UX, plus project autocomplete.
-//
-// The scope problem, stated plainly: GitLab has no fine-grained OAuth
-// scopes. The narrowest grant that can open a merge request or post an MR note
-// is `api`, full read/write across everything the user can reach. There is no
-// GitLab equivalent of a GitHub App's per-repo, per-permission, 1-hour token.
-//
-// The grant is two-tier, and the user chooses which they're giving:
-//   read  → read_api + read_repository. Covers import, DS import, component
-//           import, preview builds, and every plan destination. The default.
-//   write → api. Only requested when the user explicitly wants merge requests,
-//           as a separate re-authorization.
-// `resolveRepoCredential` refuses a write against a 'read' connection, so the
-// narrower grant fails loudly at run start instead of as a mid-run 403.
-//
-// The GitLab is `GITLAB_URL` (`providerUrls.gitlabUrl`), gitlab.com by default,
-// so a team server can sign people in to a GitLab it hosts.
-// -----------------------------------------------------------------------------
+// GitLab OAuth (`GITLAB_URL`, defaulting to gitlab.com). Because GitLab has no
+// fine-grained OAuth scopes, grants are two-tier:
+//   read  → `read_api read_repository` (default; covers imports, previews, plans)
+//   write → `api` (explicit opt-in for merge requests / MR notes)
+// `resolveRepoCredential` rejects writes against `read` connections at run start.
 
 const GITLAB_READ_SCOPES = 'read_api read_repository';
 const GITLAB_WRITE_SCOPES = 'api';
@@ -543,17 +499,9 @@ export const startGitlabConnect = action({
 });
 
 /**
- * What GitLab actually granted, as a scope list.
- *
- * The token response carries `scope`, and in practice always does: Doorkeeper
- * includes it for every grant type. But GitLab's own documented example for the
- * authorization-code exchange omits the field, and the cost of trusting it
- * blindly is asymmetric: an absent `scope` reads as "no api scope", we store
- * `read`, and the user is then stuck in a loop where re-authorizing for write
- * keeps landing them back on a read connection with nothing explaining why.
- *
- * `/oauth/token/info` is documented to return the granted scopes as an array,
- * so ask it rather than infer from silence. One extra request, once, at connect.
+ * Return the scopes GitLab actually granted. Falls back to `/oauth/token/info`
+ * if the token response omits `scope`, avoiding silently downgrading a write
+ * grant to `read`.
  */
 async function resolveGrantedScopes(
   accessToken: string,
@@ -862,18 +810,9 @@ export const _completeGitlabConnect = internalAction({
 });
 
 /**
- * Project autocomplete for a connected GitLab account, on gitlab.com or a
- * GitLab the user's organisation hosts. With no `connectionId` it uses the
- * connection for `GITLAB_URL`.
- *
- * Feeds `src/components/github/RepoCombobox.tsx` unchanged. That component
- * takes no Backend queries and is already provider-neutral, so the only work was
- * shaping the response like `users.listInstallationRepos` does.
- *
- * Capped and paginated for the same reason the GitHub one is: an account with
- * thousands of projects would otherwise be a slow query returning a list nobody
- * scrolls. `membership=true` limits it to projects the user is actually on,
- * rather than every public project on the instance.
+ * Project autocomplete for a connected GitLab account (defaults to `GITLAB_URL`
+ * if `connectionId` is omitted). Response shape matches `users.listInstallationRepos`
+ * for `RepoCombobox`, capped and scoped to `membership=true`.
  */
 export const listGitlabProjects = action({
   args: { connectionId: v.optional(v.id('gitConnections')) },
@@ -908,21 +847,11 @@ export const listGitlabProjects = action({
 });
 
 
-// -----------------------------------------------------------------------------
-// GitHub personal access token.
-//
-// The GitHub App is the primary path for `repoSource.kind: 'github'`, but it
-// needs an App registered for this server (GITHUB_APP_*). A solo user on their
-// own machine has none, so they can paste a token instead. One per user, host
-// github.com, host-scoped. `lib/gitCredential.ts` uses it only when no App
-// installation covers the repo.
-//
-// Verified against `GET /user`, which answers for classic and fine-grained
-// tokens alike and gives the login for the label. What the token may do cannot
-// be read back for a fine-grained token, so it is stored as 'write' (unknown),
-// the same rule as an un-introspectable GitLab token: a token that lacks a
-// permission fails at the API with `forbidden_needs_write`.
-// -----------------------------------------------------------------------------
+// GitHub PAT fallback (one per user, host-scoped to github.com) for deployments
+// without a registered GitHub App; `lib/gitCredential.ts` uses it only when no App
+// installation covers the repo. Verified via `GET /user` and stored as `write`
+// (fine-grained PAT permissions cannot be introspected; under-scoped tokens fail
+// at the API with `forbidden_needs_write`).
 
 export const addGithubTokenConnection = action({
   args: { token: v.string() },

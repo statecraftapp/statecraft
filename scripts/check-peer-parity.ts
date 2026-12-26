@@ -1,20 +1,10 @@
 /**
- * Drift guard for the host peer set (issue #74).
- *
- * `src/adapters/host-peers.json` is the single source of truth shared directly
- * by both TypeScript (`src/adapters/hostPeers.ts`) and the Rust daemon
- * (`daemon/core/src/importer/bundler.rs` via `include_str!`).
- *
- * This script validates the shared JSON contract and its downstream consumers:
- *   - `daemon/core/src/importer/bundler.rs` includes `host-peers.json`.
- *   - `services/journey-worker/package.json` installs every `workerResolver: 'worker-node'`
- *     specifier as a runtime dependency so its render harness can `cjsRequire` them.
- *   - `LOCKED_PEER_SPECIFIERS` in `yamlSchema.ts` matches the locked subset.
- *   - `EXTERNALS_WITHOUT_DEFAULT_EXPORT` and `peerExports.json` match the actual
- *     `/vendor/` and `/canvas-shims/` files.
- *   - `buildFrameImportmapEntries` and `applyOwnPeers` enforce the lock rules.
- *
- * Run `npm run check-peer-parity`. CI gates on the exit code.
+ * Drift guard for `src/adapters/host-peers.json` (shared by TS `hostPeers.ts`
+ * and Rust `daemon/core/src/importer/bundler.rs` via `include_str!`).
+ * Validates Rust inclusion, worker runtime deps, locked peer sets,
+ * `EXTERNALS_WITHOUT_DEFAULT_EXPORT` / `peerExports.json` parity against
+ * `/vendor/` and `/canvas-shims/`, and importmap override lock rules.
+ * Run via `npm run check-peer-parity`.
  */
 
 import fs from 'node:fs';
@@ -61,18 +51,9 @@ function diffSets(label: string, expected: string[], actual: string[]): void {
 }
 
 // ---------------------------------------------------------------------------
-// Check 1: shared `host-peers.json` contract and externals partitioning.
-//
-// Since issue #280 `externalSpec` answers two questions with two answers:
-//
-//   1a. Both TS (`hostPeers.ts`) and Rust (`bundler.rs`) read from the same
-//       `src/adapters/host-peers.json`, and `liveBaselineExternals` ∪
-//       `droppedLiveExternals` is a disjoint partition of `externalSpec`.
-//   1b. The editor's `computeBaseExternals` (`kind: npm`) still covers the
-//       FULL set, so shrinking the live list cannot shrink the npm one by
-//       accident.
-//   1c. Every entry the daemon externalises really does resolve to a locked
-//       key.
+// Check 1: shared `host-peers.json` contract — Rust inclusion, disjoint
+// liveBaselineExternals/droppedLiveExternals partition, full npm externals,
+// and locked-key coverage for all daemon externals.
 
 const bundlerRs = fs.readFileSync(
   path.join(repoRoot, 'daemon/core/src/importer/bundler.rs'),
@@ -130,9 +111,7 @@ for (const framework of ['react', 'vue'] as const) {
 }
 
 // ---------------------------------------------------------------------------
-// Check 2: LOCKED_PEER_SPECIFIERS matches the `locked: true` subset. Both
-// derive from HOST_PEERS today (since PR 2), but this catches anyone who
-// reintroduces a hand-authored list.
+// Check 2: LOCKED_PEER_SPECIFIERS matches HOST_PEERS.react.locked.
 
 const lockedFromManifest = HOST_PEERS.react
   .filter((e) => e.locked)
@@ -140,19 +119,9 @@ const lockedFromManifest = HOST_PEERS.react
 diffSets('LOCKED_PEER_SPECIFIERS ↔ HOST_PEERS.react.locked', lockedFromManifest, [...LOCKED_PEER_SPECIFIERS]);
 
 // ---------------------------------------------------------------------------
-// Check 3: Worker `package.json` has a runtime dependency for every entry
-// with `workerResolver === 'worker-node'`, across both frameworks. The
-// render harness renders Vue for real as of issue #245, so the worker's
-// node_modules needs the Vue side too.
-//
-// `pinned-react` / `pinned-vue` entries are excluded by the filter below:
-// the harness hands the bundle its own module instance for those rather
-// than resolving them, so they're worker deps in their own right (imported
-// directly by renderHarness.ts / vueRender.ts) rather than via this list.
-//
-// React-family subpaths (`react-dom/client`, `react/jsx-runtime`) are
-// also skipped: they resolve out of the already-installed `react` /
-// `react-dom` packages, not separate npm publishes.
+// Check 3: `services/journey-worker/package.json` installs every `worker-node`
+// peer across React and Vue (excluding `pinned-*` handled directly by the
+// harness and React subpaths resolved from `react`/`react-dom`).
 
 const REACT_FAMILY_SUBPATHS = new Set([
   'react-dom/client',
@@ -182,15 +151,7 @@ const workerPkgJson = JSON.parse(
 const workerDeps = Object.keys(workerPkgJson.dependencies ?? {});
 const expectedWorkerDeps = requiredWorkerDeps([...HOST_PEERS.react, ...HOST_PEERS.vue]);
 
-// A strict diff, deliberately: the worker has to install everything the
-// `workerResolver: 'worker-node'` entries declare so `requireShim`'s
-// `cjsRequire(id)` fallback resolves cleanly. A missing dep here is the
-// failure mode that issue #74 was opened to fix.
-//
-// A specifier counts as satisfied if its package-root (everything up to
-// the first `/`, or the scope+name for `@scope/pkg/sub`) is installed.
-// `wouter/memory-location` is reachable through `wouter`'s exports map
-// rather than being a separate publish.
+// Strict diff by package root (handles subpaths like `wouter/memory-location`).
 function packageRoot(specifier: string): string {
   if (specifier.startsWith('@')) {
     const parts = specifier.split('/');
@@ -211,10 +172,7 @@ if (missingWorkerDeps.length === 0) {
 }
 
 // ---------------------------------------------------------------------------
-// Check 4: every Vue `/vendor/` URL in `host-peers.json` uses
-// `DEFAULT_VUE_VERSION`. Both TS and Rust read `defaultVueVersion` from
-// `host-peers.json`, so this guarantees bumping `defaultVueVersion` cannot
-// leave stale Vue importmap URLs behind (issue #177).
+// Check 4: every Vue `/vendor/` URL in `host-peers.json` matches `DEFAULT_VUE_VERSION`.
 
 {
   const mismatched = HOST_PEERS.vue
@@ -230,18 +188,9 @@ if (missingWorkerDeps.length === 0) {
 }
 
 // ---------------------------------------------------------------------------
-// Check 5: every externalised peer is also resolvable in the browser.
-//
-// `externalSpec` and `importmapUrl` are the two halves of one contract:
-// the first tells the bundler "the host provides this, don't inline it", the
-// second is the host providing it. Declaring the first without the second
-// produces a bundle whose bare import nothing can resolve, and it fails nowhere
-// useful: the build succeeds, and the render harness passes because it resolves
-// the specifier from the worker's own node_modules rather than an importmap.
-// The only symptom is a blank canvas frame with
-// `Module name, '<spec>' does not resolve to a valid URL`. That is how
-// `@vue/shared` reached production, surfacing only when vue-vben-admin became
-// the first design system to import it.
+// Check 5: every externalised peer resolves in the browser importmap.
+// Without an importmap entry, builds and the Node render harness still pass,
+// but the browser canvas fails at load with an unresolvable bare specifier.
 
 /**
  * Resolve a bare specifier against an importmap the way a browser does:
@@ -350,19 +299,12 @@ for (const framework of ['react', 'vue'] as const) {
 }
 
 // ---------------------------------------------------------------------------
-// Check 6: `EXTERNALS_WITHOUT_DEFAULT_EXPORT` (issue #262) names the pins that
-// export no `default`, so that a bundle default-importing one gets a
-// `external_default_import` build warning. The list is a claim about the URL
-// the importmap resolves to rather than about the npm package: most of these
-// ship a CommonJS build Node would hand you as a default. What matters is
-// whether the pinned file exports one. A claim like that rots silently, so
-// verify it.
+// Check 6: `EXTERNALS_WITHOUT_DEFAULT_EXPORT` matches whether each pinned
+// importmap URL actually exports a `default` (independent of npm CJS builds).
 
 const rustNoDefault = EXTERNALS_WITHOUT_DEFAULT_EXPORT;
 
-// 6a (offline): every entry must be externalised. One that is not can never
-// appear in a bundle, so it is dead weight, usually a peer that was dropped and
-// left behind here.
+// 6a (offline): every entry must be externalised (no stale dropped peers).
 const allExternalised = new Set(
   (['react', 'vue'] as const).flatMap((f) =>
     HOST_PEERS[f].filter((e) => e.externalSpec !== null).map((e) => e.externalSpec as string),
@@ -379,16 +321,12 @@ if (notExternalised.length > 0) {
   );
 }
 
-/** A pin has a default only if it says so outright. Deliberately does not follow
- *  `export *`, which is the browser's own rule and the mechanism of #262. */
+/** Direct default export check (does not follow `export *`, matching browser ESM rules). */
 function bodyHasDefaultExport(body: string): boolean {
   return /^\s*export\s+default/m.test(body) || /export\s*\{[^}]*\bdefault\b[^}]*\}/.test(body);
 }
 
-// 6b (offline): the shim-backed claims. These files are in this repo, so there
-// is no excuse for taking them on trust. Checked in both directions, so this
-// fails the day someone adds a default export to next-navigation.js or removes
-// the one on next-link.js.
+// 6b (offline): verify `/canvas-shims/` files in both directions.
 for (const framework of ['react', 'vue'] as const) {
   const imports = buildImportmapEntries(framework);
   for (const [spec, url] of Object.entries(imports)) {
@@ -413,10 +351,7 @@ for (const framework of ['react', 'vue'] as const) {
   }
 }
 
-// 6c: the claims about every other pin. A `/vendor/` file is built here from
-// node_modules, so it is checked on every run. A pin on another site needs the
-// network, so it is checked only with --network, and the skip is printed so
-// the absence is visible rather than silent.
+// 6c: verify `/vendor/` pins on every run, and remote pins when `--network` is passed.
 const wantNetwork =
   process.argv.includes('--network') || process.env.STATECRAFT_PEER_PARITY_NETWORK === '1';
 {
@@ -461,20 +396,9 @@ const wantNetwork =
 }
 
 // ---------------------------------------------------------------------------
-// Check 7: `src/adapters/peerExports.json` still matches the pins.
-//
-// Issue #275. The bundle-load check refuses a build whose bundle imports a name
-// its pinned peer does not export: the `nuxt-ui-dashboard` case, where an
-// `#imports` shim opening `export * from 'vue'` silently promised `useState`
-// and the browser refused the whole module at load. That verdict is only as
-// good as the recorded table, and a table nothing re-measures goes stale the
-// first time a pin moves.
-//
-// 7a is offline and cheap: every externalised specifier that resolves to a URL
-// must have a row. A missing row is not a failure of the check at build time
-// (an unknown specifier is skipped, deliberately, because a design system's own
-// `peers:` carries a URL we do not control), but a baseline pin with no row is
-// a silent hole in a check that is supposed to cover them.
+// Check 7: `src/adapters/peerExports.json` matches the pinned modules.
+// 7a (offline): every externalised baseline peer that resolves in the importmap
+// has a recorded row (missing rows are skipped at build time for custom peers).
 {
   const missingRows: string[] = [];
   const seen = new Set<string>();
@@ -498,11 +422,7 @@ const wantNetwork =
   }
 }
 
-// 7b: the table's `default` claim must agree with
-// `EXTERNALS_WITHOUT_DEFAULT_EXPORT`. These are two independently-produced
-// answers to the same question, one hand-maintained from issue #262 and one
-// fetched, so a disagreement means one of them is stale and neither can be
-// trusted until it is resolved. Offline: both are checked-in artifacts.
+// 7b (offline): `peerExports.json`'s `default` entries agree with `EXTERNALS_WITHOUT_DEFAULT_EXPORT`.
 {
   const disagreements: string[] = [];
   for (const [spec, names] of Object.entries(peerExports as Record<string, string[]>)) {
@@ -524,13 +444,9 @@ const wantNetwork =
   }
 }
 
-// 7c: rebuild or re-fetch each pin and compare the whole name list. `/vendor/`
-// files are checked on every run, pins on another site only with --network.
-//
-// This follows `export *` and 6c deliberately does not. A star re-export never
-// carries `default`, which is issue #262's mechanism, so the default question
-// stops at the first module. Named exports do propagate through a star, so
-// the name question keeps going. The two questions need different rules.
+// 7c: compare recorded export names against live pins (`/vendor/` always, remote
+// with `--network`). Follows `export *` for named exports (unlike 6c, since
+// star re-exports never forward `default`).
 {
   const seen = new Set<string>();
   const skipped: string[] = [];
@@ -570,13 +486,8 @@ const wantNetwork =
 }
 
 // ---------------------------------------------------------------------------
-// Check 8: the merge rule honours the locked peer list derived from
-// `host-peers.json` (issue #276).
-//
-// `peers:` is refused in three places — the Zod schema, Rust `load_manifest`
-// (which derives locked keys from `host-peers.json`), and
-// `buildFrameImportmapEntries` — so a design system cannot load a second React
-// or Vue runtime.
+// Check 8: `buildFrameImportmapEntries` enforces locked peer keys so a design
+// system's `peers:` cannot load a second React or Vue runtime.
 
 const { exact: tsLockedExact, prefixes: tsLockedPrefixes } = lockedPeerKeys();
 
@@ -589,7 +500,7 @@ const { exact: tsLockedExact, prefixes: tsLockedPrefixes } = lockedPeerKeys();
     wins: boolean;
     why: string;
   }> = [
-    // The issue: a non-locked host pin loses to the design system's own.
+    // Non-locked host pins lose to the design system's own.
     { framework: 'react', specifier: 'styled-components', wins: true, why: 'issue #276' },
     { framework: 'react', specifier: '@emotion/react', wins: true, why: 'non-locked' },
     { framework: 'react', specifier: '@tanstack/react-query', wins: true, why: 'not a host pin' },
@@ -597,20 +508,16 @@ const { exact: tsLockedExact, prefixes: tsLockedPrefixes } = lockedPeerKeys();
     { framework: 'react', specifier: 'react', wins: false, why: 'locked' },
     { framework: 'react', specifier: 'react-dom/client', wins: false, why: 'locked subpath key' },
     { framework: 'react', specifier: 'react-router-dom', wins: false, why: 'locked' },
-    // Locked by PREFIX. `react/jsx-runtime` is an unlocked PeerEntry — it needs
-    // an externalSpec — but resolves through the locked `react/` prefix, so an
-    // exact-match guard would let it seat a second React.
+    // Locked by prefix (`react/` and `react-dom/`).
     { framework: 'react', specifier: 'react/jsx-runtime', wins: false, why: 'locked prefix' },
     { framework: 'react', specifier: 'react-dom/server', wins: false, why: 'locked prefix' },
-    // This frame's own transpiler, passed as an extra lock by the React builder.
+    // Frame-only transpiler pin passed as an extra lock by the React builder.
     { framework: 'react', specifier: 'react-live', wins: false, why: 'frame-only pin' },
-    // Vue: the runtime and its aliases move together or not at all.
+    // Vue: runtime and aliases move together.
     { framework: 'vue', specifier: 'vue', wins: false, why: 'locked' },
     { framework: 'vue', specifier: '@vue/runtime-core', wins: false, why: 'locked alias' },
     { framework: 'vue', specifier: '@vue/runtime-dom', wins: false, why: 'locked alias' },
-    // Locked since issue #280. `buildVueImportmapJson` always passed it as
-    // `alsoLocked` alongside the other three, so it never won in a real frame
-    // either — the row now says what the Vue frame builder already did.
+    // Locked alongside vue so it moves in lockstep with vueVersion.
     { framework: 'vue', specifier: '@vue/shared', wins: false, why: 'moves in lockstep with vueVersion' },
   ];
 

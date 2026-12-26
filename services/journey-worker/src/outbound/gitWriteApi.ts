@@ -1,16 +1,7 @@
-// The write side of the provider split (issue #207 Phase 2).
-//
-// Reads went provider-blind in Phase 1: the worker takes a host, a path and an
-// opaque credential and clones. Writes can't, because a pull request and a merge
-// request are genuinely different APIs — so instead of pretending, this is the
-// one seam where the worker still knows which host it's talking to, and
-// everything downstream of it doesn't.
-//
-// `null` is a first-class value here. A folder-served run (issue #244) has no
-// repo identity and no credential, which is exactly why it can't open a pull
-// request; the tool factories withhold `open_pr` rather than being handed an
-// object that throws. Same for a read-scoped GitLab connection, which is
-// refused earlier still, at run create.
+// Provider-specific write adapter (GitHub PRs/issues vs GitLab MRs/issues).
+// Downstream callers stay host-blind. `null` is a first-class result when a run
+// cannot write (folder-served runs, missing credentials, or unsupported hosts),
+// allowing tool factories to withhold `open_pr` structurally.
 
 import {
   commitAndOpenPr,
@@ -120,17 +111,9 @@ function makeGitlabWriteApi(host: string, repoPath: string, accessToken: string)
 }
 
 /**
- * Build the write API for a run, or null when this run cannot write at all.
- *
- * Null for: a folder-served run, a run with no credential, and a `generic` git
- * host — the last one deliberately. We can CLONE from any host over plain git,
- * but opening a change request needs that host's REST API, and there is no
- * generic one. A Gitea or Bitbucket user gets import and plans today; a merge
- * request there would need its own implementation, not a guess.
- *
- * `credentialScope` is the resolved credential's `scope`. On GitHub it says
- * whether the token is an App installation's or the user's own, which decides
- * what a permission error tells them to fix.
+ * Build the write API for a run, or `null` when it cannot write (folder-served
+ * runs, missing credential, or generic git hosts without a REST write adapter).
+ * `credentialScope` distinguishes GitHub App vs personal token for error hints.
  */
 export function makeGitWriteApi(
   ref: RepoRef | null,

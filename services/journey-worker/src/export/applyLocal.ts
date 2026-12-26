@@ -1,31 +1,10 @@
-// Writing a verified change back into the user's own working tree (issue #244).
+// Write verified changes back into a user's local working tree (counterpart to
+// `RemoteSocketSource`, for folder-imported design systems without a repo/PR).
 //
-// The counterpart to `RemoteSocketSource`, and the only place the worker sends
-// file content over the relay rather than receiving it. It exists because a
-// folder-imported design system has no repo identity and no installation, so
-// there is nothing to open a pull request against. The change goes where the
-// code lives, and the engineer reviews it with `git diff`.
-//
-// ## What this side is not responsible for
-//
-// The daemon enforces everything that matters:
-//
-//   - whether this socket may write at all (a Rust enum rather than a flag)
-//   - which paths are writable (re-derived from the local manifest, never from
-//     anything sent from here)
-//   - `.git`/CI/build-config refusal, extension allow-list, symlink refusal
-//   - the user's confirmation
-//
-// Nothing here is a security control, so do not read this file as one. Its job
-// is to describe the change accurately and report back honestly.
-//
-// ## Two phases
-//
-// `apply_plan` carries metadata only: paths and hashes. Every gate runs against
-// it, and the user's confirmation dialog is rendered from it, all before a
-// single byte of content has moved. Bodies follow only once the plan is
-// accepted. A one-phase protocol would ship content the user has not agreed to
-// receive.
+// Security is enforced entirely by the daemon (write mode, manifest-derived
+// path allowlist, `.git`/CI/symlink refusal, extension allowlist, and user
+// confirmation). Two-phase protocol: `apply_plan` sends metadata (paths and
+// hashes) for gating and confirmation before any file content is transmitted.
 
 import WebSocket from 'ws';
 import { createHash } from 'node:crypto';
@@ -86,14 +65,9 @@ function sha256(buf: Buffer): string {
 }
 
 /**
- * Diff the agent's edited tree against the hashes captured when it was
- * downloaded, and read back the files that changed.
- *
- * Creation is deliberately not detected. The daemon refuses any path it did
- * not serve, so a new file could only be rejected. Surfacing that here as an
- * explicit skip is clearer than letting the daemon reject it after the user has
- * already been shown it. The one kind of new file the daemon accepts, an
- * image copied from the design, comes from `collectNewImages`.
+ * Diff the edited tree against the base hashes and read back modified files.
+ * New files are not detected here (the daemon refuses unserved paths; new
+ * design images are collected separately by `collectNewImages`).
  */
 export async function collectChangedFiles(
   repoRoot: string,
@@ -256,7 +230,7 @@ export async function applyToLocalFolder(args: {
       ),
     ]);
 
-    // -- Phase 1: propose. Metadata only, with no content leaving here yet. --
+    // Step 1: propose plan (metadata only; no file content leaves yet).
     const plan = await request(
       {
         type: 'apply_plan',
@@ -276,7 +250,7 @@ export async function applyToLocalFolder(args: {
       };
     }
 
-    // -- Phase 2: bodies, then commit. ---------------------------------------
+    // Step 2: send file bodies, then commit.
     for (const f of files) {
       send({
         type: 'apply_chunk',
@@ -320,23 +294,12 @@ export async function applyToLocalFolder(args: {
   }
 }
 
-// ---- Local mode: hand the change to the daemon through a directory ------------
-//
-// In Local mode the worker and the daemon are on the same machine, so the
-// change goes through a directory the daemon owns (`folderApplyDir` on the
-// run) instead of the relay. The steps are the same as above, and the daemon
-// still does every check and asks the user:
-//
-//   1. The daemon writes `daemon.json` and refreshes it while it waits.
-//   2. This side writes `plan.json`: paths and hashes, no content.
-//   3. The daemon checks the plan, asks the user, and writes `plan-result.json`.
-//   4. If accepted, this side writes the bodies under `staging/` and then
-//      `commit.json`.
-//   5. The daemon re-checks the staged bodies against the plan, writes them
-//      into the folder, and writes `result.json`.
-//
-// There is no file-count or size cap here; the relay's caps exist because of
-// its message size.
+// ---- Local mode: hand the change to the daemon through a directory ----------
+// Same two-phase flow as the relay, via a daemon-owned mailbox directory
+// (`folderApplyDir`): daemon refreshes `daemon.json` → worker writes `plan.json`
+// → daemon validates, confirms with user, writes `plan-result.json` → worker
+// stages files under `staging/` and writes `commit.json` → daemon re-verifies,
+// applies, and writes `result.json`. No relay message-size caps apply here.
 
 /** How long to wait for the daemon to show it is watching the directory. */
 const MAILBOX_PAIR_WAIT_MS = 90_000;
@@ -400,7 +363,7 @@ export async function applyViaMailbox(args: {
       );
     }
 
-    // -- Phase 1: propose. Metadata only. ------------------------------------
+    // Step 1: propose plan (metadata only).
     await fs.rm(path.join(applyDir, 'plan-result.json'), { force: true });
     await fs.rm(path.join(applyDir, 'result.json'), { force: true });
     await writeJsonAtomic(path.join(applyDir, 'plan.json'), {
@@ -423,7 +386,7 @@ export async function applyViaMailbox(args: {
       };
     }
 
-    // -- Phase 2: bodies, then commit. ---------------------------------------
+    // Step 2: stage file bodies, then commit.
     const staging = path.join(applyDir, 'staging');
     for (const f of files) {
       const dest = path.resolve(staging, f.rel);

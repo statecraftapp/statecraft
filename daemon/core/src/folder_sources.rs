@@ -1,53 +1,15 @@
-//! Per-machine registry binding a folder-imported design system (issue #223) to
-//! the local checkout it came from. Lives at `<state-dir>/folder-sources.json`
-//! (i.e. `~/.statecraft/` for prod and `~/.statecraft-dev/` for dev, sharing
-//! dirs with `auth.json` + `live-sources.json` via [`crate::auth::state_dir`]).
+//! Per-machine registry (`<state-dir>/folder-sources.json`) binding
+//! folder-imported design systems to their local checkout paths, keyed by
+//! `(workspaceId, designSystemId)` so bindings survive renames and restarts.
 //!
-//! # Why this exists
-//!
-//! Folder import persists no path server-side; only a display `label` reaches
-//! Backend, which is what #223 is for. Component editing (#164, extended to
-//! folder systems by #244) still needs to reach the same source again later: an
-//! inline run happens days after the import, under a different run id, quite
-//! possibly after an app restart.
-//!
-//! The existing `runId → path` map on `AppState` cannot answer that. It is
-//! in-memory and session-scoped: it exists so the DS-import publish step can
-//! re-serve the folder minutes after the analyze step, and it evaporates on
-//! quit. This registry is the durable half, keyed by the design-system id a
-//! later run carries.
-//!
-//! Registry shape (a flat array, one entry per (workspace, design system)):
-//!
-//! ```json
-//! [
-//!   { "workspaceId": "j5701y…", "designSystemId": "k17abc…",
-//!     "root": "/Users/sam/code/acme", "manifestPath": "statecraft.yaml",
-//!     "label": "acme", "recordedAt": 1730000000000 }
-//! ]
-//! ```
-//!
-//! Keyed by `designSystemId` rather than `live-sources.json`'s
-//! `(workspaceId, slug)`: a design-system id survives a rename, and it is what
-//! a component-edit or preview run carries.
-//!
-//! # Security note
-//!
-//! This file is a persistent authorization to serve a directory, where the
-//! session-scoped map was not. Three things keep that honest:
-//!
-//! 1. Every serve still runs the full read filter in [`crate::folder_serve`]:
-//!    confinement, symlink defeat, secret deny-list, `.gitignore` prune.
-//! 2. A binding grants read serving only. The write half of component handoff
-//!    requires a separate per-apply native confirmation, so persistence can
-//!    never turn into a silent write.
-//! 3. Recording a binding requires the folder to already be an authorized
-//!    import root, meaning the user picked it through the daemon-owned native
-//!    picker this session. We never learn a path any other way.
-//!
-//! When the engineer moves the repo, the recorded `root` goes stale; callers
-//! detect that via [`resolve`] returning `None` and fall back to a re-pick,
-//! rather than silently serving the wrong tree.
+//! Security invariants:
+//! 1. Every serve still passes through [`crate::folder_serve`]'s confinement,
+//!    symlink checks, secret deny-list, and `.gitignore` pruning.
+//! 2. Bindings grant read-only serving; writes during handoff require a
+//!    separate per-apply native confirmation.
+//! 3. Bindings are only recorded for folders picked through the daemon-owned
+//!    native picker. If a recorded root moves or disappears, [`resolve`]
+//!    returns `None` so callers prompt for a re-pick.
 
 use std::fs;
 use std::path::{Path, PathBuf};

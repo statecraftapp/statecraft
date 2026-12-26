@@ -1,10 +1,5 @@
-// Per-run dispatcher for design-system imports. Called from the main polling
-// loop after a successful `claimDsRun`. Owns the lifecycle:
-//   claimed → boot turn → repo clone → agent loop → finalize → terminal state
-//
-// Phase 1: try_build is stubbed in tools.ts; finalize lands a kind:none DS row
-// with no bundle attached. Phase 3 replaces the stub with the real Rust
-// bundler and attaches bundle storage ids.
+// Per-run dispatcher for design-system imports. Lifecycle:
+//   claimed → boot turn → repo clone/materialize → agent loop → finalize/stage
 
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
@@ -111,15 +106,12 @@ export async function processDsRun(
   const { apiKey: runApiKey } = await fetchRunKey(client, serviceToken, run._id);
 
   // -- Refinement detection ---------------------------------------------------
-  // A re-claimed run with prior proposedConfig is a refinement. The frontend's
-  // submitRefinement mutation appends the user prompt as a turn and flips the
-  // row back to `queued`. Phase 6 dropped the `lastSuccessfulConfig` half of
-  // the guard so failed-state retries, where the agent never reached a green
-  // build, still take the refinement path. The user's hint is what the agent
-  // should act on, rather than a fresh analyze.
+  // A re-claimed run with prior proposedConfig is a refinement (even if it
+  // never reached a green build, so failed-state retries act on the user's
+  // hint rather than starting a fresh analyze).
   const isRefinement = !!run.proposedConfig && Object.keys(run.proposedConfig).length > 0;
 
-  // -- Resolve the repo tree (github clone, or issue-#223 folder materialize) -
+  // -- Resolve the repo tree (github clone or folder materialize) -------------
   // Both produce a real on-disk `{ repoRoot, cleanup }` that the agent tools
   // and the bundler run against unchanged. `repoLabel` is the human-facing name
   // used in prompts (the repo spec, or the folder's display label).
@@ -218,7 +210,7 @@ export async function processDsRun(
     }
     log.info('ds: materialized folder', { runId: run._id, repoRoot: cloned.repoRoot });
   } else {
-    // A clonable remote: GitHub or any other HTTPS host (issue #207).
+    // Clonable remote: GitHub or any other HTTPS host.
     const target = cloneTargetFor(toRepoRef(run.repoSource));
     if (!target) {
       await fail(
@@ -330,9 +322,8 @@ export async function processDsRun(
     });
   }
 
-  // Flip to analyzing or building depending on mode. The schema's `analyzing`
-  // state is the canonical "agent active" status, and `building` is reserved
-  // for when try_build is in flight (Phase 3+).
+  // `analyzing` is the canonical agent-active status; `building` is reserved
+  // for when `try_build` is in flight.
   await client.updateDsRun(serviceToken, run._id, {
     status: 'analyzing',
     currentPhase: isRefinement ? 'refining' : 'agent_running',
@@ -514,11 +505,8 @@ export async function processDsRun(
     }
 
     // -- Stage for user-confirmed publish ----------------------------------
-    // Phase 4: the worker no longer auto-publishes. The agent's `finalize`
-    // tool (Phase 2.5) validated the manifest, and here we stage it on the run
-    // row and land in `idle` so the user reviews the proposed config and
-    // components before clicking "Publish to workspace" in the editor, which
-    // calls the public `publishToWorkspace` mutation to mint the DS row.
+    // Stage the validated manifest on the run row and land in `idle` so the
+    // user reviews the config/components before clicking "Publish to workspace".
     if (result.finalized) {
       // The tool-layer invariant (finalized: true ⇒ generatedManifest set)
       // should hold, so a null here is a code bug rather than a runtime
@@ -614,14 +602,9 @@ export async function processDsRun(
       return;
     }
 
-    // The agent finished without a validated build, so no manifest was staged
-    // and there is nothing publishable. Per the "a failure is a failure" flow
-    // (issue #223 follow-up), end the run as `failed` with a clear reason drawn
-    // from the agent's own closing explanation and let the user start a fresh
-    // import. We deliberately do not park in a refinable `idle` here: that
-    // state carried no manifest yet the UI framed it as "ready to publish"
-    // (dead Publish button, no error), and in-place refinement cannot re-serve
-    // a folder import anyway.
+    // The agent finished without a validated build, so no manifest was staged.
+    // End as `failed` rather than parking in `idle` (which has no manifest to
+    // publish and cannot re-serve a folder import in place).
     await fail(
       client,
       serviceToken,

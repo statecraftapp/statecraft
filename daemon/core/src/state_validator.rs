@@ -65,11 +65,10 @@ const WORKER_MAX_REQUESTS: usize = 5_000;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum ErrorClass {
-    /// Security-policy violation: the user wrote a banned global / member
-    /// pattern that could exfiltrate auth tokens or hit the network from
-    /// the editor's realm. See `BANNED_GLOBALS` / `BANNED_MEMBER_PATTERNS`
-    /// in `scripts/validate-state.ts`. Sorts highest priority in
-    /// `_status.md` so agents see the policy error before any other noise.
+    /// State code referenced a disallowed browser global or member pattern
+    /// (see `BANNED_GLOBALS` / `BANNED_MEMBER_PATTERNS` in
+    /// `scripts/stateValidatorCore.ts`). Sorts highest priority in `_status.md`
+    /// so policy errors appear before downstream parse/scope noise.
     BannedIdentifier,
     Parse,
     UnresolvedIdentifier,

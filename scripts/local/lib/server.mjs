@@ -1,33 +1,12 @@
-// Serves the prebuilt editor and canvas.
+// Serves the prebuilt editor and canvas on two distinct origins (required by
+// `src/bridge/origins.ts` cross-origin `event.origin` checks): loopback ports
+// (`startStaticServer`) for local mode, or a single Host-routed port
+// (`startRouter`) for team server mode.
 //
-// The canvas runs user code in a cross-origin iframe and the bridge checks
-// `event.origin` both ways (src/bridge/origins.ts), so the editor and canvas
-// are always two origins:
-//
-//   one machine   http://editor.localhost:6310 (with the play viewer on
-//                 http://play.localhost:6310) and http://canvas.localhost:6311,
-//                 one loopback server per port (`startStaticServer`)
-//   team server   two origins (`editor.<domain>` and `canvas.<domain>`, or
-//                 `STATECRAFT_EDITOR_URL` and `STATECRAFT_CANVAS_URL`), all on
-//                 one port, routed by Host header (`startRouter`). The editor
-//                 origin also proxies Backend HTTP actions, the Backend API +
-//                 sync WebSocket and the `/relay` WebSocket; the canvas origin
-//                 also serves unauthenticated `/p/<shareSlug>/s/<stateId>`
-//                 share links.
-//
-// Every page server:
-//
-// - injects `window.__STATECRAFT_CONFIG__` into the HTML it serves (see
-//   src/lib/runtimeConfig.ts), and serves the public part as `/config.json`
-//   so the CLI can find a team server's backend from its editor URL. Only a
-//   local editor's injected copy carries the sign-in secret: not the canvas,
-//   and not the play viewer, which renders shared design-system and state
-//   code in same-origin srcdoc frames.
-// - proxies `/api/ds-assets/*` to the backend's HTTP actions, so code-split
-//   design-system bundles load same-origin.
-// - refuses any Host header it does not serve. Without that, a site using
-//   DNS rebinding could point its own hostname at 127.0.0.1 and read the
-//   editor page, secret included, as same-origin.
+// Every page server injects `window.__STATECRAFT_CONFIG__` (sign-in secret only
+// on the local editor, never canvas or play viewer), serves public fields at
+// `/config.json`, proxies `/api/ds-assets/*` same-origin, and rejects unknown
+// `Host` headers to prevent DNS rebinding.
 import { createHmac, timingSafeEqual } from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
@@ -560,11 +539,8 @@ export function startStaticServer({ port, sites, api }) {
     try {
       await listen('::1');
     } catch (err) {
-      // No IPv6 loopback on this machine: 127.0.0.1 is enough. But if ::1 is
-      // simply taken, another server would answer every browser that resolves
-      // `*.localhost` to ::1, which is most of them. That happened during
-      // development (a stray Vite dev server on the same port), and the
-      // editor silently loaded the wrong app. So that case is fatal.
+      // Missing IPv6 loopback is fine (127.0.0.1 suffices); any other error
+      // (e.g. `::1` already bound) is fatal so `*.localhost` browsers cannot hit another server.
       if (err?.code !== 'EADDRNOTAVAIL' && err?.code !== 'EAFNOSUPPORT') {
         await Promise.all(servers.map((s) => new Promise((r) => s.close(r))));
         throw portError(err, port);

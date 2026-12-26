@@ -1,15 +1,7 @@
-// Locate a design-system component's real source file (issue #164).
-//
-// The inline prompt takes `sourcePath` + `source` as inputs: the worker finds
-// and reads the file, the agent restructures it. That split is deliberate. The
-// file we read is also what lands in `baseSource`, the "before" the export agent
-// later patches against, so it has to be a fact we recorded rather than
-// something a model reported about itself.
-//
-// Everything here goes through the `FileSource` seam, so it behaves identically
-// for a GitHub clone (`LocalFsSource`) and for a folder-imported system served
-// off the user's own machine over the #223 relay (`RemoteSocketSource`). That
-// is why issue #244's inline half needs no separate code path.
+// Locate a design-system component's source file deterministically via
+// `FileSource` (identical for cloned repos and relay-served folders).
+// The worker reads the file directly so `baseSource` (the "before" the export
+// agent later patches against) is recorded verbatim rather than model-reported.
 
 import { readFileSync } from 'node:fs';
 import type { FileSource } from '../fileSource.js';
@@ -220,22 +212,11 @@ async function locateFromManifestEntry(
 }
 
 /**
- * Find the file that defines `componentName`.
- *
- * Four strategies, cheapest and most-certain first:
- *
- * 0. From `statecraft.yaml`'s `build.entrySource` or `build.entry`: follows the
- *    exact re-export specifier (including `default as Alias` and kebab-case
- *    files) and stops immediately when the export comes from an npm package.
- * 1. By filename: `Button.tsx`, `button.tsx` / `status-pill.tsx`,
- *    `Button/Button.tsx`, `Button/index.tsx`.
- * 2. By declaration: read the remaining candidates and keep one that declares
- *    the name. Catches `primitives.tsx` holding several.
- * 3. Through a barrel: if what we found only re-exports the name, follow the
- *    specifier one hop.
- *
- * Returns null rather than guessing. The caller fails the run with a message
- * naming the component, so a designer never ends up editing the wrong file.
+ * Find the file defining `componentName`, cheapest/most-certain first:
+ * 0. `statecraft.yaml` `entrySource`/`entry` re-export (returns null for npm packages).
+ * 1. Exact/kebab/barrel filename match (`Button.tsx`, `button.tsx`, `Button/index.tsx`).
+ * 2. Declaration scan across remaining source files (bounded to 400).
+ * 3. Single-hop barrel follow. Returns null rather than guessing.
  */
 export async function locateComponentSource(
   source: FileSource,

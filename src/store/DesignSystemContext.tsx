@@ -24,19 +24,9 @@ const IFRAME_FLAG_KEY = 'statecraft-iframe-frames';
 const THEME_MODE_KEY = 'statecraft-theme-mode';
 
 /**
- * Suppress a frontend status write when the row already has a fresh
- * status with the same ok/not-ok verdict. Rationale: this hook runs on
- * every tab focus + every workspace switch, so without a guard we'd
- * spam the `designSystems:updateStatus` mutation hundreds of times
- * per minute across open tabs. 60 seconds is long enough to silence
- * drive-bys, short enough that a real regression (package yanked,
- * esm.sh 404) still surfaces to the daemon within one minute of the
- * next render.
- *
- * Also skips the write when the current row status was written by a
- * non-frontend source (CLI import, daemon watcher) and is fresh. In
- * that case, whoever just pushed the DS has the authoritative view and
- * we shouldn't overwrite with a potentially different render result.
+ * Suppresses redundant frontend `updateStatus` writes within 60s when the
+ * ok/not-ok verdict is unchanged (avoids spamming on tab focus / workspace
+ * switches) and avoids overwriting fresh CLI/daemon-written status.
  */
 const STATUS_FRESH_WINDOW_MS = 60_000;
 
@@ -122,47 +112,23 @@ interface DesignSystemContextType {
     selectedAdapterId: string | null;
     setActiveAdapterId: (id: string) => void;
     /**
-     * Preview override (issue #164, decision 6). It is a way of looking
-     * rather than a state the project enters: it sits above
-     * `selectedAdapterId` rather than writing into it, so it never touches
-     * localStorage and never touches `project.designSystemId`.
-     *
-     * Both of those matter. `selectedAdapterId` is localStorage-backed, so a
-     * write would leak the preview across sessions and resurrect the "silently
-     * left on Preview" hazard, where a Handoff generates a PR against a design
-     * system state that doesn't exist in the repo. And `project.designSystemId`
-     * is global to every viewer, which is the shape PR-review's
-     * `dsRowOverrideId` already took and this decision deliberately rejects.
-     *
-     * Cleared automatically whenever `selectedAdapterId` changes (i.e. on
-     * project switch), so being left on Preview is impossible by construction
-     * rather than prevented by a warning.
+     * Session-only preview override layered above `selectedAdapterId`. Never written to
+     * localStorage or `project.designSystemId`, and auto-cleared on `selectedAdapterId`
+     * change (project switch) so a session cannot stay silently stuck on Preview.
      */
     previewAdapterId: string | null;
     setPreviewAdapterId: (id: string | null) => void;
     /**
-     * The id every render surface must actually resolve through:
-     * `previewAdapterId ?? selectedAdapterId`.
-     *
-     * This differs from `selectedAdapterId` in a way that matters. Most
-     * surfaces read the resolved `activeAdapter` / `activeAdapterStatus` and so
-     * pick the override up for free, but the canvas is fed an id directly
-     * (`useParentDesignSystemBridge`), so passing the raw selection there
-     * renders the canvas against Live while every other surface shows Preview.
-     * Anything handed an adapter id rather than a resolved adapter wants this
-     * field.
+     * Effective adapter ID (`previewAdapterId ?? selectedAdapterId`). Required by
+     * surfaces that take a raw ID rather than `activeAdapter` (e.g. `useParentDesignSystemBridge`).
      */
     effectiveAdapterId: string | null;
     /** True while viewing against a preview. Read-only: no edit, snapshot or
      *  handoff, and Share/Play is disabled with a reason. */
     isPreviewing: boolean;
     /**
-     * The component edits currently in view, or null when not previewing.
-     *
-     * Derived once here rather than at each consumer, because the answer must be
-     * the same everywhere. It is stamped onto comments written while previewing
-     * (decision 6), where a caption that disagrees with what was on screen would
-     * mislead.
+     * Component edits covered by the active preview, or null when not previewing.
+     * Derived once here so comments stamped while previewing match what is on screen.
      */
     previewComponentsInView: string[] | null;
     iframeFrames: boolean;
@@ -249,9 +215,8 @@ export const DesignSystemProvider: React.FC<{ children: React.ReactNode }> = ({ 
         return row?.previewCoveredComponents ?? null;
     }, [adapters, previewAdapterId]);
 
-    // Drop the override whenever the underlying selection changes, which
-    // App.tsx does on every project switch. Being "silently left on Preview"
-    // is then impossible rather than merely discouraged (decision 6).
+    // Drop the preview override whenever the underlying selection changes
+    // (e.g. on project switch) so a session cannot stay silently on Preview.
     useEffect(() => {
         setPreviewAdapterId(null);
     }, [selectedAdapterId]);

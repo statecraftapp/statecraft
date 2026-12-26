@@ -1,9 +1,6 @@
-// Anthropic tools for the design-system-import agent. Mirrors the journey
-// agent's repo-exploration shape (list_files / read_file / grep) and adds
-// DS-specific config / curation / publish tools.
-//
-// Phase 1: `try_build` is a stub that always succeeds (records an attempt but
-// runs no real bundler). Phase 3 wires the real Rust bundler.
+// Tools for the design-system-import agent. Mirrors the journey agent's
+// repo-exploration shape (list_files / read_file / grep) and adds DS-specific
+// config, build, curation, and publish tools.
 
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
@@ -65,26 +62,13 @@ const IGNORE_DIRS = new Set([
   '.pnpm-store', 'coverage', '.vercel', '_site',
 ]);
 
-// Directories pruned to save tokens, not because their contents are
-// irrelevant. The agent still needs to answer "does the artifact exist?". It
-// proposes `entry: packages/ui/dist/index.js`, and if it cannot tell the
-// difference between "I can't see dist/" and "dist/ isn't there", it ships a
-// config that cannot build. So these are listed one level deep and not
-// descended into.
-//
-// This is the bug that sank the 2026-08-07 import of a Yarn monorepo: `dist`
-// was a flat ignore, the agent proposed an entry under it, and never set the
-// `workspaceBuildCommand` that would have created it.
+// Build-output directories listed one level deep without recursing so the agent
+// can check whether prebuilt artifacts exist (e.g. to decide if
+// `workspaceBuildCommand` is needed) without flooding tokens.
 const SHALLOW_DIRS = new Set(['dist', 'build', 'out', 'lib', 'es', 'esm']);
 
-// `.yarn` cannot be ignored wholesale, though the old flat-name check did.
-// Yarn Berry keeps its pinned release binary, plugins and patches in here, and
-// whether `.yarn/releases/<pinned>.cjs` exists decides whether `yarn install`
-// can run at all (`.yarnrc.yml`'s `yarnPath:`). The daemon's folder server
-// serves these subdirs on purpose (`YARN_SERVED_SUBDIRS` in folder_serve.rs)
-// and the Rust bundler has a dedicated "Yarn's pinned release binary is
-// missing" classifier, none of which the agent could see. Prune only the bulky,
-// uninteresting halves.
+// Prune bulky `.yarn/` subdirs while keeping `.yarn/releases`, plugins, and
+// patches visible (matching `YARN_SERVED_SUBDIRS` in `folder_serve.rs`).
 const YARN_PRUNED_SUBDIRS = new Set([
   'cache', 'unplugged', 'install-state.gz', 'build-state.yml',
 ]);
@@ -160,25 +144,18 @@ export interface DsToolContext {
   // without re-fetching from Backend.
   proposedConfig: ProposedConfigPatch;
   proposedComponents: ProposedComponent[];
-  // try_build attempts counter. Capped at MAX_TRY_BUILD_ATTEMPTS by the
-  // worker. Phase 1: stub, always reports ok.
+  // try_build attempts counter, capped at MAX_TRY_BUILD_ATTEMPTS by the worker.
   buildAttemptCount: { current: number };
-  // Phase 6: tracks the classifiedError of recent failed try_builds (in
-  // order). When the last 3 entries are all the same string, the next
-  // try_build call short-circuits with a "stop trying" payload, since the
-  // agent has failed the same way three times and more attempts will not help.
-  // Successful builds and differently-classified failures both reset the
-  // streak (we still record them; the "last 3" window slides).
+  // Classified errors from recent failed try_builds; 3 identical consecutive
+  // entries short-circuit the next try_build. Successes and different errors
+  // reset the streak.
   recentClassifiedErrors: { values: string[] };
   // Set by the `finalize` tool. The processRun loop reads it to know it
   // should exit the agent loop and call markDsReadyForPublish (which stages
   // the manifest on the row and lands the run in `idle` for user review).
   finalized: { value: boolean };
-  // Phase 2.5: finalize renders + validates the manifest before flipping
-  // `finalized`. On success, the rendered form is cached here so processRun
-  // doesn't re-render. On failure, this stays null and the agent gets another
-  // loop iteration to call propose_config / propose_components with
-  // corrections.
+  // Rendered + validated manifest cached by `finalize` so processRun does not
+  // re-render; stays null on validation failure so the agent can retry.
   generatedManifest: { value: GeneratedManifest | null };
   // Tracks how many times the agent has tried (and failed) to validate at
   // finalize. Capped at MAX_FINALIZE_VALIDATION_ATTEMPTS; after that, the
@@ -226,15 +203,9 @@ function isVisible(ctx: DsToolContext, rel: string): boolean {
 }
 
 export const MAX_TRY_BUILD_ATTEMPTS = 5;
-// Phase 2.5: how many times the agent can call finalize and fail the YAML
-// schema validator before we surface the issue to the user. Three attempts
-// matches the "two corrections + one retry" rhythm the Phase 1 smoke showed
-// was sufficient for the agent to converge when given structured errors.
+// Max finalize YAML-validation failures before surfacing the error to the user.
 export const MAX_FINALIZE_VALIDATION_ATTEMPTS = 3;
-// Phase 6: how many consecutive same-cause try_build failures before we
-// short-circuit the next attempt. If the agent has failed the same way
-// three times in a row, a fourth attempt almost certainly will not fix it, so
-// surface the issue to the user instead of burning the iteration budget.
+// Consecutive same-cause try_build failures before short-circuiting.
 export const MAX_SAME_CAUSE_FAILURES = 3;
 
 export function makeDsTools(ctx: DsToolContext) {
@@ -702,11 +673,8 @@ export function makeDsTools(ctx: DsToolContext) {
           hint: `You've used all ${MAX_TRY_BUILD_ATTEMPTS} try_build attempts for this run. Stop attempting builds. If your most recent try_build succeeded, call finalize. Otherwise, end your turn with a plain-text message naming the blocker and the one hint to give in a new import — the run will end as failed.`,
         });
       }
-      // Phase 6: same-cause guard. If the last 3 failures share the same
-      // classifiedError, the next attempt would almost certainly fail the
-      // same way, so short-circuit without consuming an attempt and tell the
-      // agent to stop. It does not fire after differently-classified failures
-      // (genuine progress) or after a success.
+      // Same-cause guard: short-circuit without consuming an attempt when the
+      // last MAX_SAME_CAUSE_FAILURES failures share the same classifiedError.
       const recent = ctx.recentClassifiedErrors.values;
       if (
         recent.length >= MAX_SAME_CAUSE_FAILURES &&
@@ -721,11 +689,8 @@ export function makeDsTools(ctx: DsToolContext) {
           hint: `Your last ${MAX_SAME_CAUSE_FAILURES} try_build attempts all failed with the same classified cause (\`${stuckCause}\`). A fourth attempt is unlikely to help — your understanding of one of the proposedConfig fields is probably wrong. Stop calling try_build. End your turn with a plain-text message that names the blocker in plain language and the one hint to give when starting a new import. The run will end as failed — do not imply it will publish.`,
         });
       }
-      // Preflight: an entry under a build-output directory that does not exist
-      // yet, with nothing configured to create it. The bundler would install
-      // the whole repo first and only then discover the missing file, which on
-      // a large monorepo is twenty minutes to learn something we can check in a
-      // millisecond. Costs no attempt, because nothing was attempted.
+      // Preflight: fail fast without consuming an attempt if `entry` points to
+      // a missing build-output file and no `workspaceBuildCommand` will create it.
       const missingArtifact = await checkEntryArtifact(ctx.repoRoot, ctx.proposedConfig);
       if (missingArtifact) {
         return JSON.stringify({
@@ -739,13 +704,8 @@ export function makeDsTools(ctx: DsToolContext) {
       const attemptId = `att_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
       ctx.buildAttemptCount.current += 1;
 
-      // Flip run status to `building` while the bundler is in flight so the
-      // editor's PhaseBanner stops showing the static "Agent analysing"
-      // copy and surfaces a clear "Building bundle (real toolchain)" signal
-      // with a spinner. Real builds take 2–5 minutes for npm install + Vite
-      // bundle on a fresh container, and without this signal the UI just
-      // looks hung. Best-effort: swallow the patch error so a transient
-      // Backend hiccup never blocks the actual build.
+      // Flip status to `building` while the bundler runs so the UI shows
+      // active build progress instead of a stalled "analyzing" state.
       try {
         await ctx.client.updateDsRun(ctx.serviceToken, ctx.runId, {
           status: 'building',
@@ -755,12 +715,8 @@ export function makeDsTools(ctx: DsToolContext) {
         // ignore
       }
 
-      // Phase 6: cancel propagation. The agent loop's turn-boundary cancel
-      // check only fires between tool calls, so a blocking 10-min build would
-      // otherwise keep running for its full timeout after the user clicked
-      // cancel. Spin up a parallel poller that checks the run's status every
-      // 5s; on `cancel_requested`, abort the controller and bundlerRunner
-      // SIGTERMs the active subprocess.
+      // Poll run status every 5s during long builds so `cancel_requested`
+      // aborts the subprocess instead of waiting for the next turn boundary.
       const cancelController = new AbortController();
       const POLL_INTERVAL_MS = 5_000;
       const cancelPoller = setInterval(() => {
@@ -873,22 +829,11 @@ export function makeDsTools(ctx: DsToolContext) {
       // than a stale failure the agent has since fixed.
       if (!renderSkipped) ctx.lastRenderBundleError.value = renderBundleError ?? null;
 
-      // A bundle-level load failure is not advisory. The bundle could not be
-      // evaluated, so every component is broken from one shared cause (almost
-      // always an externalized peer the runtime cannot resolve, rather than a
-      // missing provider). Surface it as a single build blocker and skip the N
-      // identical per-component renderErrors. The finalize gate refuses to
-      // publish over this.
-      // Writing to a read-only browser global is its own class, and the
-      // generic hint below misdirects on it: it says "usually a peer the
-      // runtime cannot resolve", so the agent goes looking through the config
-      // while the fault is in source it wrote itself. A shim that does
-      // `Object.assign(globalThis, …)` or `globalThis.navigator = …` throws on
-      // `navigator`, `location`, `history` and friends, which are getter-only.
-      // This is not a harness artefact: measured in WebKit, the identical
-      // assignment throws in strict mode, and the canvas loads the bundle as an
-      // ES module, so it is strict there too. Two runs of vue3-element-admin
-      // burned their whole build budget on this.
+      // Bundle-level load failure is a build blocker (finalize refuses to
+      // publish over it), so surface it as a single error instead of N
+      // per-component errors. Assigning to getter-only window globals
+      // (`navigator`, `location`, `history`, etc.) throws in strict-mode ES
+      // modules (including the canvas), so route it to a dedicated shim hint.
       const readonlyGlobal = /Cannot set property (\w+) of|Attempted to assign to readonly property/.exec(
         renderBundleError ?? '',
       );
@@ -970,37 +915,12 @@ export function makeDsTools(ctx: DsToolContext) {
             };
           })();
 
-      // Free-identifier advisory. The bundle references these names, nothing
-      // in it defines them, and when `runtimeVerified` is set they were still
-      // undefined on the realm after the bundle had run and every component
-      // had rendered. They throw `X is not defined` the moment the code that
-      // touches them runs.
-      //
-      // A green render check does not clear them: it executes each component's
-      // initial render only, and the offending line is usually behind a click,
-      // a route or a tab. This check would have caught vue3-element-admin's
-      // `ElMessage` (87 refs) before a whole run was spent on it.
-      //
-      // It advises rather than gates. The false-positive rate across the design
-      // systems that already publish cleanly has not been measured, and a
-      // threshold invented before that data exists would report wrongly.
-      // Build-time constants are escalated from advisory to fatal.
-      //
-      // A name read at module scope, unconditionally, in a chunk the entry
-      // statically imports throws before a single component evaluates, so a
-      // green build there is not a working design system. Because a
-      // ReferenceError stops at the first name, fixing them one per build costs
-      // a full build each: `art-design-pro` has five from vue-i18n alone and
-      // lost a whole import to that loop. The scan reports the complete set.
-      //
-      // Keyed on `loadFatal` rather than on the `/^__[A-Z0-9_]*__$/` shape it
-      // used to test (issue #275), for two reasons. A module-scope
-      // `ElMessage()` is as fatal as `__VUETIFY_VERSION__` and the shape test
-      // missed it. And the daemon now fails these builds itself from this same
-      // parser, so a shape-keyed arm here would fail `__FOO__` inside a
-      // function body that the daemon lets through: two different answers on
-      // two paths, the defect #275 was filed about. The shape now only chooses
-      // the wording below.
+      // Free-identifier check. Names read unconditionally at module scope in
+      // statically-imported chunks (`loadFatal`) throw before any component
+      // evaluates, so escalate them to fatal and report the complete set at
+      // once (matching the daemon check; `BUILD_TIME_CONSTANT` only chooses
+      // hint wording). Unbound names inside function bodies or lazy chunks
+      // remain advisory below.
       const usingRepoBundler = Boolean(
         ctx.proposedConfig.bundler && ctx.proposedConfig.bundler !== 'legacy',
       );
@@ -1104,13 +1024,9 @@ export function makeDsTools(ctx: DsToolContext) {
       summary: z.string().optional(),
     }),
     run: async ({ summary }: { summary?: string }) => {
-      // Guard: finalize must follow at least one successful try_build, and
-      // the most recent try_build must have succeeded. Otherwise the publish
-      // step (which runs the same daemon gate as `--build-only`) would fail at
-      // the same point try_build did, but on the user's confirmed publish
-      // click, where the agent can no longer iterate. This caught real cases
-      // where the agent saw the styleCache mismatch hint but finalized anyway,
-      // deferring the failure to publish-time.
+      // Require at least one successful try_build and a green most-recent build;
+      // otherwise publish (same daemon gate as `--build-only`) fails after the
+      // agent can no longer iterate.
       const buildHistory = ctx.recentClassifiedErrors.values;
       const everSucceeded = buildHistory.includes('__ok__');
       const lastBuild =
@@ -1136,14 +1052,9 @@ export function makeDsTools(ctx: DsToolContext) {
         });
       }
 
-      // Anti-dump gate: refuse to finalize when the last render check showed
-      // catastrophic failure, meaning a bundle-level load failure (nothing
-      // renders, from one shared cause) or every included component erroring.
-      // Publishing a design system where almost no component renders is the
-      // worst DS-import outcome (the dubinc/dub case: 91 components, all
-      // broken). Per-component failures remain advisory; only all-failed and
-      // bundle-level are blocked. Skipped render checks (Vue, old CLI, no
-      // components) leave both signals null and do not trip this gate.
+      // Refuse to finalize on catastrophic render failure (bundle-level load
+      // error or 100% of included components failing). Partial per-component
+      // failures remain advisory; skipped render checks leave both signals null.
       const lastResults = ctx.lastRenderResults.value;
       const bundleErr = ctx.lastRenderBundleError.value;
       const allComponentsFailed =

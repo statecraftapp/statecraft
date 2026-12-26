@@ -1,17 +1,8 @@
-// Validators for the unified `runs` table, one arm per run kind.
-//
-// `runs` is a union table: `defineTable(v.union(arm, arm, ...))`, discriminated
-// on `kind`. A flat table does not work, because several fields share a name
-// across kinds but not a type or a meaning (`exportUnit`, `destination`,
-// `coveredComponents`, `projectId`).
-//
-// Each arm is `v.object({ kind: v.literal(...), ...runSharedFields, ...own })`.
-// `status` is per arm, because each kind has its own status vocabulary.
-//
-// Adding an arm means:
-//   1. an arm validator below, added to `runsTableValidator`;
-//   2. an entry in every `Record<RunKind, ...>` in `backend/lib/runs.ts`, which
-//      TypeScript enforces.
+// Validators for the unified `runs` union table, discriminated on `kind`
+// (fields like `exportUnit`, `destination`, `coveredComponents`, `projectId`,
+// and `status` differ in type or meaning across kinds).
+// Adding a kind requires an arm in `runsTableValidator` and matching entries
+// in `backend/lib/runs.ts`.
 
 import { v } from '../server/runtime/values';
 import { gitRepoSourceFields } from './repoSourceFields';
@@ -203,24 +194,21 @@ export const runRepoSourceValidator = v.object({
   label: v.optional(v.string()),
 });
 
-// Set only for `repoSource.kind: 'folder'` (issue #244). Minted by the
-// module's `authorizeFolderServe`, hashed at rest, verified by the relay. See
-// `lib/folderRelay.ts`.
+// Set only for `repoSource.kind: 'folder'`. Minted by `authorizeFolderServe`,
+// hashed at rest, and verified by the relay. See `lib/folderRelay.ts`.
 export const folderRendezvousValidator = v.object({
   secretHash: v.string(),
   expiresAt: v.number(),
   mode: v.optional(v.union(v.literal('read'), v.literal('apply'))),
 });
 
-// Local mode only. The canonical absolute path of the folder the user chose,
-// recorded by the daemon on this machine. The worker reads the folder
-// directly from this path instead of over the relay. Team servers never set
-// it. See `lib/folderRelay.ts:recordLocalFolder`.
+// Local mode only. Canonical absolute path recorded by the daemon so the worker
+// reads the folder directly instead of over the relay. Team servers never set it.
 export const folderLocalFields = {
   folderLocalPath: v.optional(v.string()),
 };
 
-// ── Component import (issue #164) ────────────────────────────────────────────
+// ── Component import ─────────────────────────────────────────────────────────
 // Read one design-system component's source out of its repo and re-express it
 // as variant frames. The project it mints is the component's pending edit. See
 // `ARCHITECTURE.md`.
@@ -260,7 +248,7 @@ export const componentImportRunValidator = v.object({
   queuedUserPrompts: v.array(queuedUserPromptValidator),
 });
 
-// ── Preview build (issue #164) ───────────────────────────────────────────────
+// ── Preview build ────────────────────────────────────────────────────────────
 // One build per design system, covering every component with pending edits:
 // the export agent writes them into one tree, which is built and published onto
 // a preview design-system row. Not refinable.
@@ -290,10 +278,9 @@ export const previewBuildRunValidator = v.object({
   previewBundleHash: v.optional(v.string()),
 });
 
-// ── Proposal (issue #208) ────────────────────────────────────────────────────
+// ── Proposal ─────────────────────────────────────────────────────────────────
 // Read a project out of its Y.Doc, clone the repo read-only for grounding, and
-// publish an implementation plan to a destination. See
-// `ARCHITECTURE.md`.
+// publish an implementation plan to a destination. See `ARCHITECTURE.md`.
 
 export const proposalStatusValidator = v.union(
   v.literal('queued'),
@@ -368,7 +355,7 @@ export const proposalRunValidator = v.object({
   queuedUserPrompts: v.array(queuedUserPromptValidator),
 });
 
-// ── Export (issue #186) ──────────────────────────────────────────────────────
+// ── Export ───────────────────────────────────────────────────────────────────
 // Write production code into the repo and open a pull request, or, for a
 // folder-served design system, write it into the user's working tree. See
 // `ARCHITECTURE.md`.
@@ -418,11 +405,11 @@ export const exportRunValidator = v.object({
   // `handoff.assetsFolder`, then `DEFAULT_ASSETS_FOLDER`.
   assetsFolder: v.optional(v.string()),
   brief: v.optional(v.string()),
-  // Repo-relative locations this run may write to (issue #164, risk 7). Absent
-  // means unscoped. Server-resolved, never agent-settable.
+  // Repo-relative paths this run may write to. Absent means unscoped.
+  // Server-resolved, never agent-settable.
   allowedPathPrefixes: v.optional(v.array(v.string())),
-  // Where the tree comes from. `folder` is materialized over the #223 relay and
-  // the run ends by writing into that working tree instead of opening a PR.
+  // Where the tree comes from. `folder` is materialized over the folder relay
+  // and writes back to that working tree instead of opening a PR.
   repoSource: v.optional(runRepoSourceValidator),
   // Folder handoffs only. May carry `mode: 'apply'`, minted by
   // `componentEdits.authorizeFolderApply`.
@@ -444,8 +431,7 @@ export const exportRunValidator = v.object({
 // ── Journey import ───────────────────────────────────────────────────────────
 // Read a repo and rebuild its user journeys as projects. A survey parent lists
 // candidate journeys (`awaiting_pick`) and spawns one child run per pick
-// (`parentRunId`). A targeted run skips the survey. See
-// `ARCHITECTURE.md`.
+// (`parentRunId`). A targeted run skips the survey. See `ARCHITECTURE.md`.
 
 export const journeyImportRunValidator = v.object({
   kind: v.literal('journeyImport'),
@@ -462,23 +448,18 @@ export const journeyImportRunValidator = v.object({
     v.literal('surveying'),
     v.literal('awaiting_pick'),
     v.literal('building'),
-    // Project built, agent idle and ready for post-build refinement chat
-    // (Phase 3). Differs from `done` in that the conversation is still open.
+    // Project built; agent is idle and ready for refinement chat.
     v.literal('idle'),
-    // Frontend wrote this; the worker checks at each turn boundary and exits
-    // cleanly. Phase 4.
+    // Frontend requested cancel; worker checks at each turn boundary and exits.
     v.literal('cancel_requested'),
     v.literal('failed'),
     // Terminal: refinement window closed (or single-shot finished).
     v.literal('done'),
   ),
   repoSource: runRepoSourceValidator,
-  // Set only for kind: 'folder' (issue #223). A run-scoped rendezvous secret
-  // (stored hashed) that the user's daemon presents to the relay to prove it
-  // owns this run's serve side, plus its expiry. Minted by
-  // `authorizeFolderServe` (user-JWT gated); verified by the relay via
-  // `POST /api/folder-relay/verify`. The plaintext is returned to the daemon
-  // exactly once and never stored.
+  // Set only for `kind: 'folder'`. Hashed run-scoped rendezvous secret
+  // minted by `authorizeFolderServe` and verified by the relay via
+  // `POST /api/folder-relay/verify`. Plaintext is returned once and never stored.
   folderRendezvous: v.optional(folderRendezvousValidator),
   ...folderLocalFields,
   designSystemId: v.id('designSystems'),
@@ -532,8 +513,7 @@ export const journeyImportRunValidator = v.object({
   // journey-import runs (those never flag frames).
   prChangedFiles: v.optional(v.array(v.string())),
   // User-typed prompts queued while the agent is running. Drained at each
-  // turn boundary by the worker. Idempotent via per-prompt `consumedAt`.
-  // Phase 4 surface.
+  // turn boundary by the worker; idempotent via per-prompt `consumedAt`.
   queuedUserPrompts: v.array(queuedUserPromptValidator),
   codingAgent: v.optional(codingAgentValidator),
 });
@@ -541,8 +521,7 @@ export const journeyImportRunValidator = v.object({
 // ── Design-system import ─────────────────────────────────────────────────────
 // Read a repo and work out the manifest that builds it as a design system,
 // then publish. `publishing` without `publishingClaimedAtMs` is waiting for a
-// worker; with it, a worker is publishing. See
-// `ARCHITECTURE.md`.
+// worker; with it, a worker is publishing. See `ARCHITECTURE.md`.
 
 export const stagedBundleAssetValidator = v.object({
   path: v.string(),
@@ -574,64 +553,42 @@ export const dsImportRunValidator = v.object({
     v.literal('queued'),
     v.literal('analyzing'),
     v.literal('building'),
-    // Agent finished a successful build (or stopped after static analysis
-    // in Phase 1) and is waiting for the user to refine or publish.
+    // Agent finished a build and is waiting for the user to refine or publish.
     v.literal('idle'),
-    // Final-publish in flight: agent called finalize(), worker is creating
-    // the designSystems row + attaching the bundle.
+    // Final-publish in flight: worker is creating the designSystems row and
+    // attaching the bundle.
     v.literal('publishing'),
-    // Frontend wrote this; the worker exits cleanly at the next turn
-    // boundary.
+    // Frontend requested cancel; worker exits at the next turn boundary.
     v.literal('cancel_requested'),
     v.literal('failed'),
     v.literal('done'),
   ),
   repoSource: runRepoSourceValidator,
-  // Set only for kind: 'folder' (issue #223). A run-scoped rendezvous secret
-  // (stored hashed) the user's daemon presents to the relay to prove it owns
-  // this run's serve side, plus its expiry. Minted by `authorizeFolderServe`
-  // (user-JWT gated); verified by the relay via `POST /api/folder-relay/verify`.
-  // The plaintext is returned to the daemon exactly once and never stored.
+  // Set only for `kind: 'folder'`. Hashed run-scoped rendezvous secret
+  // minted by `authorizeFolderServe` and verified by the relay.
   folderRendezvous: v.optional(folderRendezvousValidator),
   ...folderLocalFields,
-  // A publish or refinement of a folder run that arrived before the folder
-  // was being served. The worker is not dispatched until it is: the next
-  // `authorizeFolderServe` performs the dispatch, and if none arrives within
-  // FOLDER_DISPATCH_WAIT_MS the run fails with a message naming the desktop
-  // app. Dispatching unconditionally made a publish from a plain browser
-  // wait 90 s at the relay for a peer that could never arrive (25 Sep 2026).
+  // Defers folder-run publish/refine dispatch until `authorizeFolderServe`
+  // runs; fails after `FOLDER_DISPATCH_WAIT_MS` if no local client serves it.
   pendingFolderDispatch: v.optional(
     v.object({
       kind: v.union(v.literal('publish'), v.literal('refine')),
       requestedAt: v.number(),
     }),
   ),
-  // Optional pre-pick — when set, the agent skips framework detection. When
-  // absent, the agent picks (React vs Vue) based on package.json deps and
-  // file extensions.
+  // Optional pre-pick; when absent, the agent detects React vs Vue from the repo.
   frameworkHint: v.optional(v.union(v.literal('react'), v.literal('vue'))),
-  // Agent's running best-guess at the import configuration. Written via
-  // `propose_config` partial-merge mutations. The UI's "Detected config"
-  // card reads from here and re-renders on each update.
-  // Field set lives in ./dsImportConfig so the `setProposedConfig`
-  // mutation's `patch` validator stays byte-identical to this column.
+  // Agent's running import config (written via `propose_config`). Field set
+  // lives in `./dsImportConfig` to stay identical to `setProposedConfig`.
   proposedConfig: v.optional(v.object(proposedConfigFields)),
-  // Per-component metadata the agent curates from the bundle's exports.
-  // The UI renders this as a grid; `included: false` entries are hidden
-  // from the final DS YAML's `scope:` + `components:` blocks.
-  //
-  // `props` mirrors a subset of `PropSchemaZ` in src/adapters/yamlSchema.ts
-  // — the agent emits the shape it can derive from source; the manifest
-  // renderer fills in baseline props (children / className / style) on
-  // every component so the Properties panel is never empty.
+  // Curated bundle exports; `included: false` entries are omitted from the
+  // final DS YAML. `props` mirrors a subset of `PropSchemaZ` (`yamlSchema.ts`).
   proposedComponents: v.optional(
     v.array(
       v.object({
         name: v.string(),
         description: v.string(),
-        // Longer Markdown usage prose the agent distils per component
-        // (when to use it vs. another, gotchas). Rendered into the
-        // manifest component's `usage:` field.
+        // Markdown usage prose rendered into the manifest component's `usage:` field.
         usage: v.optional(v.string()),
         included: v.boolean(),
         snippet: v.optional(v.string()),
@@ -675,11 +632,7 @@ export const dsImportRunValidator = v.object({
       }),
     ),
   ),
-  // Each call to `try_build` records an attempt here, with phase + ok flag
-  // + classified error info on failure. The UI's "Build attempts" panel
-  // lists these in order. Hard-capped at MAX_BUILD_ATTEMPTS in the worker
-  // to keep cost bounded; see daemon/core/src/live_source/build_loop.rs
-  // for the classifier the worker reuses.
+  // Ordered `try_build` attempts (capped at MAX_BUILD_ATTEMPTS in the worker).
   buildAttempts: v.optional(
     v.array(
       v.object({
@@ -699,34 +652,22 @@ export const dsImportRunValidator = v.object({
       }),
     ),
   ),
-  // Snapshot of `proposedConfig` from the most recent successful build,
-  // used as the canonical input to the final publish. Lets the user keep
-  // iterating without losing the last-known-good config.
+  // Snapshot of `proposedConfig` from the most recent green build, used as the
+  // canonical input to final publish.
   lastSuccessfulConfig: v.optional(v.any()),
-  // Rendered config files served to the user via the "Download config
-  // files" CTA. Populated once at least one successful build has landed.
-  // statecraftYaml: the CI-publish manifest (committable to the repo);
-  // dsYaml: the workspace's design-system YAML (`<slug>.yaml`).
+  // Rendered config files (`statecraftYaml` for CI, `dsYaml` for the workspace).
   generatedManifest: v.optional(
     v.object({
       statecraftYaml: v.string(),
       dsYaml: v.string(),
     }),
   ),
-  // Clean publish-ready bundle uploaded by the worker at `finalize` time from
-  // the last green `try_build`. When `publishToWorkspace` sees a matching
-  // `buildConfigHash` and every `scope:` component in `bundleExports`, it
-  // attaches these storage IDs directly to the new `designSystems` row and
-  // finishes in <1s without claiming a publish worker or re-reading a folder.
+  // Clean bundle staged at `finalize`. When `buildConfigHash` matches and all
+  // scoped components are exported, `publishToWorkspace` attaches it directly.
   stagedBundle: v.optional(stagedBundleValidator),
-  // Per-component render-validation status from the last successful
-  // try_build's headless render check (worker mounts each included
-  // component against the built bundle inside the frame wrapper). The
-  // idle-review UI badges each component green/amber from this. Written
-  // independently of `proposedComponents` (which the agent fully replaces
-  // on every edit) so render status survives the agent's component edits.
-  // `status: 'error'` carries the render exception in `message`; 'skipped'
-  // means the check couldn't run (Vue / old CLI / harness fault).
+  // Headless render-check status per component from the last green `try_build`.
+  // Stored separately from `proposedComponents` so it survives full-array
+  // component edits by the agent.
   componentRenderStatus: v.optional(
     v.array(
       v.object({
@@ -745,37 +686,20 @@ export const dsImportRunValidator = v.object({
   // Set on finalize() — the `designSystems` row the import minted.
   finalDesignSystemId: v.optional(v.id('designSystems')),
   classifiedHint: v.optional(v.string()),
-  // A command the failed build offers the user to run, such as the folder's
-  // install command. Set only with `lastError`, and cleared with it. The run
-  // page shows it with a button in Local mode, and as text on a team server.
+  // Setup command offered on a failed build; set and cleared alongside `lastError`.
   lastErrorCommand: v.optional(setupCommandValidator),
-  // The `currentPhase` we last told the user about, via
-  // `dsImportNotify.reconcile`. Terminal writes on this table are scattered
-  // across five files with no shared writer beneath them, and two of the
-  // failure paths (boot sweep + envelope failure) can fire against the same
-  // row, so the notifier is idempotent by comparing this rather than by
-  // trusting its call sites to fire once.
+  // Last `currentPhase` notified via `dsImportNotify.reconcile`; keeps
+  // notifications idempotent when multiple terminal paths race on the same row.
   notifiedPhase: v.optional(v.string()),
-  // Set by the `publish` claim (`workerClaims.ts`) when the worker takes a
-  // run in `publishing`, so the real publish (install, build, upload, attach
-  // via `publishLiveManifestViaToken`) can proceed. Until it is set the row is
-  // waiting to be claimed; once set the worker holds it. Cleared on terminal
-  // transitions (`completePublishRun` / `failPublishRun`) so a retry can
-  // re-claim. A publish the worker held when it stopped is failed by the boot
-  // sweep.
+  // Set by `workerClaims.ts` when a worker claims a `publishing` row; cleared
+  // on `completePublishRun` / `failPublishRun` so retries can re-claim.
   publishingClaimedAtMs: v.optional(v.number()),
-  // Set only on rows minted by `prReviewRuns.spawnDsBuildChild`. When set,
-  // (a) `prepareImportDesignSystemRow` stamps the new `designSystems` row
-  // with `prReviewRunId` (the ephemeral marker) and uses a unique slug so
-  // the canonical workspace slug isn't disturbed; (b) `completePublishRun`
-  // and `failPublishRun` additionally patch the parent `prReviewRuns` row's
-  // `dsBuildStatus` + `dsRowOverrideId` so the parent worker's poll loop
-  // advances; (c) `cancelChildren` on the parent cascades cancellation to
-  // this row.
+  // Set on rows spawned by `prReviewRuns.spawnDsBuildChild`: stamps the minted
+  // DS row with `prReviewRunId`, patches parent `dsBuildStatus`/`dsRowOverrideId`
+  // on completion, and cascades parent cancellation.
   prReviewParentId: v.optional(v.id('runs')),
-  // Set with `prReviewParentId` when the review is of a checkout on this
-  // machine and its manifest is not at the checkout root: the manifest's path
-  // relative to the checkout, such as `packages/ui/statecraft.yaml`.
+  // Set with `prReviewParentId` for local checkouts whose `statecraft.yaml` is
+  // not at the repo root (path relative to the checkout).
   prReviewManifestPath: v.optional(v.string()),
 });
 
@@ -793,69 +717,44 @@ export const prReviewRunValidator = v.object({
   // create time; the GitHub Action does not pass it. Absent on a review
   // started by `statecraft pr-review`, which is signed in as the user.
   createdByTokenId: v.optional(v.id('workspaceApiTokens')),
-  // Set on a review of a checkout on this machine (`statecraft pr-review`,
-  // Local mode only). The worker reads the change from this folder instead of
-  // the host: the diff is the working tree against `baseSha`, and the render
-  // runs read the same folder. `baseRef` is the ref the user gave, for display.
-  // `manifestPath` is the design system's `statecraft.yaml`, relative to the
-  // checkout, when it is not at the root. The design system build reads it.
+  // Local mode (`statecraft pr-review`): worker reads the working tree diff
+  // against `baseSha` from this folder instead of cloning from the host.
+  // `manifestPath` is relative to the checkout when not at the root.
   localCheckout: v.optional(
     v.object({ path: v.string(), baseRef: v.string(), manifestPath: v.optional(v.string()) }),
   ),
-  // The repo, as its host addresses it: `owner/name` on GitHub, a possibly
-  // nested path on GitLab. Indexed alongside workspaceId + provider +
-  // prNumber for upsert.
+  // Host-specific repo path (`owner/name` on GitHub; possibly nested on GitLab).
   repo: v.string(),
-  // Issue #207 Phase 3. Absent ⇒ 'github', so every pre-existing row is
-  // unchanged.
-  //
-  // This field is part of the upsert index. `repo` was the only namespace, so
-  // a GitHub PR #42 on `acme/web` and a GitLab MR !42 on `acme/web` would
-  // upsert onto the same row, one review overwriting the other. The original
-  // issue proposed reusing the prNumber slot for the MR iid to preserve the
-  // index, which would not have fixed this.
+  // Absent defaults to `'github'`. Part of the upsert index so GitHub PR #42
+  // and GitLab MR !42 on the same `repo` do not collide.
   provider: v.optional(v.union(v.literal('github'), v.literal('gitlab'))),
   // Set with provider 'gitlab'. Absent ⇒ github.com.
   host: v.optional(v.string()),
-  // The PR number, or the merge-request iid: the host's own identifier for
-  // this change. The sticky comment and the upsert both key on it.
+  // Host change identifier (PR number or MR iid).
   prNumber: v.number(),
   baseSha: v.string(),
   headSha: v.string(),
-  // Optional scope hint from the Action's `with: scope: …` input. Free-
-  // text passed into the survey agent's system prompt to narrow what
-  // journeys it bothers enumerating.
+  // Optional free-text scope hint passed to the survey agent.
   scope: v.optional(v.string()),
-  // Workspace's DS (same `framework` rule as journey-import — DS picks
-  // the project framework). Pinned at create time so a workspace adding
-  // a new DS mid-PR doesn't change rendering.
+  // Pinned at create time so adding a workspace DS mid-PR doesn't change rendering.
   designSystemId: v.id('designSystems'),
   framework: v.union(v.literal('react'), v.literal('vue')),
   status: v.union(
     v.literal('queued'),
     v.literal('cloning_repo'),
     v.literal('surveying'),
-    // `building_ds` is only entered when the diff touched DS source files
-    // (see `services/journey-worker/src/prReview/dsDiffCheck.ts`). Sits
-    // between `surveying` and `rendering`; on `done` the parent transitions
-    // forward, on `failed` the whole run fails before any journey-import
-    // child is spawned.
+    // Entered between `surveying` and `rendering` when the diff touches DS source.
     v.literal('building_ds'),
     v.literal('rendering'),
     v.literal('cancel_requested'),
     v.literal('failed'),
     v.literal('done'),
   ),
-  // DS-build child id, set when the survey detected DS source changes and
-  // `spawnDsBuildChild` ran. Points at the DS-import run that
-  // the existing publish-claim worker picks up and runs as if it were a
-  // normal DS-import publish — the only difference is the row carries
-  // `prReviewParentId` so its terminal handlers patch this row.
+  // DS-build child (`dsImport` row with `prReviewParentId`) spawned when the
+  // diff touches DS source files.
   dsBuildChildId: v.optional(v.id('runs')),
-  // Coarse rollup of the DS-build child's status — surfaced via
-  // `pollStatusByToken` so the GitHub Action's sticky-comment writer can
-  // distinguish "DS build failed" from "journey render failed". Patched by
-  // `completePublishRun` / `failPublishRun` on the child's terminal.
+  // Coarse DS-build rollup surfaced via `pollStatusByToken` for PR comments;
+  // patched by `completePublishRun` / `failPublishRun`.
   dsBuildStatus: v.optional(
     v.union(
       v.literal('queued'),
@@ -864,26 +763,13 @@ export const prReviewRunValidator = v.object({
       v.literal('failed'),
     ),
   ),
-  // The ephemeral `designSystems` row the DS-build child minted, when
-  // applicable. Journey-import children spawned by this run carry this id
-  // as `designSystemId` instead of the canonical `designSystemId` above, so
-  // the agent's component palette + render bundle both come from the PR's
-  // checkout. Cleared by `cleanupEphemeralDs` on parent terminal; the
-  // underlying row is deleted in the same mutation. Absent when the diff
-  // didn't touch DS source.
+  // Ephemeral `designSystems` row built from the PR checkout; journey-import
+  // children render against this instead of `designSystemId`. Cleared on cleanup.
   dsRowOverrideId: v.optional(v.id('designSystems')),
-  // Which side built (or will build) the ephemeral DS for this run.
-  //   - 'worker' (default, v1): the journey-worker decides via
-  //     `dsDiffCheck` post-survey and spawns `spawnDsBuildChild` if needed.
-  //   - 'runner' (v2): the GitHub Action runner did the build before
-  //     posting `/api/pr-reviews/run` and supplied `dsRowOverrideId` via
-  //     the create call. The worker skips its own build branch.
-  // Set by `_createFromHttp` from the action's request body; absent on
-  // rows created before v2 shipped, treated as 'worker' for compat.
+  // `'worker'` (default) runs worker-side `dsDiffCheck` + `spawnDsBuildChild`;
+  // `'runner'` uses a runner-built ephemeral DS passed via `_createFromHttp`.
   buildMode: v.optional(v.union(v.literal('worker'), v.literal('runner'))),
-  // Journeys the survey agent identified as touched by the diff. Each
-  // entry persists across re-runs so the next push's survey can re-use
-  // the same slug → projectId mapping.
+  // Journeys identified by the survey agent as touched by the diff.
   surveyedJourneys: v.array(
     v.object({
       slug: v.string(),
@@ -893,8 +779,8 @@ export const prReviewRunValidator = v.object({
       estStateCount: v.number(),
     }),
   ),
-  // Affected journeys the review did not render, because the component-use
-  // check found more than it renders. They are also in `surveyedJourneys`.
+  // Affected journeys not rendered because the component-use check exceeded the
+  // render cap. Also present in `surveyedJourneys`.
   notRenderedJourneys: v.optional(
     v.array(
       v.object({
@@ -903,19 +789,15 @@ export const prReviewRunValidator = v.object({
       }),
     ),
   ),
-  // Slug → projectId from the most recent successful run. The survey
-  // agent gets these slugs as a hint so it can re-use them where the
-  // journey still applies; the render phase reuses the existing project
-  // (clear + re-extract) rather than minting a duplicate.
+  // Slug → projectId from the prior run so subsequent pushes reuse projects
+  // and keep PR preview URLs stable.
   previousJourneys: v.array(
     v.object({
       slug: v.string(),
       projectId: v.id('projects'),
     }),
   ),
-  // Final preview links posted to the PR comment. One entry per
-  // affected journey; populated by `recordPreviewLinks` when the worker
-  // finishes rendering.
+  // Final preview links posted to the PR comment.
   previewLinks: v.array(
     v.object({
       projectId: v.id('projects'),
@@ -923,9 +805,7 @@ export const prReviewRunValidator = v.object({
       journeyName: v.string(),
     }),
   ),
-  // Live-intervention queue (currently unused for PR-review since runs
-  // are short-lived and triggered by CI, but kept for parity with the
-  // journey-import shape — and for future "kick the agent" surfaces).
+  // Unused for PR-review runs; kept for parity with the journey-import shape.
   queuedUserPrompts: v.array(queuedUserPromptValidator),
 });
 

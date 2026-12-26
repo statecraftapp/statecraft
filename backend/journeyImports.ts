@@ -50,26 +50,10 @@ import { bundleUrlsForWorker } from './lib/bundlePeers';
 const KIND = 'journeyImport' as const;
 const runIdArg = v.id('runs');
 
-// -----------------------------------------------------------------------------
-// Run lifecycle
-//
-//   queued ────────────────┐
-//     │                    │ (survey mode only)
-//     │ (single shot)      ▼
-//     │                surveying ──► awaiting_pick ──► (frontend writes N
-//     │                                                child rows back to
-//     │                                                queued)
-//     ▼
-//   building ──► idle ◄────── (Phase 3 refinement chat keeps cycling)
-//     │           │
-//     │           ▼
-//     │         done   (terminal; refinement window closed)
-//     │
-//     ├──► failed   (terminal-ish; user can retry by re-creating)
-//     │
-//     └──► cancel_requested ──► idle | failed   (cancel while the worker holds it;
-//                                               otherwise `cancel` ends it directly)
-// -----------------------------------------------------------------------------
+// Run lifecycle:
+//   queued ─► (single-shot) building ─► idle ◄── (refinement loops) ─► done
+//          └► (survey) surveying ─► awaiting_pick ─► (spawns queued children)
+//   any active ─► failed | (cancel_requested ─► idle | failed)
 
 // -----------------------------------------------------------------------------
 // User-facing: create / cancel / append queued prompts / mark journeys picked
@@ -115,16 +99,10 @@ export const create = mutation({
     // resource kind doesn't need a migration), strict here so we never
     // queue a run the worker can't act on.
     if (args.repoSource.kind === 'folder') {
-      // Issue #223: folder import. It needs no GitHub install and no path:
-      // the user's daemon serves files on demand over the relay socket, and
-      // the real path stays on their machine. All we keep is an optional
-      // display `label`.
+      // Folder import: daemon serves files on demand over the relay socket;
+      // the real path stays on the user's machine and only `label` is stored.
     } else if (args.repoSource.kind === 'git') {
-      // Issue #207: any HTTPS git host, reached with a stored credential. The
-      // host is SSRF-guarded and the credential's existence is checked here.
-      // Unlike GitHub, where a public repo clones anonymously and a missing
-      // install only matters for private ones, a non-GitHub host is on this
-      // list only because the user connected it.
+      // Non-GitHub HTTPS git host: SSRF-guarded and credential-checked up front.
       const checked = await assertGitRepoSource(ctx, member.userId, args.repoSource, 'journey-import');
       // The checked path, so a path typed as `group/name.git` is not
       // cloned as `group/name.git.git`.
@@ -198,44 +176,17 @@ export const create = mutation({
   },
 });
 
-// -----------------------------------------------------------------------------
-// Folder-import rendezvous (issue #223)
-//
-// The daemon on the user's machine serves the chosen folder's files to the
-// agent worker over a run-scoped relay socket. Two independent sides connect to
-// the always-on relay, which bridges them by `runId`:
-//
-//   - the serve side (the user's daemon) authenticates with a short-lived
-//     rendezvous secret minted here (user-JWT gated, run-ownership checked);
-//   - the worker side authenticates with its `journey:run` service token plus
-//     the run's current `attemptId`.
-//
-// The relay does not trust either side blindly. It calls `_verifyFolderRelay`
-// (via `POST /api/folder-relay/verify`) for each side and only bridges a
-// serve+worker pair that name the same run and each verify. One user's
-// worker can never be paired to another user's daemon socket.
-// -----------------------------------------------------------------------------
-
-// User-JWT gated. Called by the daemon (through the desktop bridge) right
-// before it dials the relay. Verifies the caller owns this folder-import run,
-// mints a fresh rendezvous secret, stores only its hash on the row, and hands
-// back the plaintext + the relay endpoint exactly once.
+// Folder-import rendezvous: the relay bridges the user's daemon (authed via a
+// short-lived secret minted by `authorizeFolderServe`, hash-stored on the run)
+// and the worker (`journey:run` token + `attemptId`), verifying each side via
+// `POST /api/folder-relay/verify` (`backend/folderRelay.ts`) before bridging.
 export const authorizeFolderServe = makeRunAuthorizeFolderServe(KIND);
-
-// The relay's per-side verify (`_verifyFolderRelay`) lives in
-// backend/folderRelay.ts.
 
 export const cancel = makeRunCancel(KIND);
 
-// Phase 3 — refinement. After a build lands in `idle` the user can type a
-// follow-up instruction; we append it as a turn and flip the run back to
-// `queued` so the next worker poll re-claims it. The worker detects
-// refinement at claim time by observing the existing `projectId` and skips
-// project mint, hydrates its local Y.Doc with prior yjsUpdates, and runs
-// the agent with a refinement prompt that includes the current state.
-//
-// Distinct from `appendQueuedPrompt` (Phase 4) — that's for queueing
-// instructions during an active build. Refinement is post-build only.
+// Post-build refinement (distinct from `appendQueuedPrompt`, which queues
+// mid-build). Appends a user turn and flips `idle` → `queued`; the worker
+// detects the existing `projectId` and hydrates the prior Y.Doc before running.
 export const submitRefinement = mutation({
   args: {
     runId: runIdArg,
@@ -261,10 +212,6 @@ export const submitRefinement = mutation({
         message: 'Refinement only works on runs that successfully minted a project.',
       });
     }
-    // Find the next turnIndex by counting the existing turns. Cheaper than
-    // an order-desc fetch since we already need a row count for the count
-    // display, but we don't expose it on the public surface yet — keep it
-    // local.
     const nextIdx = (await lastRunTurnIndex(ctx, runId)) + 1;
     await appendRunTurn(ctx, runId, {
       turnIndex: nextIdx,
@@ -510,44 +457,23 @@ export const getDsForRun = query({
       // app-wide base styles the canvas already applies via the frame.
       // Defaults false for rows published before the column / without a frame.
       hasFrame: ds.hasFrame ?? false,
-      // Bundle download URLs the worker uses for the Phase-3 post-flight
-      // headless render check. Null when this DS has no published bundle
-      // yet (rare for the live source kind that journey-import targets,
-      // but possible for `kind: none` / `css` DSes).
+      // Bundle download URLs for the worker's post-flight headless render check
+      // (null if no published bundle exists yet).
       bundleJsUrl,
       bundleCssUrl,
-      // Repo-relative path to the manifest that builds this DS. The journey
-      // agent's deterministic chrome pre-read roots its candidate paths at
-      // this file's directory: for a Vue app living in `ui/` or `frontend/`
-      // inside a larger repo, root-relative candidates find nothing at all,
-      // and the agent starts with no layout source in context. This comes
-      // from declared config rather than a heuristic. Null for rows
-      // published before the column.
+      // Repo-relative manifest path; the worker roots layout chrome pre-reads at
+      // this directory (needed for nested apps in e.g. `ui/` or `frontend/`).
       manifestPath: ds.manifestPath ?? null,
     };
   },
 });
 
-// Worker-facing action that returns a fresh GitHub App installation access
-// token for the run's repo. Service-token gated. Installation tokens expire
-// in 1 hour; caching lives in `backend/githubApp.ts` and is transparent to
-// callers. The worker only ever sees plaintext tokens, never ciphertext or
-// the App's private key.
-//
-// Return contract — kept compatible with the prior OAuth-token shape so the
-// worker's `requiresReconnect` branch still surfaces a usable error:
-//   - null                                       → no installation matches
-//                                                  the run's repo owner
-//   - { accessToken: null, requiresReconnect: true }
-//                                                → installation exists but
-//                                                  is suspended
-//   - { accessToken: string, requiresReconnect: false, scope: 'installation' }
-//                                                → token ready to use
-//
-// In-scope-but-not-this-repo case (selected install with a repo subset that
-// excludes the requested repo) intentionally still returns a token: GitHub
-// will 404 on the clone, surfacing as a normal clone error. Adding a pre-
-// flight check here would mean another network call per run for little gain.
+// Service-token-gated GitHub App / git credential for the run's repo (cached in
+// `backend/githubApp.ts`; worker only receives plaintext tokens).
+// Returns: `null` (no install), `{ accessToken: null, requiresReconnect: true }`
+// (suspended), or `{ accessToken, requiresReconnect: false, scope }`.
+// Repos excluded from a selected install still return a token so clone 404s
+// with the normal "install the App" error without an extra preflight request.
 export const getRepoCredentialForRun = action({
   args: {
     serviceToken: v.string(),
@@ -561,13 +487,8 @@ export const getRepoCredentialForRun = action({
       serviceToken,
       runId,
     });
-    // Read-only (issue #210 Finding 4): journey-import only clones.
-    //
-    // `scopeToRepo: false` is deliberate and is the one place the import family
-    // differs from the outbound one. An install-wide read token preserves the
-    // long-standing in-scope-but-not-this-repo → clone-404 → "install the App"
-    // path; failing here instead would swap an actionable message for a vaguer
-    // one. A leaked token still can't write.
+    // Read-only: journey-import only clones. `scopeToRepo: false` is deliberate
+    // so an excluded repo hits the clone-404 → "install the App" UX path.
     return resolveRepoCredential(ctx, resolved.userId, resolved.repoRef, {
       permissions: { contents: 'read', metadata: 'read' },
       scopeToRepo: false,
@@ -603,14 +524,8 @@ export const _findServerInstallationForOwner = internalQuery({
     findServerInstallationForOwner(ctx, userId, accountLogin),
 });
 
-// Worker-scoped: drain unconsumed queuedUserPrompts. Returns the prompts
-// to inject into the agent's next-turn user message and marks them with
-// `consumedAt` so two worker polls (or a re-run) don't double-inject. The
-// mutation is idempotent: calling twice in a row returns an empty array
-// the second time.
-//
-// Called by the agent loop between turns (after writing tool_results,
-// before the next messages.create). See Phase 4 plan.
+// Worker-scoped: idempotently drain unconsumed `queuedUserPrompts` between turns
+// and stamp `consumedAt` so retries don't double-inject.
 export const drainQueuedPrompts = makeRunDrainQueuedPrompts(KIND);
 
 // Worker-scoped lightweight status read. Used at turn boundaries to check
@@ -618,21 +533,13 @@ export const drainQueuedPrompts = makeRunDrainQueuedPrompts(KIND);
 // includes the journeys[] array — potentially large in survey runs).
 export const getRunStatus = makeRunGetStatus(KIND);
 
-// Worker-scoped hydration of a run's project Y.Doc, split into a metadata
-// query plus a chunked bytes query. Used by Phase 3 refinement: when a
-// refinement run is claimed, the worker lists the update ids in creation
-// order, then fetches the bytes in chunks. Each Backend query stays under the
-// 16 MB per-execution read limit; a single all-at-once fetch would throw
-// "Too many bytes read" on a heavily-edited project. The worker applies the
-// updates in order, then makes its appends. Without hydration the new
-// appends record no left-origin and the CRDT places them at unpredictable
-// positions in the canvas's state ordering. Service-token gated, bypassing
-// the user-auth gate on `yjsUpdates:listIdsForProject`.
+// Service-token-gated Y.Doc hydration for refinement runs (metadata list +
+// chunked byte fetches). The worker replays updates in creation order before
+// appending so CRDT left-origins stay consistent.
 export const { listYjsIdsForRun, getYjsBytesForRun } = makeRunYjsReads(KIND);
 
-// Worker-scoped fetch of a run's transcript turns. Used by Phase 3
-// refinement to pluck the latest user/message turn (the refinement prompt)
-// at the start of a refinement run.
+// Worker-scoped fetch of a run's transcript turns (used to read the latest
+// refinement prompt).
 export const getTurnsForRun = makeRunGetTurns(KIND);
 
 // Append a transcript turn. The worker calls this after each agent
@@ -723,10 +630,8 @@ export const mintProjectForRun = mutation({
       description,
       designSystemId: run.designSystemId,
       version: 1,
-      // The worker populates states/transitions via yjs updates during the run;
-      // the body is not persisted (issue #196). `flushProjectBody` (called from
-      // `ProjectMutator.flushBody` in the worker's terminal `finally` block)
-      // refreshes these Home-list counts from the final projection.
+      // States/transitions are populated via yjs updates; `flushProjectBody`
+      // refreshes these Home-list counts at the end of the run.
       statesCount: 0,
       transitionsCount: 0,
       createdBy: run.userId,
@@ -736,12 +641,8 @@ export const mintProjectForRun = mutation({
       source,
       prContext,
     });
-    // Seed the collaborative log at mint (issue #196) so the project's yjs log
-    // is non-empty before the agent appends any update, the same guarantee
-    // `projects.create` gives manually-created projects. The body is empty at
-    // mint, so this is an empty (but valid) snapshot; the worker's subsequent
-    // `appendYjsUpdate` calls build on top of it. `seedYjsForRun` then becomes
-    // an idempotent no-op (its empty-log guard sees this row).
+    // Seed an empty-but-valid yjs snapshot at mint so the log is non-empty
+    // before the agent appends updates (making `seedYjsForRun` an idempotent no-op).
     // includes-trash: the row was just made or is being seeded.
     const seedRow = await ctx.db.get(projectId);
     if (seedRow) await insertSeedSnapshotRow(ctx, seedRow, '', `agent:${runId}`);
@@ -752,29 +653,10 @@ export const mintProjectForRun = mutation({
   },
 });
 
-// Seed an empty-but-valid initial Y.Doc snapshot into `yjsUpdates`. Idempotent.
-// The worker calls this after `mintProjectForRun`. Since #196 `mint` already
-// seeds the log, this is normally a guarded no-op; it stays as a defensive
-// fallback for a mint that somehow left the log empty. An empty snapshot is
-// correct: the agent's subsequent `appendYjsUpdate` calls build the real
-// content on top of it, and the body no longer exists.
+// Idempotent fallback to seed an empty Y.Doc snapshot if mint left the log empty.
 export const { seedYjsForRun, appendYjsUpdate, flushProjectBody } = makeRunYjsWrites(KIND);
 
-// -----------------------------------------------------------------------------
-// Dev-only: get a run's status from the Backend CLI without user auth.
-//
-//   npx backend run journeyImports:_devGetStatus '{"runId":"<id>"}'
-//
-// Returns null if the run doesn't exist, otherwise a compact status payload.
-// Use this from a Monitor until-loop to wait for a terminal state in smoke
-// tests:
-//
-//   until [[ "$(npx backend run journeyImports:_devGetStatus '{"runId":"<id>"}' \
-//     | grep status | grep -oE 'idle|done|failed')" ]]; do sleep 2; done
-//
-// Remove (or gate behind admin auth) once Phase 1d exposes per-run status
-// via the existing `getById` query under user auth.
-// -----------------------------------------------------------------------------
+// Internal dev helper: returns a compact status payload for a run (or null).
 export const _devGetStatus = internalQuery({
   args: { runId: runIdArg },
   handler: async (ctx, { runId }) => {
@@ -792,11 +674,7 @@ export const _devGetStatus = internalQuery({
   },
 });
 
-// Dev helper — list the N most-recently-created runs, with a compact
-// status. Useful for picking up the runId of "the latest" run when
-// investigating a fresh PR-review or smoke test.
-//
-//   npx backend run journeyImports:_devListRecent '{"limit":5}'
+// Internal dev helper: list the N most-recently-created runs with compact status.
 export const _devListRecent = internalQuery({
   args: { limit: v.optional(v.number()) },
   handler: async (ctx, { limit }) => {
@@ -817,11 +695,7 @@ export const _devListRecent = internalQuery({
   },
 });
 
-// Dev-only dump of every turn for one run. Mirrors `_devGetStatus`. Use
-// from `npx backend run` when investigating an agent run without going
-// through the auth-gated `listTurns` query.
-//
-//   npx backend run journeyImports:_devListTurns '{"runId":"<id>"}'
+// Internal dev helper: dump every turn for a run without user-auth gating.
 export const _devListTurns = internalQuery({
   args: { runId: runIdArg },
   handler: async (ctx, { runId }) => {
@@ -836,28 +710,7 @@ export const _devListTurns = internalQuery({
   },
 });
 
-// -----------------------------------------------------------------------------
-// Dev-only: seed a queued run from the Backend CLI for smoke tests.
-//
-//   npx backend run journeyImports:_devCreateRun --args '{
-//     "workspaceId": "...",
-//     "userId": "...",
-//     "designSystemId": "...",
-//     "framework": "react",
-//     "repoSource": { "kind": "github", "repo": "owner/name" },
-//     "targetedJourney": { "name": "Test", "summary": "Smoke test" }
-//   }'
-//
-// Bypasses requireMembership / assertWorkspaceWritable because `backend run`
-// has no authenticated user. Internal mutation — not callable from clients.
-// REMOVE this once Phase 1d's frontend route can seed runs via the normal
-// `create` mutation.
-// -----------------------------------------------------------------------------
-// -----------------------------------------------------------------------------
-// Dev-only: submit a refinement prompt from the Backend CLI for smoke tests.
-// Bypasses user-auth like `_devCreateRun`. Same shape as the user-facing
-// `submitRefinement` minus the membership / entitlement checks.
-// -----------------------------------------------------------------------------
+// Internal dev helper: submit a refinement prompt for smoke tests without user auth.
 export const _devSubmitRefinement = internalMutation({
   args: {
     runId: runIdArg,

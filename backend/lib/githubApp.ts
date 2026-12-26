@@ -8,7 +8,7 @@ import { githubApiUrl } from './providerUrls';
 // from this App's private key to clone repos and read PR metadata; sign-in
 // stays on the OAuth path because installation tokens cannot identify a user.
 //
-// Env vars (set with `npx backend env set`):
+// Env vars (see `.env.example`):
 //   GITHUB_APP_ID            — numeric ID from the App's settings page
 //   GITHUB_APP_PRIVATE_KEY   — PEM contents (PKCS8 or RSA, multi-line OK)
 //   GITHUB_APP_WEBHOOK_SECRET — random hex, must match the App's webhook secret

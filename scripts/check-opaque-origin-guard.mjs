@@ -1,38 +1,12 @@
-// Assert the frame's opaque-origin guard does exactly what it claims, in a REAL
-// browser, in a REAL `about:srcdoc` document.
-//
-// Why this exists: `about:srcdoc` has an opaque origin, so
-// `window.location.origin` is the STRING "null" and the very ordinary
-// `new URL(href, window.location.origin)` throws `TypeError: Invalid base URL`.
-// Khan Academy's Wonder Blocks does that on every render, so the frame died on
-// the first `<Link>` (issue #299).
-//
-// Every part of that is browser behaviour. jsdom builds its window with a real
-// URL, so the render harness cannot see the failure or its fix and a unit test
-// would only be testing a mock. So this loads the REAL guard source into a REAL
-// srcdoc frame and checks five things:
-//
-//   1. The premise still holds — WITHOUT the guard, `new URL(x, location.origin)`
-//      throws in srcdoc. If a browser ever stops, the guard is dead weight and
-//      this is how we find out.
-//   2. `location.origin` genuinely CANNOT be repaired directly. Issue #299's
-//      preferred fix was to give the frame a usable origin; `Location`'s members
-//      are `[LegacyUnforgeable]`, so `defineProperty` throws. This assertion is
-//      why the guard patches `URL` instead, and it is what tells us if that ever
-//      changes.
-//   3. WITH the guard, the same call resolves against the parent's URL.
-//   4. The guard is inert where the base is already usable: a real base is not
-//      swapped for `document.baseURI`, and `URL` identity survives
-//      (`instanceof`, and the statics a design system actually calls).
-//   5. A genuinely bad call still throws. A guard that makes every URL work
-//      hides real bugs.
-//
-// Run in Chromium and WebKit. WebKit because that is the browser this project
-// is actually used in.
-//
-// NOT in `npm run check`: it needs Playwright via the worker
-// (`npm --prefix services/journey-worker install`). Run it when touching the
-// guard. Mirrors the `check-history-guard` arrangement.
+// Verifies `src/components/frameHost/opaqueOriginGuard.ts` in real Chromium and
+// WebKit `about:srcdoc` frames (jsdom assigns a real URL and cannot exercise
+// opaque origins). Checks:
+//   1. Unguarded `new URL(x, location.origin)` throws `TypeError` in srcdoc.
+//   2. `location.origin` is unforgeable (why the guard patches `URL`).
+//   3. Guarded calls resolve against the parent `baseURI`.
+//   4. Valid bases, `instanceof URL`, and `URL` statics are unaffected.
+//   5. Genuinely bad URLs and `null` bases still throw.
+// Not in `npm run check` (requires Playwright from `services/journey-worker`).
 
 import { createRequire } from 'node:module'
 import { createServer } from 'node:http'

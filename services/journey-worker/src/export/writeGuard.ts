@@ -66,52 +66,14 @@ export function canonicalizeRel(relPath: string): string {
 }
 
 // Returns ok:false + a self-correctable reason when `relPath` may not be
-// written. `allowDependencyChanges` is the only user-set escape hatch (opens
-// package.json + lockfiles); it comes from the run row, never the agent.
+// written. `allowDependencyChanges` comes from the run row, never the agent.
 //
-// `allowedPathPrefixes` confines writes to one or more repo subtrees (issue
-// #164, risk 7). Every other rule here is kind-based (extension,
-// sensitive-name, dependency-class) and says nothing about where in the repo a
-// write lands. That's fine for a normal export, which legitimately adds a route
-// or component wherever the repo's conventions put one.
-//
-// It is not enough for a component-edit run. Per `agent-security.md`, the
-// primary defense across every agent loop is that output passes through
-// `validateStateCode`'s component allow-list, and editing component source
-// leaves that path entirely, producing the design system every project in the
-// workspace renders against. That matters most for preview runs, which build
-// and serve that output to the whole workspace with no human reading a diff;
-// a pull request at least gets reviewed.
-//
-// Scope to the design system's source tree, not to one component file: a
-// file-level scope is both too weak and too strong.
-//
-// Too weak, because an agent that can rewrite `Button.tsx` is already rewriting
-// the bundle every project in the workspace renders against; the marginal
-// containment a file scope adds over a tree scope is small.
-//
-// Too strong, because a component's implementation legitimately spans files:
-// shadcn's `Dialog` splits into Header/Content/Footer, a component pairs with a
-// co-located stylesheet, and private internals (the unexported helpers that
-// inlining flattens into the frames, since they don't exist in a frame's
-// environment) often live in their own module. Editing a flattened internal
-// means writing the file it came from. (Design-system-scoped children are a
-// different case: those stay as `<Button/>` references in the frames precisely
-// so they remain their own components, and edits to them belong to their own
-// component project.) The set of files one change touches therefore isn't
-// knowable at mint time.
-//
-// The honest boundary is "inside the design system" vs "elsewhere in the repo".
-// Anything outside is a repo change that deserves an ordinary, human-reviewed
-// handoff.
-//
-// Must be resolved before the agent runs, from the DS manifest's `entry`
-// directory, not from anything the agent says. If the agent could set or widen
-// it, it would be self-authorising and buy nothing.
-//
-// Undefined means unscoped (normal export behaviour). An empty array is not the
-// same as undefined: it denies everything, which is the safe reading of "a
-// scope was requested but resolved to nothing".
+// `allowedPathPrefixes` confines writes to specific repo subtrees (e.g. a
+// design system's source tree for component-edit runs, since components
+// legitimately span multiple files/styles/internals, while changes outside the
+// DS belong in a human-reviewed handoff). Must be resolved by the caller from
+// the DS manifest's `entry` before the agent runs, never supplied by the agent.
+// `undefined` means unscoped; an empty array denies everything.
 export function checkWritablePath(
   relPath: string,
   allowDependencyChanges: boolean,
@@ -195,18 +157,11 @@ export function checkWritablePath(
 }
 
 /**
- * The design system's source tree, derived from its manifest `entry`.
+ * Derive the design system's source directory from its manifest `entry`
+ * (e.g. `src/components/index.ts` → `src/components`).
  *
- * `entry: src/components/index.ts` → `src/components`. That directory is what
- * the DS bundle is actually built from, which makes it the honest containment
- * boundary for a component-edit run: everything the design system is made of is
- * inside it (so composed components and shared sub-primitives are editable),
- * and everything that isn't the design system is outside it.
- *
- * Returns `undefined` when the entry can't be read, which leaves the run
- * unscoped rather than accidentally denying everything. That's the deliberate
- * choice: a failed scope resolution shouldn't silently turn into "the agent can
- * write nothing", producing a mystifying run failure. The caller logs it.
+ * Returns `undefined` when unreadable, leaving the run unscoped rather than
+ * silently denying all writes; callers log the fallback.
  */
 export function dsSourceTreeFromEntry(entry: string | undefined): string[] | undefined {
   if (!entry || typeof entry !== 'string') return undefined;

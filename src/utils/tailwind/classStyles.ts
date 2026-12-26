@@ -1,38 +1,13 @@
 /**
- * Reading Tailwind utility classes into the Properties inspector's CSS model.
+ * Reads Tailwind utility classes into the Properties inspector's CSS model.
  *
- * # The problem
+ * Rather than maintaining a static utility-to-CSS table (which drifts across
+ * custom themes and Tailwind versions), we probe a throwaway element per
+ * candidate class inside the state frame ({@link ../../bridge/useFrameStyleBridge})
+ * and diff computed styles against an unclassed baseline element.
  *
- * The inspector reads declared styling from one place: the inline `style`
- * object on the AST node. A project authored in Tailwind has no inline styles
- * at all, because every visual decision is a utility class, so the panel shows
- * an element with 40 classes on it as entirely blank.
- *
- * # Why there is no table of utility values here
- *
- * The obvious implementation is a map from class name to CSS: `text-3xl` →
- * `font-size: 1.875rem`. That map is wrong the moment a design system
- * customises its theme, and it has to be re-derived for every Tailwind
- * release. Statecraft would be asserting what a class means while the user's
- * own stylesheet says otherwise.
- *
- * Instead we measure. `readStyle` mounts a throwaway element per candidate
- * class inside the state frame and reads its computed style back
- * ({@link ../../bridge/useFrameStyleBridge}). To turn "what this element
- * computes to" into "what this class sets", we probe one extra element with no
- * classes at all (the baseline) and diff. A property whose value differs from
- * baseline is one the class declared.
- *
- * The result is authoritative whatever produced the CSS: a Tailwind v3 build, a
- * v4 build, a runtime JIT, or a hand-written stylesheet that happens to use the
- * same names. The measurement is what the browser will apply. It also means
- * this file needs no maintenance when Tailwind changes its scales.
- *
- * Diffing cannot see a class that sets a property to the baseline value, such
- * as `p-0` when the baseline padding is already `0px`, or `flex-row` when `row`
- * is the initial value. Those read as "not declared". They are invisible rather
- * than wrong, and resolving them needs the slot table that class writing
- * requires anyway.
+ * Limitation: classes that set a property to its baseline value (e.g. `p-0`,
+ * `flex-row`) diff as unchanged and read as not declared.
  */
 
 import { DECLARED_CSS_NAME_TO_STYLE_KEY } from '../cssProperties'

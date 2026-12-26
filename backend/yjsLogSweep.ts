@@ -1,12 +1,6 @@
-// Background collection of orphaned `yjsUpdateBodies` rows.
-//
-// A project's log is dropped in two halves (see `backend/lib/yjsLog.ts`): the
-// metadata rows go inline, immediately, because they are ~150 bytes each and
-// deleting them makes the log gone for every reader; the bodies are left
-// orphaned and collected here. Deleting a body requires reading it and Backend
-// caps one execution at 16 MB of reads, so a large log cannot be deleted in a
-// single mutation. Before issue #266 that made a project too big to open also
-// too big to delete or rebase.
+// Background sweep for orphaned `yjsUpdateBodies` rows.
+// Project deletion/rebase drops metadata rows inline in `backend/lib/yjsLog.ts`
+// and schedules this batched sweep to reclaim the body blobs asynchronously.
 
 import { v } from '../server/runtime/values';
 import { internalMutation } from './_generated/server';

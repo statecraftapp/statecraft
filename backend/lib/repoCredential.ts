@@ -1,20 +1,7 @@
-// The credential contract between Backend (which knows providers) and the
-// journey-worker (which knows transports), from issue #207.
-//
-// Dependency-free, like `ssrfGuard.ts` and `repoPath.ts`, so the worker imports
-// this exact file rather than keeping a parallel copy of the types. That matters
-// more than usual here: the thing being agreed on is how a secret gets embedded
-// in a URL, and a drifted copy would fail as an auth error at clone time with
-// nothing pointing at the mismatch.
-//
-// The architectural line this file draws:
-//
-//   Backend resolves `RepoRef → RepoCredential`. All of the GitHub-App-vs-PAT-vs-
-//   GitLab-OAuth logic lives there, in `lib/gitCredential.ts`.
-//
-//   The worker takes a `RepoCredential` and clones. It does not ask which host
-//   this is. Before #207 every clone site branched on `kind === 'github'`; now
-//   they branch on remote-vs-relay, and the provider is a detail of the token.
+// Dependency-free credential contract shared by Backend (`lib/gitCredential.ts`,
+// which resolves `RepoRef → RepoCredential`) and `journey-worker` (which clones
+// using `RepoCredential` without branching on provider). Both import this file
+// directly so URL userinfo encoding cannot drift between them.
 
 import { githubHost } from './providerUrls';
 import { gitHostBaseUrl, parseGitHost } from './ssrfGuard';
@@ -108,14 +95,9 @@ export function pathOfRepoRef(ref: RepoRef): string | null {
 }
 
 /**
- * The username half of the URL userinfo, for a given scheme.
- *
- * Split out of `buildCloneUrl` because the connect-time verification probe
- * (`gitConnections.probeGitSmartHttp`) has to send the same Basic credentials
- * the clone will later derive. That identity is what makes the probe a dress
- * rehearsal rather than a guess. Two hardcoded copies of this string would
- * drift with no error and present as a 401 at clone time on a credential we had
- * just told the user was verified.
+ * Username half of the URL userinfo for a given scheme. Shared with
+ * `gitConnections.probeGitSmartHttp` so connect-time probes send the exact
+ * Basic auth identity that clone derives.
  */
 export function userinfoUserFor(scheme: CredentialScheme, username?: string): string {
   if (scheme === 'basic') return username ?? 'git';
@@ -125,23 +107,10 @@ export function userinfoUserFor(scheme: CredentialScheme, username?: string): st
 }
 
 /**
- * Build the clone URL, embedding the credential in the userinfo slot.
- *
- * This is the single place that decides userinfo format. Getting it wrong is a
- * 401 from a host with no hint as to which half was wrong, so it lives here and
- * both sides call it.
- *
- * Passing no credential yields the canonical anonymous URL, which is all a
- * public repo needs on any host, and is what journey-import falls back to when
- * no credential resolves.
- *
- * The token is `encodeURIComponent`-escaped: GitLab PATs and OAuth tokens can
- * contain `-` and `_` safely, but a Bitbucket app password or a self-hosted
- * token may contain `@` or `:`, which would otherwise re-split the URL.
- *
- * The host is in its stored form (see `ssrfGuard.normalizeGitHost`), so it may
- * name http, a port, or SSH. An SSH URL never carries a token: git signs in
- * with the user's own SSH setup, which only Local mode has.
+ * Build the clone URL with the credential embedded in the userinfo slot.
+ * Passing no credential returns the canonical anonymous URL. Escapes tokens
+ * with `encodeURIComponent` so `@` or `:` cannot re-split the URL. SSH hosts
+ * never embed tokens (git uses the user's local SSH setup).
  */
 export function buildCloneUrl(args: {
   host: string;
@@ -182,22 +151,10 @@ export function permissionsNeedWrite(permissions: Record<string, string>): boole
 }
 
 /**
- * The same operation, expressed as GitLab fine-grained permission names.
- *
- * GitLab's granular personal access tokens (beta 18.10, GA 19.2) grant
- * `resource: action` pairs whose wire names come from
- * `config/authz/permissions/<resource>/<action>.yml`. Because the caller
- * already declares what it is about to do as a GitHub-shaped permission map,
- * the translation is free, and it lets the gate be as granular as the token
- * rather than collapsing everything to one read/write bit.
- *
- * Deliberately conservative in both directions:
- *
- * - It lists what the code in `outbound/gitlabApi.ts` and `prReview/prApi.ts`
- *   actually calls, so a refusal names a permission the run would have used.
- *   Adding a speculative one would block a token that works.
- * - `contents: 'read'` maps to `download_code` only. A clone is all a read run
- *   does on a git host; the REST reads below it are write-path preflights.
+ * Translate a GitHub-shaped permission map into GitLab fine-grained permission
+ * wire names (`config/authz/permissions/<resource>/<action>.yml`). Lists only
+ * permissions actually called by `outbound/gitlabApi.ts` and `prReview/prApi.ts`
+ * (`contents: 'read'` maps to `download_code` only) so valid tokens are not blocked.
  */
 export function gitlabPermissionsFor(permissions: Record<string, string>): string[] {
   const needed = new Set<string>();
@@ -254,15 +211,9 @@ export function missingGitlabPermissions(granted: string[], needed: string[]): s
 }
 
 /**
- * Read a `GET /personal_access_tokens/self` body into what the token may do.
- *
- * Split from the request so the interesting half, which of two response shapes
- * arrived and what each means, is a pure function with assertions in
- * `scripts/check-repo-guards.ts` rather than something only a live GitLab can
- * exercise.
- *
- * Returns null for "this body tells us nothing", which callers must read as
- * unknown rather than as a token with no permissions.
+ * Parse a `GET /personal_access_tokens/self` response into token capabilities.
+ * Returns `null` when the body is indeterminate (callers treat as unknown, not
+ * zero-permission). Pure function tested by `scripts/check-repo-guards.ts`.
  */
 export function parseGitlabTokenSelf(
   body: unknown,
@@ -270,12 +221,9 @@ export function parseGitlabTokenSelf(
   const json = body as { scopes?: unknown; granular_scopes?: unknown; granular?: unknown } | null;
   if (!json || typeof json !== 'object') return null;
 
-  // Fine-grained (GitLab 19.2+): the union of every granular scope's
-  // permissions. We do not try to match `project_id` against the repo being
-  // connected, because resolving a path to an id needs `read_project`, which a
-  // minimal token also lacks, so the check would fail for the tokens it exists
-  // to serve. Union membership is the limit of what can be known here, and
-  // still more than the "assume write" it replaces.
+  // Fine-grained tokens: union of all `granular_scopes` permissions (we don't
+  // match `project_id` because resolving a path requires `read_project`, which
+  // minimal tokens lack).
   if (Array.isArray(json.granular_scopes)) {
     const permissions = [
       ...new Set(
@@ -294,44 +242,25 @@ export function parseGitlabTokenSelf(
     };
   }
 
-  // Legacy: `api` is the only scope that can open a merge request or an issue.
-  // `write_repository` is git-push only and documented as not supporting API
-  // authentication, so it does not qualify.
-  //
-  // No permission list is recorded. A legacy token's reach is not expressible
-  // in fine-grained names, and inventing a mapping would make the resolver
-  // refuse on names GitLab never checked.
+  // Legacy tokens: only `api` can open MRs/issues (`write_repository` is git-push
+  // only). No fine-grained permission list is fabricated.
   const scopes = Array.isArray(json.scopes)
     ? json.scopes.filter((s): s is string => typeof s === 'string')
     : [];
   if (scopes.length === 0) return null;
 
-  // A fine-grained token reports `scopes: ['granular']` plus `granular: true`.
-  // That is a marker saying the real grant is in `granular_scopes`, not a scope
-  // itself. Reaching here holding the marker means the permission list is the
-  // one thing we did not get, and running the marker through the legacy branch
-  // below would answer `read` for a token that may hold every write permission
-  // GitLab has, refusing a merge request at create on a working token with
-  // nothing the user can do about it.
-  //
-  // Measured on gitlab.com 2026-07-22: `GET /personal_access_tokens/self`
-  // returns exactly this and omits `granular_scopes` entirely, while
-  // `GET /personal_access_tokens/:id` returns the same row with it. Unknown is
-  // the honest answer here; `verifyCredential` defaults it to write.
+  // `scopes: ['granular']` / `granular: true` without `granular_scopes` means
+  // the endpoint omitted the real grant; return `null` rather than misclassifying
+  // a write-capable token as `read` (`verifyCredential` defaults unknown to write).
   if (json.granular === true || scopes.includes('granular')) return null;
 
   return { scope: scopes.includes('api') ? 'write' : 'read', permissions: [] };
 }
 
 /**
- * Permission names as GitLab's own token UI labels them: `create_merge_request`
- * → `Merge Request: Create`. Without this a user is told to grant a string that
- * appears nowhere on the page they have to go and grant it on.
- *
- * The first underscore-separated token is the action and the rest is the
- * resource, which holds for every name `gitlabPermissionsFor` produces. Those
- * are the only names that reach here, since we render what we asked for rather
- * than what GitLab sent.
+ * Format GitLab permission wire names to match GitLab's token UI labels
+ * (`create_merge_request` → `Merge Request: Create`). Assumes `<action>_<resource>`
+ * shape, which holds for all names produced by `gitlabPermissionsFor`.
  */
 export function describeGitlabPermissions(names: string[]): string {
   return names

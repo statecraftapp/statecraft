@@ -1904,12 +1904,8 @@ pub(crate) enum DsTemplateArg {
     Css,
 }
 
-/// Accepted `--css-engine` values: every registered engine, plus `none`.
-///
-/// Read off the registry rather than written out again. The literal that used
-/// to sit in the `value_parser` was the third copy of this list and had already
-/// drifted in ordering from `css_engines::ENGINE_IDS`, whose own doc comment
-/// said it existed for this call site.
+/// Accepted `--css-engine` values: `none` plus every registered engine from
+/// `css_engines::engine_ids()`.
 pub(crate) fn css_engine_values() -> Vec<clap::builder::PossibleValue> {
     std::iter::once("none")
         .chain(statecraft_sync_core::importer::css_engines::engine_ids())

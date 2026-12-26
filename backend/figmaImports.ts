@@ -446,7 +446,7 @@ export const appendTurn = makeRunAppendTurn(KIND);
 export const { seedYjsForRun, appendYjsUpdate, flushProjectBody } = makeRunYjsWrites(KIND);
 
 // -----------------------------------------------------------------------------
-// Dev-only helpers (no user auth) for `backend run` smoke tests.
+// Internal test helpers (bypass user auth for smoke tests).
 // -----------------------------------------------------------------------------
 
 export const _devCreateRun = internalMutation({

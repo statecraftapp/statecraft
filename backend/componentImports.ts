@@ -1,25 +1,12 @@
-// Component editing (issue #164), the inbound half.
+// Inbound component-editing runs (`runs` rows with `kind: 'componentImport'`).
+// The worker clones the DS repo, locates the component source, and renders variant
+// frames into a minted component project (which itself represents the pending edit).
 //
-// A component-import run (a `runs` row with `kind: 'componentImport'`) asks for one design-system component to be opened
-// for editing: the worker clones the DS's repo, locates the component's real
-// source, and re-expresses it as variant frames on a fresh canvas, one frame per
-// meaningful variant. The project it mints is the component's pending edit
-// (decision 2), which is what makes "preview it everywhere" and "revert to live"
-// expressible; there is no detached copy to reconcile.
+// Worker-facing endpoints mirror `traceRuns` / `journeyImports` so the worker reuses
+// ProjectMutator and the agent loop unchanged. Outbound half lives in
+// `designSystemPreviewRuns.ts` and `exportRuns.ts`.
 //
-// The worker-facing surface (update / appendTurn / mint / seed / append / flush
-// / listYjsIds / getYjsBytes / drainQueuedPrompts / getRunStatus / getTurns)
-// deliberately mirrors `traceRuns` and `journeyImports` argument for argument,
-// so the worker reuses ProjectMutator and the agent loop unchanged, pointed here
-// via a run-surface adapter.
-//
-// Lifecycle:  queued → building → idle ⇄ (refinement) → done
-//                          │
-//                          ├─ failed
-//                          └─ cancel_requested → idle | failed
-//
-// See `ARCHITECTURE.md` + agent-security.md; the outbound half
-// (preview + PR) lives in `designSystemPreviewRuns.ts` and `exportRuns.ts`.
+// Lifecycle: queued → building → idle ⇄ (refinement) → done | failed | cancel_requested → idle | failed
 
 import { v } from '../server/runtime/values';
 import { componentPackage } from './lib/packageExports';
@@ -85,13 +72,8 @@ const MAX_SOURCE_PATH_CHARS = 1_000;
 // -----------------------------------------------------------------------------
 
 /**
- * The one-component-one-project rule (decision 4). Nothing else stops two
- * people, or one impatient double-click, minting two projects for the same
- * component and leaving the Components list to pick a winner.
- *
- * Also the read behind the entry point's Edit-vs-Open branch: a row that already
- * has a project says **Open**, which doubles as the signal that a colleague is
- * in there.
+ * Enforces one project per component and backs the Edit-vs-Open branch
+ * (preventing duplicate projects on concurrent clicks).
  */
 export async function findComponentProject(
   ctx: QueryCtx,
@@ -102,26 +84,11 @@ export async function findComponentProject(
 }
 
 /**
- * Decision 7 — component editing needs source we can reach. (7a also required a
- * framework whose verification loop was complete; both React and Vue clear that
- * bar since issue #245, so nothing is left to check on that axis.)
- *
- * Gates on `repoSource` rather than the YAML's load kind. The question is
- * whether we can reach the source rather than how it renders, and `repoSource`
- * is the only field that answers it.
- *
- * This is the inline half's gate. Since issue #244 it includes folder-imported
- * systems, whose source is served from the user's own machine over the #223
- * relay, so it deliberately does not require `repoSource.repo`. The preview
- * build has its own gate (`assertComponentPreviewable`) because the two halves
- * unlock at different times, and one predicate would have forced them to ship
- * together.
- *
- * This cannot check whether the machine holding a folder-imported system is the
- * one making the request, or is even online; Backend has no way to know. The
- * entry point enforces that instead (desktop app plus a resolvable
- * `folder-sources.json` binding), and a folder run that cannot reach its daemon
- * fails with `folder_connect_failed`.
+ * Gate for inbound component editing: checks that the design system has reachable
+ * source (`repoSource`), including folder-imported systems served via the folder
+ * relay. Cannot check whether a folder-imported machine is online; the desktop
+ * entry point enforces local binding and unreachable daemons fail with
+ * `folder_connect_failed`. Kept separate from `assertComponentPreviewable`.
  */
 export function assertComponentInlineable(ds: Doc<'designSystems'>): void {
   if (ds.builtinKey) {
@@ -139,10 +106,8 @@ export function assertComponentInlineable(ds: Doc<'designSystems'>): void {
     });
   }
 
-  // A remotely-hosted system must actually carry its repo. Folder-imported
-  // systems (issue #223) legitimately have none — they read their source over
-  // the #223 relay instead (issue #244) — so this check is scoped to the arms
-  // that clone.
+  // Remote sources must carry repo coordinates; folder-imported systems read
+  // over the folder relay instead.
   const remoteRepoMissing =
     (ds.repoSource.kind === 'github' && !ds.repoSource.repo) ||
     (ds.repoSource.kind === 'git' && (!ds.repoSource.host || !ds.repoSource.repoPath));
@@ -153,26 +118,12 @@ export function assertComponentInlineable(ds: Doc<'designSystems'>): void {
       message: `"${ds.name}" has no repository on record, so there's nothing to read the component's source from. Re-import it to enable component editing.`,
     });
   }
-  // There is deliberately no framework clause here. Decision 7a gated Vue
-  // behind the render harness, not as a framework limitation but a feedback
-  // one, since the harness that catches "passes validation, throws when
-  // rendered" was React-only and noop'd Vue, and on the inline side that
-  // harness is the verification. Issue #245 gave it a real Vue path
-  // (`services/journey-worker/src/vueRender.ts`), so the gate came out with
-  // no other change to this design; the preview/PR half already worked for
-  // Vue, since the repo's own typecheck and lint run either way.
+  // Both React and Vue have render-verification harnesses, so no framework gate is needed.
 }
 
 /**
- * The PREVIEW half's gate: everything inline needs, plus whatever the build
- * itself requires. Split from `assertComponentInlineable` for issue #244, where
- * folder support lands one half at a time — a folder system can be inlined
- * before its preview build exists, and refusing both together would have made
- * that impossible to ship incrementally.
- *
- * Keep the two in this order (inline first): a system that can't be inlined can
- * never have pending edits to preview, so reporting the inline reason is always
- * the more useful message.
+ * Preview-build gate: runs `assertComponentInlineable` first (a system that cannot
+ * be inlined cannot have pending edits to preview), plus any preview-only checks.
  */
 export function assertComponentPreviewable(ds: Doc<'designSystems'>): void {
   assertComponentInlineable(ds);
@@ -276,15 +227,10 @@ export const create = mutation({
 export const cancel = makeRunCancel(KIND);
 
 /**
- * Folder-imported design systems (issue #244). User-JWT gated; called by the
- * daemon through the desktop bridge right before it dials the relay.
- *
- * Identical in shape to the two import tables' version — verify the caller owns
- * the run, mint a rendezvous secret, store only its hash, hand back the
- * plaintext exactly once. `mode` is left at the default `read`: the inline half
- * only ever reads the component's source. The write grant is a separate mutation
- * on the handoff path, so no amount of reuse can turn an inline serve socket
- * into a writing one.
+ * User-JWT gated folder-relay grant for folder-imported design systems (called
+ * by the daemon via the desktop bridge before dialing the relay). Stores only
+ * the secret hash and leaves `mode` at read-only; write grants use a separate
+ * mutation on the handoff path.
  */
 export const authorizeFolderServe = makeRunAuthorizeFolderServe(KIND, { includeMode: true });
 
@@ -438,11 +384,9 @@ export const getRunStatus = query({
 });
 
 /**
- * The DS scope the inline agent writes against. Deliberately the same
- * projection the other run families get, so the worker's `parseDs` and
- * render check behave identically. The component being inlined is scoped
- * out nowhere here, because its design-system children must stay resolvable
- * as references (decision 2).
+ * The DS scope the inline agent writes against (same projection as other run
+ * families so `parseDs` and render checks behave identically). The component
+ * being inlined stays in scope so its DS children remain resolvable as references.
  */
 export const getDsForRun = query({
   args: { serviceToken: v.string(), runId: runIdArg },
@@ -497,8 +441,8 @@ export const _resolveRunForRepoCredential = internalQuery({
   handler: async (ctx, { serviceToken, runId }) => {
     await peekLiveRunToken(ctx, serviceToken, runId, 'journey:run');
     const run = await requireRunOfKind(ctx, runId, KIND);
-    // `toRepoRef` returns null for the folder arm, which is correct: a folder
-    // design system is served over the #223 relay and needs no credential.
+    // `toRepoRef` returns null for folder sources, which are served over the
+    // folder relay and need no credential.
     return { userId: run.userId, repoRef: toRepoRef(run.repoSource) };
   },
 });
@@ -574,12 +518,9 @@ export const mintProjectForRun = mutation({
       createdBy: run.userId,
       updatedAt: Date.now(),
       framework: run.framework,
-      // Deliberately no `shareSlug` (issue #164, decision 3). Every other
-      // agent-minted project gets one unconditionally; a component project is a
-      // design system's uncommitted internals, not finished work someone chose
-      // to share. `play.resolveProjectBySlug` also refuses these rows, because
-      // the two failure modes differ: this prevents the slug existing, that
-      // prevents it resolving if some future path mints one.
+      // Deliberately omit `shareSlug`: component projects are uncommitted DS
+      // internals, not shareable work. `play.resolveProjectBySlug` also refuses
+      // them as a second guard.
       source: 'component-import',
       componentContext: {
         designSystemId: run.designSystemId,
@@ -603,13 +544,9 @@ export const { seedYjsForRun, appendYjsUpdate, flushProjectBody } = makeRunYjsWr
 export const { listYjsIdsForRun, getYjsBytesForRun } = makeRunYjsReads(KIND);
 
 // -----------------------------------------------------------------------------
-// Dev helpers (bypass user auth for `npx backend run` smoke tests).
+// Internal test helpers (bypass user auth for smoke tests).
 // -----------------------------------------------------------------------------
 
-// Exercises the `by_component` index directly. Worth a smoke test because it is
-// the one index in this feature over a nested, optional field. The uniqueness
-// rule rests on it, and an index that silently fails to match would show up as
-// duplicate component projects rather than as an error.
 /**
  * The component context of an existing edit with `sourcePath` as its stored
  * path, when the caller asked to replace it and the path differs. `null`
@@ -625,21 +562,11 @@ export function replacedSourcePath<C extends { componentSourcePath: string }>(
 }
 
 /**
- * Mint a component project without an agent run, the CLI's half of decision 5.
- *
- * `statecraft component edit` is mechanical: it locates the component's source
- * in a checkout the user already has and lays down the folder, leaving the
- * inlining to whatever coding agent is already in their terminal. So this
- * creates no run.
- *
- * The two mint paths must not differ on the object they produce, hence
- * `componentProjectMeta` and the same `source: 'component-import'` and
- * `componentContext` shape as `mintProjectForRun`.
- *
- * `componentSourcePath` is required rather than optional. It seeds the
- * `writeGuard` scope (risk 7): a component project without one either fails to
- * hand off or hands off unscoped. The CLI resolves it against the local checkout
- * before calling.
+ * Mint a component project without an agent run (for `statecraft component edit`,
+ * where a local coding agent handles inlining). Produces the exact same
+ * `source: 'component-import'` and `componentContext` shape as `mintProjectForRun`
+ * via `componentProjectMeta`. `componentSourcePath` is required so handoff's
+ * `writeGuard` stays scoped to the component's source file.
  */
 export const createLocalEdit = mutation({
   args: {
@@ -691,9 +618,8 @@ export const createLocalEdit = mutation({
     assertComponentInlineable(ds!);
     assertComponentInRepository(ds!, name);
 
-    // Edit becomes Open here too (decision 4). Idempotent by design — re-running
-    // the verb after the folder was deleted should re-adopt the project rather
-    // than mint a second one for the same component.
+    // Idempotent: re-adopt an existing component project rather than minting a
+    // second one for the same component.
     const existing = await findComponentProject(ctx, designSystemId, name);
     if (existing) {
       const context = replacedSourcePath(existing.componentContext, sourcePath, replaceSourcePath === true);

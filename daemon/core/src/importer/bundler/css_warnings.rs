@@ -1,24 +1,10 @@
 use super::*;
 
-/// Every non-fatal finding about a finished bundle's styling (issue #256).
+/// Run non-fatal styling diagnostics on a finished bundle's JS and CSS bytes.
 ///
-/// The four CSS checks that came before this one hard-fail, and all were
-/// written against a build that broke. These cover a different case: the build
-/// worked exactly as configured and the configuration was wrong. Five of the
-/// six repos in the Vue batch that shipped no usable styling had a manifest
-/// error rather than a broken build, so these warn instead of refusing the
-/// publish.
-///
-/// Everything here reads only the bytes handed to it. Nothing knows what a
-/// utility class means, which library emitted it, or what a token should
-/// resolve to. There is deliberately no table of "real" class names or
-/// "expected" tokens, because one would be wrong for the first design system
-/// that customises its theme (`ARCHITECTURE.md`).
-///
-/// Public so `cargo run -p statecraft-sync-core --example scan_bundle_warnings
-/// -- <bundle.js> [bundle.css]` can run these checks against a bundle on disk.
-/// Use it to set and re-check the thresholds below, as with
-/// `dump_utility_surface`.
+/// Warn-only (never fails a publish) and purely byte-level with no hardcoded
+/// class/token tables. Public so `cargo run -p statecraft-sync-core --example
+/// scan_bundle_warnings -- <bundle.js> [bundle.css]` can test bundles on disk.
 pub fn scan_css_warnings(
     js: &[u8],
     css: Option<&[u8]>,
@@ -27,11 +13,7 @@ pub fn scan_css_warnings(
     let mut warnings: Vec<BuildWarning> = Vec::new();
     match css {
         None => {
-            // Zero bytes. `_status.md` has said this since long before #256,
-            // but only after a publish, off the row's `cssBytes`, so a CLI run
-            // and a CI job both saw `status: buildonly_ok` with an empty
-            // `warnings` array and nothing else. Two of the six repos in the
-            // batch shipped exactly this.
+            // Emit `css_empty` during build so CLI and CI see it before publish.
             if !runtime_css_in_js {
                 warnings.push(BuildWarning::new(
                     "css_empty",
@@ -127,31 +109,12 @@ pub(super) const FONT_SHORTHAND_NON_FAMILY: &[&str] = &[
     "status-bar",
 ];
 
-/// The bundle asks for a font face that nothing in the bundle declares.
+/// Warn when the emitted CSS references a font family that nothing declares.
 ///
-/// Issue #267. Three repos in the Vue sweep built green, mounted their
-/// components and lost every icon: `<VaIcon name="paid" />` rendered the word
-/// "paid", KonomiTV's sidebar icons were simply absent. In each case the
-/// design system's package ships the components and the host app ships the
-/// glyphs. KonomiTV declares `@font-face { font-family: 'Material Design
-/// Icons' }` in its own `index.html`, against a file in `public/`, and neither
-/// of those is anything a bundle can see.
-///
-/// Icon fonts are where this is most visible, because the fallback is a
-/// ligature name or a blank rather than a different-looking word. A text face
-/// fails the same way, so the check measures the general shape and
-/// carries no list of known icon families; one would be wrong the moment
-/// somebody ships a face we have not heard of.
-///
-/// The check measures rather than parses: `@font-face` blocks give the
-/// declared set, every other `font-family:` declaration and every `font:`
-/// shorthand gives the used set, and the report is used-minus-declared minus
-/// the families the frame supplies anyway minus the ones the manifest
-/// declares out-of-band in `fonts:`.
-///
-/// The `font:` shorthand is not optional. Vuetify's rule is
-/// `.mdi:before { font: normal normal normal 24px/1 "Material Design Icons"; }`,
-/// so a `font-family:`-only scan is silent on the flagship repo of the issue.
+/// Computes `used - declared(@font-face) - FRAME_SUPPLIED_FAMILIES - manifest fonts:`.
+/// Scans both `font-family:` and `font:` shorthand declarations (libraries like
+/// Vuetify declare icon faces via `font: normal normal normal 24px/1 "Material Design Icons"`).
+/// Applies to all faces uniformly with no hardcoded icon-font allowlist.
 pub fn scan_missing_font_faces(
     css: &[u8],
     repo_root: &Path,
@@ -182,9 +145,8 @@ pub fn scan_missing_font_faces(
     if missing.is_empty() {
         return None;
     }
-    // Issue #303. A family the bundle does not carry is only a defect if the
-    // repo has one to carry: daily.dev loads no webfont anywhere, so our bundle
-    // already behaves exactly as its product does.
+    // Only warn if the repo actually ships a webfont; repos using system/fallback
+    // fonts are not missing anything.
     if !repo_ships_a_webfont(repo_root) {
         return None;
     }
@@ -218,33 +180,13 @@ pub fn scan_missing_font_faces(
     ))
 }
 
-/// Does this repo load a webfont anywhere?
+/// Whether the repo loads any webfont (font file extensions, `@font-face`, or
+/// `next/font`). Suppresses `font_family_not_bundled` for repos that only use
+/// named system-font stacks and ship no webfonts at all.
 ///
-/// Issue #303. `dailydotdev/apps` fires `font_family_not_bundled` on
-/// `Helvetica Neue`, `Fira Code` and `Source Serif Pro` — real named faces, so
-/// the generic-family filter cannot reach them and the "entirely generic list"
-/// fix the issue proposed would not have worked. But daily.dev loads **no**
-/// webfont at all: no `next/font`, no `@font-face`, nothing under `public/`.
-/// Those families are a system stack in its `tailwind.config.ts`, so our bundle
-/// already behaves exactly as the product does, and acting on the warning —
-/// adding a `fonts:` URL — would make our frames differ FROM the product they
-/// exist to reproduce.
-///
-/// So the question is not "does the bundle carry this family" but "does the
-/// **repo** have a webfont the bundle failed to bring". A repo with none is not
-/// short of anything.
-///
-/// **Deliberately a repo-wide boolean rather than a per-family test.** The
-/// per-family question needs a name match across `@font-face` blocks, font
-/// filenames and `next/font` call arguments, and each of those three is its own
-/// heuristic with its own false-negative mode — a `@font-face` built by string
-/// concatenation, a file called `subset-var.woff2`, a `localFont({ src })`. A
-/// wrong "the repo does not supply it" would silence a true warning, which is
-/// the expensive direction. The boolean is decidable from file extensions and
-/// two substrings, and it answers the case measured.
-///
-/// Costs one bounded walk per build, and only when a family is already missing
-/// — i.e. never on a healthy design system.
+/// Intentionally a repo-wide boolean rather than a per-family match: matching
+/// specific family names across `@font-face`, filenames, and `localFont` has
+/// high false-negative risk. Only runs when a family is already missing.
 pub(super) fn repo_ships_a_webfont(repo_root: &Path) -> bool {
     const FONT_EXTS: &[&str] = &["woff2", "woff", "ttf", "otf", "eot"];
     const MAX_ENTRIES: usize = 200_000;
@@ -522,11 +464,9 @@ pub(super) fn declaration_values(css: &str, prop: &str) -> Vec<String> {
 pub fn scan_manifest_aware_warnings(
     js: &[u8],
     css: Option<&[u8]>,
-    // Needed by `scan_missing_font_faces` to ask whether the repo has a
-    // webfont at all before blaming the bundle for not carrying one (#303).
+    // Used by `scan_missing_font_faces` to verify the repo ships a webfont.
     repo_root: &Path,
-    // The bundle's entry, so `scan_dropped_css_imports` can find the package
-    // whose `sideEffects` field governs the barrel (#302).
+    // Bundle entry, used by `scan_dropped_css_imports` to inspect `sideEffects`.
     entry_abs: &Path,
     entry_source: Option<&str>,
     scope_names: &[String],
@@ -565,43 +505,16 @@ pub fn scan_manifest_aware_warnings(
     out
 }
 
-/// A stylesheet the design system imports that did not reach the bundle.
+/// Warn when a side-effect CSS import inside an entry package was dropped by
+/// Rollup due to `package.json`'s `sideEffects` field (`false` or a list
+/// omitting the importing module's extension).
 ///
-/// Issue #302. A package declaring `"sideEffects": false` — or a list that
-/// excludes the extension of the importing module — tells the bundler its
-/// modules can be dropped when nothing imports a binding from them. A module
-/// whose only statement is a CSS import has no bindings, so rollup drops it,
-/// and the design system's stylesheet goes with it. The build is green, the
-/// bundle is valid, and the styling is absent.
-///
-/// Hit twice in one session. `sumup-oss/circuit-ui` declares
-/// `"sideEffects": false` on `packages/circuit-ui`, so `import
-/// './styles/base.css'` at the top of the library's own barrel was dropped —
-/// and with it the global `box-sizing` reset, so every padded input rendered
-/// wider than its container. `mondaycom/vibe`'s `style-imports.ts` is a `.ts`
-/// file whose entire contents are one CSS import, and that package's
-/// `sideEffects` list covers `*.scss` / `*.css` but not `.ts`: 116 of the
-/// bundle's 148 custom properties went undeclared.
-///
-/// `css_empty` cannot see either, because it fires only at ZERO bytes and in
-/// both cases the component CSS survived — only the global sheet vanished.
-///
-/// **The evidence is direct rather than a proxy.** Read the stylesheet the
-/// author imported, take its declarations, and ask whether any of them reached
-/// the output. Declarations rather than selectors because a minifier rewrites
-/// `*::before` to `*:before` but never `box-sizing:inherit`. A file whose every
-/// declaration is missing was dropped; there is no threshold to tune and no
-/// list of known-bad packages to go stale.
-///
-/// **Not fixed in the generated config, and that was measured.** Marking the
-/// resolved CSS module `moduleSideEffects: true` from a `resolveId` hook is the
-/// obvious lever and is a complete no-op: the emitted CSS is byte-identical
-/// with and without it, because the decision is made about the IMPORTING
-/// module's package before the CSS id is ever resolved. The remaining lever is
-/// `treeshake.moduleSideEffects` as a function, which ignores every package's
-/// `sideEffects` field wholesale and so turns tree-shaking off for the entire
-/// bundle. The author's fix is one line — import the stylesheet explicitly from
-/// `build.entrySource:` — so this reports rather than repairs.
+/// Checks CSS declarations (rather than selectors, which minifiers rewrite)
+/// against the emitted CSS. Reports rather than patching Vite config: setting
+/// `moduleSideEffects: true` in `resolveId` is a no-op (Rollup evaluates
+/// `sideEffects` on the importing package before resolving the CSS id), and
+/// overriding `treeshake.moduleSideEffects` disables tree-shaking globally.
+/// Authors fix it by importing the stylesheet directly in `build.entrySource:`.
 pub fn scan_dropped_css_imports_for_test(
     css: &[u8],
     repo_root: &Path,
@@ -636,12 +549,9 @@ pub(super) fn scan_dropped_css_imports(
             if decls.len() < MIN_CSS_FINGERPRINTS {
                 continue;
             }
-            // A stylesheet that reached the output contributes EVERY one of
-            // its declarations, so the rule is "not all present" rather than a
-            // tuned percentage. Measured on the two circuit-ui builds: 16/16
-            // when the sheet is included, 10/16 when it is dropped — the
-            // survivors being declarations other rules happen to share, which
-            // is exactly why "none present" (the first version) never fired.
+            // An included stylesheet contributes every one of its declarations;
+            // checking "not all present" catches dropped sheets even when other
+            // rules happen to share some declarations.
             let present = decls
                 .iter()
                 .filter(|d| emitted_flat.contains(d.as_str()))
@@ -679,22 +589,10 @@ pub(super) fn scan_dropped_css_imports(
 /// overridden or deduplicated away.
 pub(super) const MIN_CSS_FINGERPRINTS: usize = 3;
 
-/// The package(s) the bundle's entry reaches into.
-///
-/// **This restriction is the whole of what makes the check shippable, and it
-/// was measured rather than reasoned.** Scanning every tree-shaking package in
-/// the repo fires on five healthy bundles for every broken one: a monorepo is
-/// full of stylesheets our bundle legitimately never pulls in, and their
-/// absence from the output is correct. Measured over 42 real repo+bundle pairs
-/// — `vue-vben-admin` alone contributed four (a tailwind theme, two tiptap
-/// sheets, a vxe-table sheet), and daily.dev one (`iubenda.css`, in a package
-/// the bundle does not touch).
-///
-/// The package that governs the barrel is the one the entry lives in, and that
-/// is knowable from the manifest with no module graph: `build.entry` is a path,
-/// and `build.entrySource` names its targets in `from '…'` clauses. Restricted
-/// this way the same corpus gives **1 fire across 42 bundles**, and it is the
-/// broken build.
+/// Package directories the bundle's entry reaches into (from `build.entry` or
+/// `from '...'` specifiers in `build.entrySource`). Restricting the scan to
+/// these packages avoids false positives on unrelated stylesheets elsewhere in
+/// a monorepo.
 pub(super) fn entry_packages(repo_root: &Path, entry_abs: &Path, entry_source: Option<&str>) -> Vec<PathBuf> {
     let mut targets: Vec<PathBuf> = Vec::new();
     match entry_source {
@@ -912,38 +810,13 @@ pub(super) fn css_declaration_fingerprints(css: &str) -> Vec<String> {
     out
 }
 
-/// A bundle that exports components, and a manifest that exposes none of them.
+/// Warn when a bundle exports PascalCase names (likely components) but the
+/// manifest exposes none of them (`scope:` is empty and `scopeNamespace:` is
+/// unset), which leaves every exported component unbound at eval time.
 ///
-/// Only the names in `scope:` (plus a `scopeNamespace` alias, which binds the
-/// whole module) reach a state's render scope. A name the bundle merely
-/// *exports* is a free variable at eval — a `ReferenceError` and a blank frame.
-/// So an empty `scope:` on a bundle full of components means nothing renders,
-/// and until this warning existed nothing said so: `live register` scaffolds
-/// `scope: []`, the build succeeds, and `_status.md` reported a flat
-/// `Status: **OK**` forever. `detect_catalog_incomplete` explicitly classified
-/// that shape as "the catalog is fine", because it was written for the opposite
-/// half-step (a populated `scope:` with an empty `components:`).
-///
-/// Three conditions, and all three are load-bearing:
-///
-///   - The bundle exports something that could be a component. A `kind: css`,
-///     `kind: none` or token-only design system has no components to expose
-///     and an empty `scope:` is correct for it. `extract_named_exports`
-///     returning nothing also covers the case where the scan could not read
-///     the bundle at all, where silence is the honest answer. It does no
-///     component detection of its own, though — its own module doc names
-///     `useToast`, `cn` and `buttonVariants` as things that leak into the
-///     list — so a `kind: live` utility library with a deliberate `scope: []`
-///     would otherwise be told "nothing renders" about a handful of helpers.
-///     An initial capital is the whole filter: it is the JSX convention
-///     rather than a component test, so it stays wrong only in the direction
-///     that costs nothing (a `ThemeContext` still counts), and it can only
-///     ever narrow what the 59-manifest measurement covered.
-///   - `scope:` is empty. A short `scope:` is a curation decision, not an
-///     omission, so there is no coverage ratio here and deliberately no
-///     threshold to calibrate.
-///   - No `scopeNamespace`. That alias binds the entire module under one name,
-///     so `<Rk.Button>` resolves with `scope:` empty.
+/// Only PascalCase exports count so utility-only bundles (`useToast`, `cn`)
+/// with an intentional empty `scope:` stay quiet; a non-empty `scope:` is
+/// treated as deliberate curation with no coverage threshold.
 pub(super) fn scan_scope_empty(
     scope_names: &[String],
     scope_namespace: Option<&str>,
@@ -990,22 +863,10 @@ pub(super) fn scan_scope_empty(
     ))
 }
 
-/// Whether a `scope:` name is an icon set, as opposed to a component that
-/// merely contains an icon.
-///
-/// Asking whether the name contains "icon" is too broad. It fired on 9 of the
-/// 10 design systems in the demo corpus that have such a component, because
-/// `IconButton` is a button and `PriorityIcon` draws one specific glyph, and
-/// neither has anything to do with a missing font.
-///
-/// Instead this matches a naming convention, measured across 324 `scope:` names
-/// in 44 real manifests: an icon set is namespaced by its library's short
-/// prefix (`VIcon` for Vuetify, `VaIcon` for Vuestic, `JIcon` for jellyfin,
-/// `ElIcon` for Element Plus, `NIcon` for Naive UI, `QIcon` for Quasar) or is
-/// bare `Icon`,
-/// while an application component that uses an icon is described in words. On
-/// that corpus the split is exact: all seven library icon components match and
-/// both application components do not.
+/// Whether a `scope:` name looks like a library icon-set component rather than
+/// an app component that contains an icon (e.g. `IconButton`, `PriorityIcon`).
+/// Matches bare `Icon` or a 1–3 letter library prefix + `Icon` (`VIcon`,
+/// `VaIcon`, `ElIcon`, `NIcon`, `QIcon`).
 pub(super) fn names_an_icon_set(name: &str) -> bool {
     let Some(stem) = name.strip_suffix("Icon") else {
         return false;
@@ -1017,84 +878,26 @@ pub(super) fn names_an_icon_set(name: &str) -> bool {
             && stem.chars().skip(1).all(|c| c.is_ascii_lowercase()))
 }
 
-/// Below this many SVG path literals, a bundle is not shipping an inline-SVG
-/// icon set.
-///
-/// Set by measurement against the one positive control available: the shadcn
-/// built-in bundle, which ships lucide-react and carries 1,119. Every other
-/// real bundle to hand (three dogfood design systems, vuestic, KonomiTV,
-/// jellyfin) carries 0 to 3. The threshold sits an order of magnitude above
-/// the noise and two below the signal.
-///
-/// The count cannot separate every case, because it rests on that one positive
-/// artifact. Issue #271 found the gap: `vue3-carousel` draws its own four
-/// chevrons and carries 4, while TeyvatGuide and demo-vuetify have no glyph
-/// source and carry 3 apiece (Vuetify's own logo). No threshold separates
-/// three from four, so this one stays where it is and
-/// [`icon_component_draws_its_own_glyphs`] handles that case.
-///
-/// The count is still needed on its own: `art-design-pro` and `v3-admin-vite`
-/// (371 literals) and `naive-ui-admin` (109) ship real inline icon sets whose
-/// glyph modules sit 6–9 kB away from `ElIcon` / `NIcon`, too far for the
-/// proximity check to see.
+/// Minimum SVG path literals indicating an inline-SVG icon set in the bundle.
+/// Small self-contained icon components with only a few paths are handled by
+/// [`icon_component_draws_its_own_glyphs`]; this count catches larger icon
+/// sets whose glyph modules sit too far from the icon component binding.
 pub(super) const SVG_ICON_PATH_MIN: usize = 40;
 
-/// How close a path literal has to sit to the icon component's binding before
-/// we call the glyphs the component's own.
-///
-/// From issue #271: a bundle that owns its glyphs has path literals next to
-/// the icon component, while one that expects a font from the host app has none
-/// near it. Measured as the distance from the
-/// nearest occurrence of the icon component's binding to the nearest path
-/// literal, over every bundle on disk:
-///
-/// | bundle | icon | distance | correct verdict |
-/// | --- | --- | --- | --- |
-/// | `vue3-carousel` | `Icon` | **119** | draws its own |
-/// | `demo-vuetify` | `VIcon` | 4,615 | no glyph source |
-/// | `naive-ui-admin` | `NIcon` | 6,231 | (silenced by the count) |
-/// | `v3-admin-vite` | `ElIcon` | 8,319 | (silenced by the count) |
-/// | `art-design-pro` | `ElIcon` | 8,458 | (silenced by the count) |
-/// | `TeyvatGuide` | `VIcon` | 81,104 | no glyph source |
-///
-/// 1 kB sits 8.6× above the one positive and 4.5× below the nearest bundle that
-/// must keep firing. demo-vuetify's 4,615 is not its declaration but a
-/// `VIcon: $e` entry in a components map, so the real margin is wider.
-///
-/// Like the count, this rests on a single positive control. Too wide a window
-/// silences the warning, which returns us to the behaviour before #267.
+/// Maximum byte distance between an icon component's binding and an SVG path
+/// literal to consider the component self-contained (draws its own glyphs).
 pub(super) const ICON_GLYPH_PROXIMITY_BYTES: usize = 1024;
 
-/// A design system exposes an icon component and the bundle carries nothing
-/// for it to draw with.
+/// Warn when `scope:` exposes an icon component but the bundle has no visible
+/// glyph source.
 ///
-/// Issue #267 proposed warning when "the emitted CSS declares `font-family`
-/// for a known icon face with no matching `@font-face`". Measured against the
-/// two repos the issue is about, that check cannot fire: neither bundle's CSS
-/// names the icon face at all. Vuestic's CSS never says "Material Icons" and
-/// KonomiTV's never says "Material Design Icons", because the class and the
-/// face both live in a stylesheet the host app loads and the bundle never sees.
-/// The gap is a total absence rather than a dangling reference, which is why
-/// nothing caught it and why `font_family_not_bundled` does not catch it
-/// either.
-///
-/// The trigger is therefore the manifest rather than the CSS: the design system
-/// says it has an icon component, and the bundle shows no way to draw one. Four
-/// glyph sources are checked, and any one of them silences this:
-///
-/// - an `@font-face` in the emitted CSS (the `@mdi/font` / `primeicons` route,
-///   where the face is inlined into `bundle.css`);
-/// - a top-level `fonts:` or `stylesheets:` entry in the manifest, which the
-///   frame injects into the head;
-/// - icon-preset output in the CSS (`--un-icon`, UnoCSS `presetIcons`);
-/// - inline SVG, measured two ways in the JS: enough path literals anywhere to
-///   be a set ([`SVG_ICON_PATH_MIN`]), or any path literal close enough to the
-///   icon component's own binding to be its glyph
-///   ([`ICON_GLYPH_PROXIMITY_BYTES`], issue #271).
-///
-/// The component test reads the design system's own `scope:` names rather than
-/// a list of libraries whose icons we happen to know about, so `VaIcon`,
-/// `VIcon` and `JIcon` all answer to it.
+/// Triggered from manifest `scope:` names (rather than CSS `font-family`
+/// scans, which miss host-loaded icon fonts). Silenced if any glyph source is
+/// present:
+/// - an `@font-face` in emitted CSS;
+/// - manifest `fonts:` or `stylesheets:`;
+/// - UnoCSS `presetIcons` output (`--un-icon`);
+/// - inline SVG paths ([`SVG_ICON_PATH_MIN`] or [`ICON_GLYPH_PROXIMITY_BYTES`]).
 pub fn scan_missing_icon_source(
     js: &[u8],
     css: Option<&[u8]>,
@@ -1149,20 +952,10 @@ pub fn scan_missing_icon_source(
     ))
 }
 
-/// A fourth way to ship a glyph: an SVG encoded into a `data:` URI on a mask.
-///
-/// Issue #295. `frappe-ui`'s `iconPackPlugin` emits 196 `.lucide-*` utilities
-/// whose `mask-image` is a percent-encoded `data:image/svg+xml`. The icons are
-/// bundled and render correctly on the canvas, and the three routes above find
-/// none of them — there is no `@font-face`, no UnoCSS preset output, and the
-/// SVG is inside a URI rather than in a JS path literal.
-///
-/// Anchored to the three properties that can carry a glyph rather than scanning
-/// the whole stylesheet for the substring. A `data:image/svg+xml` in a
-/// `background` shorthand on one decorative rule is not an icon set, and a
-/// blanket `contains` would take the check off for the whole design system on
-/// the strength of it. No decoding: the property plus the media type is
-/// decisive, which is what the issue measured.
+/// Detect SVG glyphs shipped via `data:image/svg+xml` or `.svg` URLs on
+/// glyph-carrying properties (`mask-image`, `-webkit-mask-image`,
+/// `background-image`). Anchored to those properties rather than scanning the
+/// whole stylesheet so decorative `background` shorthands don't silence the check.
 pub(super) fn css_declares_data_uri_glyphs(css: &str) -> bool {
     const GLYPH_PROPS: &[&str] = &["mask-image", "-webkit-mask-image", "background-image"];
     GLYPH_PROPS.iter().any(|prop| {
@@ -1219,23 +1012,13 @@ pub(super) fn svg_path_literal_offsets(text: &str) -> Vec<usize> {
     out
 }
 
-/// Whether the icon component ships the glyphs it draws, as opposed to
-/// expecting a font the host app loads.
+/// True when an icon component ships its own inline SVG paths near its binding.
 ///
-/// Issue #271. `vue3-carousel` exports its own `Icon`, four Material-style
-/// chevrons and all, and the count hatch missed it by 36. Counting harder
-/// cannot fix that: the two bundles that must keep firing carry 3 literals to
-/// its 4. So this asks a different question instead: are the paths the icon
-/// component's?
-///
-/// The bundle is one ESM file and its export map survives minification, so
-/// `export { Fe as Icon }` maps the manifest's `scope:` name onto whatever the
-/// bundler called the binding. Every whole-word occurrence of that binding is
-/// then an anchor, and one path literal within [`ICON_GLYPH_PROXIMITY_BYTES`]
-/// of any of them is enough. This looks at occurrences rather than the
-/// declaration alone, because a mangled two-character name has no declaration
-/// syntax we can recognise without parsing. The extra anchors only ever widen
-/// the silence, which is the safe direction for a warn-only check.
+/// Maps each `scope:` name to its local minified binding via the ESM export map
+/// (`export { Fe as Icon }`), then checks whether any whole-word occurrence of
+/// that binding sits within [`ICON_GLYPH_PROXIMITY_BYTES`] of an SVG path
+/// literal. Uses all occurrences rather than declarations alone because mangled
+/// names have no reliable declaration syntax without full parsing.
 pub(super) fn icon_component_draws_its_own_glyphs(js: &[u8], icon_components: &[&String]) -> bool {
     let Ok(text) = std::str::from_utf8(js) else {
         return false;
@@ -1314,38 +1097,16 @@ pub(super) fn is_ident_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$')
 }
 
-/// The bundle default-imports an external whose pin exports no `default`.
+/// Detect default imports of externals whose runtime pin exports named bindings
+/// only (e.g. `import Vue from 'vue'`), which fail at load time.
 ///
-/// Issue #262. `commonjsOptions.esmExternals` closed the door a CommonJS
-/// dependency came through; this closes the one the repo's own source can walk
-/// through, by writing `import Vue from 'vue'` where the pin has named exports
-/// only. Both produce the same unloadable bundle.
-///
-/// This warns rather than fails even though the bundle it describes will not
-/// load, for the same reason as every other check in this block: it reads
-/// bytes, not semantics, and there is no parse behind it. A false positive that
-/// refuses a working publish costs more than a warning on a broken one.
-///
-/// It anchors on the specifier and walks backwards, so the exclusions fall out
-/// of the algorithm rather than being patched in one at a time: `import "vue"`
-/// and `import("vue")` have no `from` before the quote; `export * from "vue"`
-/// reaches no word-bounded `import`; and the walk is self-bounding, because an
-/// import clause contains only identifier, brace, comma, star and whitespace
-/// bytes, so it stops at the first `;`, quote, paren or operator.
-///
-/// Bounded to the leading `IMPORT_HEADER_SCAN_BYTES`. Measured: across 62 real
-/// bundles on disk the last import statement ends at byte 1,229 (vuetify's
-/// ~100-name `import { … } from "vue"` inside an 890 kB bundle), and every
-/// other bundle is under 620. A whole-file scan also returns zero hits on all
-/// 62, so the window is about cost rather than correctness. It also excludes a
-/// docs component shipping a usage snippet like `` `import Vue from 'vue'` ``
-/// as a string deep in the bundle, and it misses a design system with a 64 kB
-/// import header.
-///
-/// Known false negative, left alone because rollup never emits it:
-/// `import a /*c*/ from "vue"`, where the comment's `/` stops the walk.
+/// Anchors on the quoted specifier and walks backwards over valid import-clause
+/// bytes (`from` -> clause -> `import`), so `import "vue"`, `import("vue")`,
+/// and `export * from "vue"` are naturally excluded. Bounded to the leading
+/// `IMPORT_HEADER_SCAN_BYTES` (also avoids matching usage snippets in strings).
+/// Known false negative: inline block comments in the clause (`import a /*c*/ from "vue"`),
+/// which Rollup never emits.
 pub(super) fn external_default_imports(js: &[u8]) -> Vec<&'static str> {
-    /// 53× the largest import header observed across the 62-bundle corpus.
     const IMPORT_HEADER_SCAN_BYTES: usize = 65_536;
 
     /// Bytes that can legally appear in an import clause, i.e. between the
@@ -1449,12 +1210,9 @@ pub(super) fn external_default_imports(js: &[u8]) -> Vec<&'static str> {
 /// Public for `cargo run -p statecraft-sync-core --example
 /// scan_bundle_warnings`, same reason `scan_css_warnings` is.
 pub fn scan_external_default_imports(js: &[u8], overridden: &[String]) -> Option<BuildWarning> {
-    // `EXTERNALS_WITHOUT_DEFAULT_EXPORT` is a claim about the URL the HOST
-    // pins, not about the npm package — so it says nothing about a specifier
-    // the design system re-pinned with `peers:`. Reporting one would be a
-    // false warning on a correct override, on every build (issue #276). Same
-    // reasoning as the bundle-load check's skip; the two must agree, because
-    // they read the same two host-pin tables.
+    // `EXTERNALS_WITHOUT_DEFAULT_EXPORT` describes the host's pinned URL, not
+    // the npm package — skip specifiers re-pinned via `peers:` to match the
+    // bundle-load check.
     let hits: Vec<&'static str> = external_default_imports(js)
         .into_iter()
         .filter(|spec| !overridden.iter().any(|o| o == spec))
@@ -1486,32 +1244,8 @@ pub fn scan_external_default_imports(js: &[u8], overridden: &[String]) -> Option
     ))
 }
 
-/// The repo has a `public/` directory and the bundle does not carry it.
-///
-/// Issue #259. Until this landed, vite copied the whole tree into our `dist/`
-/// and `collect_bundle_assets` uploaded every file: `BTMuli/TeyvatGuide` was
-/// refused at 106.4 MB against a 40 MB cap while emitting 646 kB of code, and
-/// the failure named a cause (external deps, syntax-highlighter grammars) that
-/// could not be acted on. `build.copyPublicDir: false` fixes that, and this reports it.
-///
-/// This warns and never fails. Every vite app has a `public/` dir, so the repo
-/// is not misconfigured and there is nothing to change in the manifest. The
-/// warning exists because a green build gives no other sign that an
-/// `<img src="/logo.svg">` in a component will not resolve on the canvas. It
-/// never resolved: an absolute path resolves against the frame document rather
-/// than the `/api/ds-assets/` base the file used to be uploaded under.
-///
-/// Uses `fs::metadata` only, reading no file content: TeyvatGuide's tree is
-/// 8,735 files and this runs on every rebuild. The walk stops at `WALK_CAP`
-/// entries and reports the count as a floor, since an exact figure adds nothing
-/// to the message.
-/// Escape a literal string for embedding in a JavaScript regex. Only the
-/// metacharacters matter; the result is then JSON-encoded by the caller, which
-/// handles the quoting and any backslashes this adds.
-///
-/// `/` is deliberately absent: it needs escaping only inside a `/…/` literal,
-/// and the caller builds a `new RegExp("…")` from a string. Escaping it there
-/// is harmless but spells the same path two ways in one pattern.
+/// Escape regex metacharacters for embedding in a JS `new RegExp("...")` string.
+/// `/` is omitted because it only needs escaping inside `/.../` literals.
 pub(super) fn regex_escape(literal: &str) -> String {
     let mut out = String::with_capacity(literal.len());
     for ch in literal.chars() {
@@ -1523,6 +1257,9 @@ pub(super) fn regex_escape(literal: &str) -> String {
     out
 }
 
+/// Warn when the repo has a non-empty `public/` directory, which Vite skips
+/// (`build.copyPublicDir: false`) so large static trees aren't uploaded as
+/// bundle assets. Uses `fs::metadata` only, capped at `WALK_CAP` entries.
 pub(super) fn scan_skipped_public_dir(repo_root: &Path) -> Option<BuildWarning> {
     /// Enough to size any real `public/` tree; anything larger is reported as
     /// "at least".
@@ -1583,27 +1320,13 @@ pub(super) fn scan_skipped_public_dir(repo_root: &Path) -> Option<BuildWarning> 
     ))
 }
 
-/// How much of the emitted CSS's own `var(--x)` surface resolves to nothing.
+/// Warn when a high fraction of `var(--x)` references in emitted CSS have no
+/// matching declaration and no fallback.
 ///
-/// This covers the `vikunja` shape from issue #256, which a class-coverage
-/// check cannot catch. Its `<XButton>` rendered invisible rather than unstyled:
-/// `.button` and `is-primary` were both in the bundle, with the full box model,
-/// the uppercase bold text, the shadow rule, and
-/// `background-color: var(--primary)`, where `--primary` is declared in
-/// `src/styles/custom-properties/colors.scss`, which nothing imported. An
-/// undefined `var()` with no fallback computes to nothing, so the rules applied
-/// and the colour did not. Every class it referenced was defined, so a coverage
-/// check would have called it healthy.
-///
-/// Reported as a ratio rather than a count, because some undefined properties
-/// are correct: a runtime theme provider injects its own, such as PrimeVue's
-/// Aura preset writing `--p-*` from `installFrame` and radix writing
-/// `--radix-*` during layout. Measured across the six repos after their
-/// manifests were fixed, that residue runs 5–7% of the referenced surface.
-/// vikunja's was 62%.
-///
-/// Only references without a fallback count. `var(--x, 1rem)` is a deliberate
-/// optional hook and is not a defect.
+/// Uses a ratio rather than a raw count because runtime theme providers and
+/// layout primitives legitimately inject custom properties at runtime (e.g.
+/// `--p-*`, `--radix-*`). References with fallbacks (`var(--x, 1rem)`) are
+/// excluded from the numerator since they are intentional optional hooks.
 pub(super) fn scan_undefined_custom_properties(css: &[u8]) -> Option<BuildWarning> {
     let text = std::str::from_utf8(css).ok()?;
     let declared = collect_declared_custom_properties(text);
@@ -1755,37 +1478,16 @@ pub(super) fn collect_var_refs(css: &str, require_no_fallback: bool) -> std::col
     out
 }
 
-/// How many of the class names the bundle's own components apply are defined
-/// by the bundle's own stylesheet.
+/// Warn when a near-empty stylesheet leaves almost all component class names
+/// undefined.
 ///
-/// The `elk` / `baserow` / `shadcn-nuxt-starter` shape from issue #256: the
-/// components mount, every string is in the DOM, and the CSS that would make
-/// them look like anything was never part of the build. elk shipped 170 bytes
-/// for five components styled entirely in UnoCSS utilities.
-///
-/// Two limits, both deliberate. It reads class-name string literals out of the
-/// compiled bundle, so UnoCSS attributify mode is invisible to it: elk's
-/// components compile their utilities to props (`{ flex: "~ gap-2",
-/// "items-center": "" }`) rather than a class attribute. It only fires when
-/// coverage is near-total-loss, because partial coverage is normal: a design
-/// system may apply a class the consuming app is expected to style, and a
-/// state's own classes are not in this bundle at all.
+/// Only scans class-name string literals in JS (so UnoCSS attributify props
+/// are invisible) and only fires on near-total loss, since partial coverage is
+/// normal for app-styled or state-level classes.
 pub(super) fn scan_class_coverage(js: &[u8], css: &[u8]) -> Option<BuildWarning> {
-    // A stylesheet too small to be styling a component library at all. This
-    // gate does more work than the percentage below it, as measuring the real
-    // bundles showed: sakai-vue's fixed build scores 0% coverage. PrimeVue
-    // applies `p-icon`, `p-hidden-accessible` and three more, and defines
-    // every one of them from its runtime theme rather than from the emitted
-    // CSS. That build is correct (1.1 MB of CSS, every Tailwind utility
-    // present, components rendering properly), yet a bare percentage would
-    // call it the worst bundle in the set. Only an accident of token count
-    // (5, one below the floor) kept it quiet.
-    //
-    // So a low percentage is reportable only when the stylesheet is also
-    // implausibly small. elk's broken build is 170 bytes for nine utility
-    // classes; every healthy build in the set is 9 KB to 2.8 MB. Two cheap
-    // independent facts, and a design system that injects its classes at
-    // runtime trips neither.
+    // Gate on stylesheet size as well as percentage: libraries that inject
+    // component classes from a runtime theme (e.g. PrimeVue) can score 0%
+    // class coverage while shipping a full utility stylesheet.
     if css.len() > CLASS_COVERAGE_MAX_CSS_BYTES {
         return None;
     }
@@ -1832,41 +1534,27 @@ pub(super) fn scan_class_coverage(js: &[u8], css: &[u8]) -> Option<BuildWarning>
     ))
 }
 
-/// See [`scan_class_coverage`]. Measured across nine real bundles (the six
-/// repos from issue #256, before and after their manifests were fixed): the
-/// literal-class harvest yields 3–14 tokens, because a design system built out
-/// of an app's components computes most of its classes, scopes them, or, with
-/// UnoCSS attributify, never writes a class attribute at all. A floor of 12
-/// silenced elk's broken build, the one case in the set this check is for:
-/// 8 real utility tokens against 170 bytes of CSS. Six is low enough to fire
-/// there and high enough that sakai-vue (5) and shadcn-nuxt (3), whose
-/// utilities live in state markup rather than in the bundle, stay quiet.
+/// Minimum harvested class tokens before [`scan_class_coverage`] fires (low
+/// enough to catch small utility-based bundles without false-firing on bundles
+/// whose utilities live only in state markup).
 pub(super) const CLASS_COVERAGE_MIN_TOKENS: usize = 6;
-/// See [`scan_class_coverage`]. Measured: 22% on elk's broken build, 88–100%
-/// on every healthy build in the set. The gap is wide, so the exact value
-/// matters little; the size gate above is what does the work.
+/// Coverage percentage ceiling for [`scan_class_coverage`].
 pub(super) const CLASS_COVERAGE_PCT_THRESHOLD: usize = 50;
 
-/// See [`scan_class_coverage`]. A stylesheet larger than this is doing real
-/// work, whatever its coverage figure says. elk's broken build: 170 bytes.
-/// The smallest healthy build in the set: 9,079 bytes.
+/// Stylesheet size ceiling for [`scan_class_coverage`]; larger stylesheets are
+/// presumed to carry real styling regardless of literal-class coverage.
 pub(super) const CLASS_COVERAGE_MAX_CSS_BYTES: usize = 4096;
 
-/// Test/measurement hook for [`collect_applied_class_tokens`], so the
-/// `scan_bundle_warnings` example can show what the harvest actually saw on a
-/// real bundle. The harvest is the half of the coverage check most likely to
-/// be silently wrong: it read 115 phantom class names out of PrimeVue before
-/// `literal_class_value_start` existed, so being able to print it matters.
+/// Test/measurement hook for [`collect_applied_class_tokens`], used by the
+/// `scan_bundle_warnings` example.
 pub fn debug_applied_class_tokens(js: &[u8]) -> std::collections::HashSet<String> {
     std::str::from_utf8(js)
         .map(collect_applied_class_tokens)
         .unwrap_or_default()
 }
 
-/// Companion to [`debug_applied_class_tokens`]: which of those tokens the
-/// stylesheet defines, and which it does not, regardless of whether the
-/// thresholds would report anything. This is what the coverage percentage is
-/// computed from, and printing it is how the threshold was set.
+/// Companion to [`debug_applied_class_tokens`]: splits tokens into defined vs
+/// missing in `css`.
 pub fn debug_class_coverage(js: &[u8], css: &[u8]) -> (Vec<String>, Vec<String>) {
     let Ok(css) = std::str::from_utf8(css) else {
         return (Vec::new(), Vec::new());
@@ -1911,15 +1599,9 @@ pub(super) fn collect_applied_class_tokens(js: &str) -> std::collections::HashSe
             if !(after.starts_with(':') || after.starts_with('=')) {
                 continue;
             }
-            // Two different spans, and conflating them silently dropped every
-            // long class list. Deciding whether this value is a literal at all
-            // needs only the few characters between the key and the quote. The
-            // content can be much longer: elk's `class: ["common-checkbox flex
-            // items-center cursor-pointer py-1 text-md w-full gap-y-1"` is 78
-            // characters, so a 64-char window found the opening quote, failed
-            // to find the closing one, and skipped the whole binding. That
-            // harvested 0 tokens from a bundle whose components are nothing
-            // but utility classes.
+            // Use a short window to decide if the value is a literal, then a
+            // longer window for the class list itself so long utility strings
+            // aren't truncated before their closing quote.
             let decide = &rest[..floor_char_boundary(rest, CLASS_LITERAL_WINDOW)];
             let Some(q) = literal_class_value_start(decide) else {
                 continue;
@@ -1939,19 +1621,9 @@ pub(super) fn collect_applied_class_tokens(js: &str) -> std::collections::HashSe
 }
 
 /// Offset of the opening quote when a `class` key's value is a string literal,
-/// or `None` when the value is computed.
-///
-/// The distinction carries the whole check. PrimeVue's compiled components read
-/// `class: t.cx("root")`, where the string is an argument to a runtime lookup
-/// and `root` is a style key rather than a class name. Grabbing the first
-/// literal in a window read 115 "class names" out of sakai-vue (`body`,
-/// `caption`, `checked`, and `class` itself) and reported them missing from
-/// both its broken and its fixed build.
-///
-/// So between the key and the quote, allow only whitespace and array or call
-/// scaffolding, and allow `(` only when an `[` follows it. That keeps Vue's
-/// `class: u(["a b c"`, a real class list behind `normalizeClass`, and rejects
-/// `cx("root")`, a regex literal, and an object.
+/// or `None` when computed (e.g. `class: t.cx("root")`). Allows only whitespace
+/// and array/call scaffolding between key and quote, and `(` only when followed
+/// by `[` (keeping Vue's `u(["a b"])` while rejecting helper calls/regexes/objects).
 pub(super) fn literal_class_value_start(window: &str) -> Option<usize> {
     let b = window.as_bytes();
     // Step over the `:` / `=` itself.

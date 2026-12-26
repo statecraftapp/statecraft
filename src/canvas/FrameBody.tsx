@@ -87,18 +87,9 @@ import {
 } from '../utils/canvasDragRegistry';
 
 /**
- * Shared body of a "frame" on the canvas — the iframe + pointer-event overlay
- * + drag controller + inline text edit + selection + comment pins. Both
- * StateFrame (which wraps this with a header + resizable width/height chrome
- * + resize grips) and FloatingCanvasElement (which wraps it with an
- * absolute-positioned chrome and its own reposition handling) render this
- * same body.
- *
- * The body is size-agnostic: it fills the parent's box via
- * `width:100%; height:100%`. Callers are responsible for sizing the wrapper
- * around it. All writes go through `useProject().updateStateCode(frame.id, …)`;
- * every canvas object is a state now, so the body is completely frame-agnostic
- * from an I/O perspective.
+ * Shared frame body (iframe, pointer overlay, drag controller, inline text edit,
+ * selection, comment pins) used by both `StateFrame` and `FloatingCanvasElement`.
+ * Size-agnostic (`100% × 100%`); callers size the wrapper and writes go through `updateStateCode`.
  */
 interface Props {
     /**
@@ -125,16 +116,9 @@ interface Props {
      */
     onIframeReady?: (handle: IframeReadyPayload | null) => void;
     /**
-     * Fires when the user pointer-downs on empty space inside the iframe
-     * (no JSX element under the cursor). State frames leave this unset —
-     * empty-space clicks inside a state frame just deselect. Floating
-     * canvas elements wire it to their reposition-drag starter so the
-     * user can grab the frame by its background (Figma-style).
-     *
-     * Its presence also unlocks root-element dragging: in a state frame,
-     * dragging the root has no meaningful target and is a silent no-op;
-     * in a floating element, the root is just another element — you can
-     * drag it into another frame exactly like any child element.
+     * Fires on pointer-down in empty iframe space. Unset for state frames (which
+     * deselect); floating elements wire it to reposition-drag, and its presence
+     * also enables dragging the root element into another frame.
      */
     onEmptyPointerDown?: (e: React.PointerEvent) => void;
     /**
@@ -152,9 +136,8 @@ interface Props {
      */
     framework?: 'react' | 'vue';
     /**
-     * Project-level artboard background, used to paint an empty frame as a
-     * blank surface (issue #35). Falls back to white so an empty frame reads
-     * as a design artboard rather than the app's chrome colour.
+     * Project-level artboard background for empty frames; falls back to white
+     * so empty frames read as a design artboard rather than app chrome.
      */
     frameBackground?: string;
     /**
@@ -326,9 +309,8 @@ export const FrameBody: React.FC<Props> = React.memo(({
     const astInsertChildElement = isVue ? vueInsertChildElement : insertChildElement;
 
     const [iframeHandle, setIframeHandle] = useState<IframeReadyPayload | null>(null);
-    // Canvas boot-slot release (issue #158, Stage 3 cap). Held while this frame
-    // is booting its iframe; freed once the iframe doc is live so the next
-    // queued frame can start.
+    // Canvas boot-slot release: held while this frame boots its iframe and
+    // freed once the iframe doc is live so the next queued frame can start.
     const bootReleaseRef = useRef<null | (() => void)>(null);
     const releaseBootSlot = useCallback(() => {
         if (bootReleaseRef.current) {
@@ -352,11 +334,9 @@ export const FrameBody: React.FC<Props> = React.memo(({
      */
     const hasCode = !!state.code;
 
-    // Stage 3 cap (issue #158): even among on-screen frames, boot at most N
-    // iframes at once. A visible coded frame that would mount an iframe first
-    // claims a slot; until granted it shows a blank placeholder. Vue and
-    // iframe-forced React both take this path; the in-DOM LiveProvider path is
-    // cheap and stays ungated.
+    // Concurrency cap: boot at most N iframes at once. Coded iframe frames
+    // claim a slot before mounting (showing a blank placeholder until granted);
+    // the cheap in-DOM LiveProvider path stays ungated.
     const adapterRenderable = activeAdapterStatus.kind === 'ready' || activeAdapterStatus.kind === 'none';
     const wantsIframe = hasCode && useIframe && adapterRenderable;
     const isVisibleRef = useRef(isVisible);
@@ -461,11 +441,9 @@ export const FrameBody: React.FC<Props> = React.memo(({
         };
     }, [useIframe, iframeHandle]);
 
-    // Host-viewport rect of the element carrying `pid`, or null if it isn't in
-    // this frame's DOM. Rects measured inside the frame iframe are iframe-local,
-    // so they're converted with `toHostCoords` — the same math the comment
-    // thread positioner uses below. Published on the drag registry so the
-    // canvas can center on an element it can't query itself (issue #242).
+    // Host-viewport rect of the element carrying `pid`, converting iframe-local
+    // coords via `toHostCoords`. Published on the drag registry so the canvas
+    // can center on an element it cannot query directly.
     const getElementRect = useCallback((pid: string) => {
         const frame = getDomFrame();
         const el = queryDeep(frame.queryRoot, `[data-pid="${pid}"]`);
@@ -481,25 +459,11 @@ export const FrameBody: React.FC<Props> = React.memo(({
     }, [getDomFrame]);
 
     /**
-     * Read style facts out of this frame's document for the editor's Properties
-     * inspector (see `StateFrameDragAPI.readStyle`).
-     *
-     * Two jobs, one style flush:
-     *
-     * 1. Computed values for `elementId`. Shadow-aware, because a design-system
-     *    component's rendered node can sit inside an open shadow root.
-     * 2. What each of `probeClasses` resolves to, measured by mounting throwaway
-     *    elements and reading them back. That's origin-independent — it works
-     *    whether the CSS came from a Tailwind v3 build, a v4 build or a runtime
-     *    JIT — where reading the stylesheet text would not, since the frame
-     *    links it cross-origin and `sheet.cssRules` throws.
-     *
-     * The probe container is mounted on the iframe's `<body>` and deliberately
-     * NOT inside the rendered content: `IframeStateFrame` runs `stampElementIds`
-     * over that subtree on a `MutationObserver`, so probes placed there would be
-     * stamped with `data-element-id` and become selectable ghosts in hit-testing
-     * and the layers tree. It's positioned off-screen rather than
-     * `display: none`, which would zero out every length we're trying to read.
+     * Reads computed styles for `elementId` (shadow-aware) and measures `probeClasses`
+     * via throwaway DOM elements in a single style flush (origin-independent, since
+     * cross-origin `sheet.cssRules` throws). Probes mount off-screen on `doc.body`
+     * outside rendered content so `stampElementIds`'s MutationObserver doesn't stamp
+     * ghosts, avoiding `display: none` which would zero out lengths.
      */
     const readStyle = useCallback((req: {
         elementId: string | null;
@@ -859,16 +823,9 @@ export const FrameBody: React.FC<Props> = React.memo(({
     }, [commentingElementId, useIframe, iframeHandle, getDomFrame]);
 
     /**
-     * Resolve the durable `data-pid` for a hit-tested element. The DOM is the fast
-     * path but NOT the authority — the source is.
-     *
-     * Reading only the DOM is exactly how #241 stayed invisible for so long: a DS
-     * component with a closed props interface swallows the pid, and the backfill
-     * below used to run only when it *changed* the source. In steady state the
-     * source already carries the pid, so the backfill was a no-op, `pid` stayed
-     * null, and the click silently did nothing. `stampElementIds` now puts the pid
-     * back on the DOM, but we still fall through to the AST rather than trust the
-     * DOM alone.
+     * Resolves the durable `data-pid` for a hit-tested element. Uses the DOM
+     * attribute as a fast path, falling back to the AST (and backfilling missing
+     * pids) when a component didn't forward `data-pid` onto its root DOM node.
      */
     const resolvePid = useCallback((el: Element): string | null => {
         const fromDom = el.getAttribute('data-pid');
@@ -977,12 +934,8 @@ export const FrameBody: React.FC<Props> = React.memo(({
                     }
                 }
             } else if (elementTree.length > 0) {
-                // Clicked empty space inside a non-empty frame while a palette
-                // component is staged — add it as a new top-level sibling after
-                // the last root (not nested inside an element), so you get two
-                // elements side by side. The resulting multi-root source is
-                // fragment-wrapped downstream (issue #91), so it renders and
-                // persists cleanly.
+                // Empty space inside a non-empty frame: append as a top-level
+                // sibling after the last root (Fragment-wrapped for React below).
                 if (!isActive) setActiveStateId(state.id);
                 const lastRootId = elementTree[elementTree.length - 1].id;
                 const inserted = astInsertSnippetAtPosition(
@@ -993,9 +946,7 @@ export const FrameBody: React.FC<Props> = React.memo(({
                     state.id,
                 );
                 if (inserted) {
-                    // React: persist the now-multi-root source already wrapped in
-                    // a Fragment so stored source stays single-root (issue #91).
-                    // Vue templates are natively multi-root — leave untouched.
+                    // Wrap multi-root React source in a Fragment; Vue templates are natively multi-root.
                     committedCode = isVue ? inserted : wrapMultiRootJsx(inserted);
                     updateStateCode(state.id, committedCode);
                 }
@@ -1140,18 +1091,9 @@ export const FrameBody: React.FC<Props> = React.memo(({
         const deepestId = deepest.getAttribute('data-element-id');
         if (!deepestId) return;
 
-        // Text-direct-edit shortcut. Two-stage rhythm:
-        //   - First dbl-click on an element selects it (drill chain below).
-        //   - Second dbl-click on its text edits.
-        // We only short-circuit to edit when the text-bearing element is
-        // already active. Without the `=== activeElementId` gate, every
-        // first dbl-click on a text element jumped straight into edit mode,
-        // which interrupts the more common "select to inspect / move /
-        // delete" flow.
-        // Also handles mixed-content non-leaf (`<div>Content<h2>x</h2></div>`):
-        // first dbl-click on "Content" selects div, second dbl-click edits
-        // "Content" — bypassing the drill chain that would otherwise keep
-        // re-targeting div without ever reaching edit.
+        // Two-stage text edit: first double-click selects the element (via drill
+        // chain below); second double-click on the already-active element's text
+        // enters inline edit (also handles mixed-content non-leaf containers).
         const textHit = textNodeAtPoint(e.clientX, e.clientY, e.currentTarget as HTMLElement);
         if (textHit) {
             const textParentId = textHit.parentElement?.getAttribute('data-element-id');
@@ -1331,23 +1273,11 @@ export const FrameBody: React.FC<Props> = React.memo(({
             }
         };
 
-        // --- Pick a focusable editing host ---------------------------------
-        // WebKit refuses to focus a `<button>` that carries `contenteditable`:
-        // `focus()` is a no-op, `activeElement` stays on `<body>`, and a spurious
-        // `blur` fires — which used to tear this edit down in the same tick, so
-        // button text was simply not editable in Safari or the desktop app.
-        // Probe for it rather than sniffing `tagName === 'BUTTON'`: behaviour-driven,
-        // no-op on Chrome/Firefox, and self-healing if WebKit ever fixes it.
-        //
-        // NOTHING that can tear the edit down (blur listener, React state) is
-        // attached until focus has provably landed.
-        //
-        // Strict identity, deliberately: we bind `blur` to whatever we focus, and
-        // `blur` doesn't bubble. Accepting an *ancestor* as "landed" would bind the
-        // listener to a node that never had focus, so the edit could never commit.
-        // (An element nested inside a user's own contenteditable is unfocusable in
-        // both Blink and WebKit — measured. That case has never worked; it now bails
-        // cleanly below rather than half-starting.)
+        // WebKit refuses to focus `<button contenteditable>` (spurious blur tears
+        // down the edit immediately). Probe `activeElement === el` rather than
+        // sniffing tag names: strict identity is required because `blur` doesn't
+        // bubble, so attaching `blur` to an unfocused node would never commit.
+        // Do not attach blur listeners or React editing state until focus lands.
         const focusLanded = (el: Element): boolean => editDoc.activeElement === el;
 
         parent.setAttribute('contenteditable', 'true');
@@ -1696,10 +1626,8 @@ export const FrameBody: React.FC<Props> = React.memo(({
                     if (!newTargetCode) { setPreviewCode(null); return; }
                     targetFrame.suppressNextClick();
                     suppressClickRef.current = true;
-                    // A drop that lands before/after a top-level root produces
-                    // multi-root source; React stored source must stay single-root
-                    // (Fragment-wrapped, issue #91). wrapMultiRootJsx no-ops on a
-                    // single root, so this is safe for the in-container case too.
+                    // React stored source must stay single-root (Fragment-wrapped);
+                    // `wrapMultiRootJsx` no-ops on a single root.
                     updateStateCode(target.frameId, isVue ? newTargetCode : wrapMultiRootJsx(newTargetCode));
                     setPreviewCode(null);
                     return;
@@ -1724,13 +1652,8 @@ export const FrameBody: React.FC<Props> = React.memo(({
 
                 targetFrame.suppressNextClick();
                 suppressClickRef.current = true;
-                // Atomic two-frame write: the source removal and the target
-                // insert land in one transaction. An emptied source frame is
-                // allowed now (renders a blank artboard) — every canvas object
-                // is an ordinary frame, so there's no draft auto-delete. The
-                // target side is multi-root-wrapped for React (issue #91) since
-                // a drop before/after a top-level root yields multiple
-                // top-level elements.
+                // Atomic two-frame write (source removal + target insert); wrap
+                // multi-root React targets in a Fragment.
                 updateTwoStateCodes(state.id, newSourceCode, target.frameId, isVue ? newTargetCode : wrapMultiRootJsx(newTargetCode));
 
                 if (isMulti) {
@@ -2184,10 +2107,8 @@ export const FrameBody: React.FC<Props> = React.memo(({
             const canvasPt = clientToCanvas
                 ? clientToCanvas(clientX, clientY)
                 : { x: clientX, y: clientY };
-            // Place the element so the originally-grabbed point stays under
-            // the cursor (issue #37) rather than snapping the top-left corner
-            // to the pointer. For multi-drag the anchor lands here and the
-            // others inherit the shift via their stored offsets on commit.
+            // Keep the grabbed point under the cursor rather than snapping the
+            // top-left corner; multi-drag anchors here and shifts others by offset.
             const dropX = canvasPt.x - ctx.grabOffsetX;
             const dropY = canvasPt.y - ctx.grabOffsetY;
             ctx.lastTarget = { kind: 'canvas', x: dropX, y: dropY };
@@ -2567,24 +2488,16 @@ export const FrameBody: React.FC<Props> = React.memo(({
         >
             <Stack height="100%">
                 {!state.code ? (
-                    // An empty frame is a blank artboard, not an explicit
-                    // "empty state" placeholder (issue #35). Paint the
-                    // project's artboard background, or neutral white by
-                    // default — never the app chrome colour, which would make
-                    // the frame blend into the editor surround.
+                    // Empty frames paint the artboard background (white fallback) rather than app chrome.
                     <div style={{ width: '100%', height: '100%', background: frameBackground || '#fff' }} />
                 ) : activeAdapterStatus.kind !== 'ready' && activeAdapterStatus.kind !== 'none' ? (
                     <Stack padding={4} height="100%">
                         <AdapterStatusCard status={activeAdapterStatus} />
                     </Stack>
                 ) : useIframe ? (
-                    // Vue always renders inside an iframe (no createPortal
-                    // equivalent). For React, iframeFrames may force this
-                    // branch when the design system needs cross-realm
-                    // isolation; otherwise we fall through to LiveProvider.
-                    // Hold a blank placeholder until a boot slot is granted so
-                    // a cluster of visible frames staggers its evaluation
-                    // instead of spiking (issue #158, Stage 3 cap).
+                    // Vue always uses an iframe (no createPortal); React uses it when
+                    // iframeFrames is enabled. Hold a placeholder until a boot slot is
+                    // granted so visible frames stagger evaluation instead of spiking.
                     bootSlotGranted ? (
                         <IframeStateFrame
                             codeToRender={codeToRender}
@@ -2596,13 +2509,10 @@ export const FrameBody: React.FC<Props> = React.memo(({
                             framework={framework}
                         />
                     ) : (
-                        // data-sc-boot-placeholder: the frame-height ResizeObserver
-                        // (Canvas.tsx) ignores wrappers showing this placeholder, so
-                        // an unmounted frame keeps its last real content height in the
-                        // layout. Without that, unmounting collapses the wrapper to its
-                        // header height, which reflows the graph, flips which frames are
-                        // "visible", and remounts them — a feedback loop that re-imports
-                        // every live-DS bundle and hangs the WebKit render process (#222).
+                        // `data-sc-boot-placeholder` tells Canvas.tsx's ResizeObserver to
+                        // ignore this wrapper so an unmounted frame keeps its last height.
+                        // Without it, collapsing to header height reflows visibility and
+                        // triggers a remount loop that hangs WebKit.
                         <div data-sc-boot-placeholder style={{ width: '100%', height: '100%', background: frameBackground || '#fff' }} />
                     )
                 ) : (() => {

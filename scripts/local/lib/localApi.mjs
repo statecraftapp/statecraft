@@ -1,43 +1,13 @@
-// Folder imports, component editing and write-to-folder handoff from a browser,
-// on one machine.
+// Local-only `/local/*` HTTP endpoints for browser-based folder picking/serving/
+// apply, sync-folder management, setup commands, and local coding-agent runs.
+// Never mounted in `--server` mode.
 //
-// The desktop app picks a folder with a native dialog and serves it from its
-// own process. A browser can do neither, so on one machine the editor's own
-// server does both on its behalf:
+// Serving, binding, and apply shell out to `statecraft local …` so deny-lists,
+// gitignore pruning, `folder-sources.json`, and write-scope checks stay in Rust.
 //
-//   POST /local/folders               list the folders inside a folder (names only)
-//   POST /local/folder-check          may this folder be served? (canonical path)
-//   POST /local/folder-serve          serve a folder to one run's worker
-//   POST /local/folder-serve/resume   record the same folder again for that run, if known
-//   POST /local/folder-source/bind    record a design system's local folder
-//   POST /local/folder-source/resolve look up a design system's local folder
-//   POST /local/folder-source/serve   serve a bound folder to a component/preview run
-//   POST /local/folder-apply          serve a bound folder in apply mode
-//   POST /local/folder-apply/pending  current file-write plan awaiting confirmation
-//   POST /local/folder-apply/respond  approve or decline a pending file-write plan
-//   POST /local/machine/project-folders          the project folders in the sync folder
-//   POST /local/machine/project-folder/read      a project folder's content, for import
-//   POST /local/machine/project-folder/imported  do not offer that folder again
-//   POST /local/machine/agent-import/respond  approve or decline a coding-agent
-//                                     handoff's changes before they are written
-//
-// Serving, binding and apply run `statecraft local …`, so the deny-list,
-// gitignore pruning, `folder-sources.json` registry, manifest-derived write
-// scope and too-broad-root rule stay in Rust, shared with the desktop app and
-// CLI.
-//
-// Any website can send requests to 127.0.0.1, so a request must prove it comes
-// from the editor page:
-//
-// - `Host` is the editor's (checked before this, by `startStaticServer`; that
-//   stops DNS rebinding).
-// - `Origin` is exactly the editor's origin. Browsers always send it on a POST.
-// - `Authorization: Bearer <local sign-in secret>`. Only the editor page has
-//   it, injected into its HTML, which another origin cannot read.
-// - `Content-Type: application/json`, which a cross-origin page cannot send
-//   without a preflight this server never answers.
-//
-// Never mounted in `--server` mode: there the server is not the user's machine.
+// Security boundary against cross-origin sites hitting 127.0.0.1: requires the
+// editor `Host` (checked in `startStaticServer`), exact `Origin`,
+// `Authorization: Bearer <signInSecret>`, and `Content-Type: application/json`.
 import { spawn } from 'node:child_process';
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import fs from 'node:fs';

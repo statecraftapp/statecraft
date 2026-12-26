@@ -1,37 +1,13 @@
 /**
- * Pin the render harness's ability to name the module that threw (issue #257).
+ * Verifies that the render harness attributes module-evaluation throws back to
+ * the original repo source file rather than an emitted chunk or vendored lib.
  *
- * A brownfield app routinely calls a store or builds a router in a module
- * body. That is safe in the app, where `main.ts` installs the plugin before
- * the module is first imported, and fatal in a bundle, which evaluates its
- * whole module graph on import. The throw lands at bundle load, before any
- * component renders, and the message on its own
- * (`Cannot read properties of undefined (reading '_s')`) names neither a file
- * nor a library. The offending call is routinely several imports away from any
- * component the manifest lists, so "which module" is the entire question.
- *
- * Three things have to hold at once for the harness to answer it, and each is
- * a one-line edit away from silently disappearing:
- *
- *   1. Modules are compiled with `vm.compileFunction` under their real path.
- *      `new Function` reports `<anonymous>` at a line offset by its own
- *      wrapper, giving no filename and the wrong line.
- *   2. Babel is handed the build's map as `inputSourceMap`, so its ESM→CJS
- *      output map composes through to the repo's own sources. Without it a
- *      frame maps only as far as a column in an emitted chunk.
- *   3. The daemon builds `--build-only --emit-bundle` with `build.sourcemap`,
- *      which puts the map on disk in the first place. This script cannot see
- *      the daemon, so it supplies its own maps; the Rust side is covered by
- *      `cargo test -p statecraft-sync-core`.
- *
- * The fixtures are Babel-transformed sources with their own maps, which is the
- * same shape Vite emits: an entry, a sibling chunk, a throw raised inside a
- * vendored library but caused by the repo's own module scope, and a healthy
- * control that must still load. The vendored case decides whether the report
- * is usable. A module-scope Pinia call throws inside Pinia, so the top frame
- * names `node_modules/…/pinia.mjs` while the line anyone can act on is the
- * caller's. The control covers the last case: attribution must not break
- * ordinary bundles.
+ * Depends on three invariants:
+ *   1. Modules compile via `vm.compileFunction` under their real path (`new Function`
+ *      reports `<anonymous>` with a wrapper line offset).
+ *   2. Babel receives the build's `.map` as `inputSourceMap` so ESM→CJS output
+ *      composes back to original sources.
+ *   3. The daemon emits `build.sourcemap` (covered by `cargo test -p statecraft-sync-core`).
  *
  * Run `npx tsx services/journey-worker/scripts/check-module-attribution.ts`.
  * Part of `npm run check`.
@@ -55,17 +31,15 @@ function emit(path: string, source: string, originalFilename: string): void {
   });
   if (!out.code) throw new Error(`fixture ${path} produced no code`);
   writeFileSync(path, `${out.code}\n//# sourceMappingURL=${basename(path)}.map\n`);
-  // Babel records `sources` as a basename; Vite writes the whole path it
-  // resolved the module from (`../src/foo.ts`, `node_modules/.pnpm/…`).
-  // Restate it, or the fixtures cannot exercise the node_modules rule that an
-  // actual bundle depends on.
+  // Babel records `sources` as a basename; Vite emits full paths (including
+  // `node_modules/.pnpm/…`), so restate it to exercise the node_modules rule.
   writeFileSync(`${path}.map`, JSON.stringify({ ...out.map, sources: [originalFilename] }));
 }
 
 const root = mkdtempSync(join(tmpdir(), 'sc-module-attribution-'));
 process.on('exit', () => rmSync(root, { recursive: true, force: true }));
 
-// 1. Entry throws in its own module body: v3-admin-vite's `useDevice.ts:4`.
+// 1. Entry throws in its own module body.
 const entryDir = join(root, 'entry');
 mkdirSync(entryDir);
 emit(
@@ -74,8 +48,7 @@ emit(
   'src/common/composables/useDevice.ts',
 );
 
-// 2. A sibling chunk throws: vue3-element-admin's router, reached through a
-//    store barrel. The entry's own frame is innocent and must not be blamed.
+// 2. Sibling chunk throws; entry frame must not be blamed.
 const chunkDir = join(root, 'chunk');
 mkdirSync(join(chunkDir, 'assets'), { recursive: true });
 emit(
@@ -89,9 +62,7 @@ emit(
   'src/index.ts',
 );
 
-// 3. The throw happens inside a vendored library, called from the repo's own
-//    module scope, which is the shape of a Pinia store call. The top frame is
-//    Pinia's; the useful one is the caller's.
+// 3. Throw inside vendored library called from repo module scope; blame caller.
 const vendorDir = join(root, 'vendor');
 mkdirSync(join(vendorDir, 'assets'), { recursive: true });
 emit(

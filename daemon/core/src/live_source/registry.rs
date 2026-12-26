@@ -1,30 +1,10 @@
-//! Per-machine registry of `kind: live` design systems. The daemon reads it
-//! to find the repos to watch, and every other surface reads it to find a
-//! design system's `statecraft.yaml`. Lives at `<state-dir>/live-sources.json`
-//! (`~/.statecraft/` for prod and `~/.statecraft-dev/` for dev, beside
-//! auth.json and session.txt, see [`crate::auth::state_dir`]), so a dev daemon
-//! never reads a prod daemon's registrations.
+//! Per-machine registry of `kind: live` design systems at `<state-dir>/live-sources.json`
+//! (isolated per build variant via [`crate::auth::state_dir`]).
 //!
-//! Registry shape (a flat array, one entry per (workspace, slug) pair):
-//!
-//! ```json
-//! [
-//!   { "workspaceId": "j5701y…", "slug": "acme-ui",
-//!     "repoRoot": "/Users/sam/code/acme",
-//!     "manifestPath": "./statecraft.yaml",
-//!     "createdAt": 1714003200000 }
-//! ]
-//! ```
-//!
-//! Statecraft writes nothing into the repo to register it. Older versions
-//! wrote `<repo>/.statecraft/live.json`. [`read`] takes the manifest path
-//! from that file once, for an entry that has none, and saves it here. The
-//! old file is never written or deleted: [`old_files_to_mention`] lets the CLI
-//! tell the user once that it can go.
-//!
-//! When the engineer moves a repo, the recorded `repoRoot` goes stale; the
-//! daemon detects this on next reconcile, logs a hand-off hint, and skips the
-//! entry rather than silently dropping the registration.
+//! Stored as a flat JSON array keyed by `(workspaceId, slug)`. Registration never
+//! writes into the user's repo; legacy `<repo>/.statecraft/live.json` files are
+//! migrated read-only on [`read`] and surfaced once via [`old_files_to_mention`].
+//! Stale `repoRoot` paths are detected and skipped on reconcile rather than dropped.
 
 use std::fs::{self, File, OpenOptions};
 use std::path::{Path, PathBuf};

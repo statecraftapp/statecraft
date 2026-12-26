@@ -48,10 +48,8 @@ type YjsBytesRow = {
 }
 
 /**
- * Fetch `getBytes` for a (possibly large) id list across multiple queries, so
- * no single Backend query exceeds the 16 MB per-execution read budget. Fetch
- * order doesn't matter, since callers apply updates in `metas` (creation)
- * order.
+ * Fetch `getBytes` across bounded chunks. Fetch order does not matter because
+ * callers apply updates in `metas` (creation) order.
  */
 async function fetchBytesChunked(
   backend: ReturnType<typeof useBackend>,
@@ -66,22 +64,10 @@ async function fetchBytesChunked(
 }
 
 /**
- * The furthest `_creationTime` it is safe to advance the `since` watermark to.
- *
- * This is the longest contiguous prefix of `metas` (creation order) that we
- * have actually applied. It is neither the maximum applied time nor the
- * maximum of what was listed.
- *
- * Taking the max of the listed metas was wrong in two ways (issue #266).
- * `getBytes` truncates when a batch would exceed its read budget and returns a
- * short list, and a chunk can fail outright; either way some listed ids are
- * never applied. Advancing past them put those rows permanently behind
- * `since`, so they were never listed again and their content was lost with no
- * error anywhere.
- *
- * Contiguous rather than maximal because a gap must not be stepped over: if an
- * older row is missing and a newer one applied, stopping at the gap costs one
- * re-list of a few rows on the next poll and cannot lose an update.
+ * Returns the furthest `_creationTime` safe for the `since` watermark: the
+ * longest contiguous prefix of `metas` (in creation order) that has been
+ * applied. Stopping at the first gap prevents silently skipping updates when
+ * `getBytes` truncates under its read budget or a chunk fails.
  */
 function safeSinceFrom(
   metas: { _id: Id<'yjsUpdates'>; _creationTime: number }[],
@@ -143,12 +129,8 @@ export function useProjectYDoc({ projectId, seedProject }: Options): Y.Doc | nul
 
   const append = useMutation(api.yjsUpdates.append)
   const seedIfEmpty = useMutation(api.yjsUpdates.seedIfEmpty)
-  // Server-side "seed the log from the stored body if the log is empty"
-  // (issue #196). The client never reads the body itself. This mutation
-  // encodes it into a `kind:'snapshot'` row with the same `seedYDocFromProject`
-  // machinery, idempotently. Used to self-heal a legacy project whose log is
-  // still empty (opened before `migrateSeedYjsLog` ran) so it lands on its real
-  // content instead of a blank canvas.
+  // Server-side idempotent seed from stored body when the log is empty
+  // (legacy projects); the client never reads the project body directly.
   const seedFromBody = useMutation(api.projects.seedYjsFromBodyIfEmpty)
   // Collab paths are silent for the user (background sync), but route errors
   // through the translator for consistent log-line codes.
@@ -157,11 +139,8 @@ export function useProjectYDoc({ projectId, seedProject }: Options): Y.Doc | nul
     console.error(`[collab] ${label}`, translated.code, err)
   }
 
-  // Max `_creationTime` we've applied. Fed back into the reactive
-  // `listIdsForProject` query as `since`, so the server performs an
-  // indexed range scan and idle re-runs read zero rows. Without this,
-  // every reactive re-run reads every row's `bytes` blob for the project,
-  // which was the source of the 100 MB/morning read-bandwidth spike.
+  // Max `_creationTime` applied, passed to `listIdsForProject` as `since` so
+  // reactive re-runs use an indexed range scan and read zero rows when idle.
   const [sinceTs, setSinceTs] = useState<number | undefined>(undefined)
 
   // --- Reset on project switch ---
@@ -305,34 +284,18 @@ export function useProjectYDoc({ projectId, seedProject }: Options): Y.Doc | nul
         if (cancelled) return
 
         if (metas.length === 0) {
-          // Empty project log. Since issue #196 every project is seeded with a
-          // non-empty log at creation (`create`/`mintProjectForRun`/`rebaseFramework`
-          // all seed synchronously server-side) and legacy rows were backfilled
-          // by `projects:migrateSeedYjsLog`, so a persisted project normally
-          // lands in the non-empty path below. This branch fires only for a
-          // project whose log hasn't been seeded yet: a legacy row opened
-          // before the migration ran, or a project this tab just created before
-          // its server seed propagated. This path must always terminate `ready`
-          // with a Y.Doc and never stay idle. The collab subscription is gated
-          // on `ydoc` being truthy, so an idle exit is unrecoverable without a
-          // full reload. The body is never read client-side. We heal via the
-          // server-side `seedFromBody`, then fall back to an empty doc.
+          // Empty log (legacy unmigrated project or fresh project whose server
+          // seed hasn't propagated). Must always reach `ready` with a Y.Doc
+          // because the collab subscription is gated on `ydoc` being truthy.
           phaseRef.current = 'seeding'
 
-          // Prefer an in-memory seed if the caller handed us one (a project this
-          // tab just created locally). The sole call site passes null today, so
-          // the server-side heal below is the normal path.
           const seed: Project | null = seedProject
 
           if (!seed) {
-            // Self-heal from the stored body on the server. `seedFromBody`
-            // encodes the body into the log (idempotently, a no-op if any row
-            // already exists) so a legacy empty-log project shows its real
-            // content rather than a blank canvas, without the client ever
-            // reading the body. Wrap in a local try/catch: it throws for
-            // read-only viewers, and letting that
-            // bubble to the outer catch would re-introduce the idle-forever
-            // regression.
+            // Self-heal idempotently from the server-stored body without
+            // reading it client-side. Catch locally: read-only viewers throw
+            // here and must fall through to an empty-doc `ready` state rather
+            // than aborting to `idle`.
             let healed = false
             try {
               await seedFromBody({ projectId })
@@ -342,10 +305,8 @@ export function useProjectYDoc({ projectId, seedProject }: Options): Y.Doc | nul
             }
             if (cancelled) return
             if (healed) {
-              // A non-throwing return guarantees the log now has ≥1 row (an
-              // inserted snapshot, or a pre-existing row under a race). Build
-              // from the canonical bytes so the live doc is a causal descendant
-              // of whatever actually landed, with no clientId coin-flip.
+              // Build from the canonical persisted bytes so the live doc is a
+              // causal descendant of what landed (no clientId coin-flip).
               const canonical = await backend.query(
                 api.yjsUpdates.listIdsForProject,
                 { projectId, syncVersion: SYNC_VERSION },
@@ -356,17 +317,12 @@ export function useProjectYDoc({ projectId, seedProject }: Options): Y.Doc | nul
                 return
               }
             }
-            // The heal threw (a viewer), so fall through to a
-            // local empty-doc fallback and still reach `ready`. Because
-            // `seedFromBody` and `seedIfEmpty` share the same editor
-            // auth, an editor who could seed already healed above and never
-            // reaches here. This path therefore never persists an empty
-            // snapshot over a legacy body, which would strand it from
-            // `migrateSeedYjsLog`.
+            // Viewer fallback: `seedFromBody` and `seedIfEmpty` share editor
+            // auth, so an editor already healed above and never writes an empty
+            // snapshot over a legacy body.
           }
 
-          // Empty-doc fallback, which is also the `seedProject` path. Encode
-          // the seed doc (empty when `seedProject` is null) and persist it.
+          // Empty-doc fallback (and `seedProject` path): encode and persist.
           const seedDoc = new Y.Doc()
           if (seed) seedYDocFromProject(seedDoc, seed)
           const bytes = Y.encodeStateAsUpdate(seedDoc)
@@ -383,10 +339,8 @@ export function useProjectYDoc({ projectId, seedProject }: Options): Y.Doc | nul
           if (cancelled) return
 
           if (seedResult?.seeded === false) {
-            // Another writer (a second tab / the daemon / the heal above under a
-            // race) seeded first between our listIds read and this mutation. Our
-            // local bytes aren't canonical, so build the live doc from whatever
-            // actually landed and stay a causal descendant of the persisted log.
+            // Another writer seeded first; build from canonical persisted bytes
+            // so the live doc is a causal descendant of the persisted log.
             const canonical = await backend.query(
               api.yjsUpdates.listIdsForProject,
               { projectId, syncVersion: SYNC_VERSION },
@@ -398,15 +352,9 @@ export function useProjectYDoc({ projectId, seedProject }: Options): Y.Doc | nul
             }
           }
 
-          // We own the seed (seeded === true), or seedIfEmpty failed and the
-          // log is still empty (a viewer with a local-only empty doc). Build the
-          // live doc by applying the exact bytes we just persisted, rather than
-          // by independently re-seeding. A re-seed gives the live doc a fresh
-          // random Yjs clientId, which makes the onboarding design-system swap
-          // concurrent with the seed's value and lets Yjs resolve the conflict
-          // by clientId. That coin-flip intermittently reverts the project to
-          // Plain HTML. Applying the bytes makes the doc a causal descendant,
-          // so later writes win deterministically.
+          // Apply the exact bytes we persisted rather than re-seeding a fresh
+          // doc: re-seeding assigns a new Yjs clientId, making later writes
+          // concurrent with the seed and subject to clientId conflict resolution.
           const doc = new Y.Doc()
           Y.applyUpdate(doc, bytes, ORIGIN_SEED)
           attachLocalHandler(doc, projectId)
@@ -727,42 +675,19 @@ export function useProjectYDoc({ projectId, seedProject }: Options): Y.Doc | nul
     }
   }, [projectId, updateIdsLive, backend])
 
-  // Compaction is server-side now (`backend/yjsCompaction.ts`, issue #266).
-  //
-  // The effect that used to live here collapsed the log into a single snapshot
-  // via `yjsUpdates.replace`, gated on `!hasCollaborators`, which deliberately
-  // counted the desktop daemon, so it never ran for the projects with the
-  // largest logs. It also encoded the whole doc into one row with no size cap,
-  // so any doc over Backend's ~1 MiB document limit failed the insert forever
-  // with the error reaching only a console log. Both are why one project reached
-  // 24.8 MB and could not be opened at all.
-  //
-  // Do not add a client compactor back alongside the server one: a browser
-  // `replace` whose `replacedIds` include a row the server has since merged
-  // would delete the merged row and substitute this tab's snapshot.
+  // Compaction is server-side (`backend/yjsCompaction.ts`). Do not add a client
+  // compactor alongside it: a client `replace` could delete a row the server
+  // has since merged.
 
   // --- Canvas bridge: replicate the Y.Doc with the cross-origin canvas iframe ---
-  //
-  // Two-Y.Doc topology (Option 2 in the canvas-isolation plan): parent and
-  // canvas each own a doc, updates flow both ways. The parent stays the
-  // authoritative Backend relay; the canvas holds no credentials and never
-  // talks to Backend.
-  //
-  // Origin discipline avoids echo loops:
-  //   - Updates we apply with ORIGIN_FROM_CANVAS came from the canvas →
-  //     the forwarder must not post them back to canvas. They still flow
-  //     to Backend via attachLocalHandler (which already ignores
-  //     REMOTE/SEED and treats anything else as "local").
-  //   - Updates with ORIGIN_REMOTE / ORIGIN_SEED came from Backend /
-  //     initial seed → forward to canvas with origin tag 'remote' so the
-  //     canvas knows not to ricochet them back.
-  //   - Updates without a known origin are local editor writes
-  //     (PropertiesPanel etc.) → forward with origin 'parent'.
-  //
-  // Initial sync: on first connection (or doc replacement) the parent
-  // pushes a sync-response carrying Y.encodeStateAsUpdate(ydoc), so the
-  // canvas's blank doc gets the full project state. Canvas may also
-  // request sync explicitly via 'sync-request'.
+  // Parent and canvas each own a Y.Doc; parent relays to Backend (canvas has no
+  // credentials). Origin tags prevent echo loops:
+  //   - ORIGIN_FROM_CANVAS: received from canvas → do not echo back; still
+  //     relays to Backend via attachLocalHandler.
+  //   - ORIGIN_REMOTE / ORIGIN_SEED: forward to canvas tagged 'remote'.
+  //   - other origins: local editor writes → forward tagged 'parent'.
+  // On connect, parent pushes a full `sync-response` (canvas may also request
+  // sync via `sync-request`).
   useEffect(() => {
     if (!ydoc) return
     const doc = ydoc // non-null narrowed binding for closures below

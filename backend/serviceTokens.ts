@@ -61,8 +61,7 @@ export const mint = internalMutation({
   },
 });
 
-// Internal mutation for revocation. Same admin flow:
-//   npx backend run serviceTokens:revoke '{"tokenId":"<id>"}'
+// Internal mutation to revoke a service token by ID.
 export const revoke = internalMutation({
   args: { tokenId: v.id('serviceTokens') },
   handler: async (ctx, { tokenId }) => {

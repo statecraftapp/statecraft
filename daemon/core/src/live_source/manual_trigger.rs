@@ -1,40 +1,12 @@
-//! Manual "rebuild now" trigger shared by the CLI's `statecraft design-system rebuild`
-//! verb and the tray's per-row Rebuild button.
+//! Manual "rebuild now" trigger shared by `statecraft design-system rebuild`
+//! and the tray's Rebuild button.
 //!
-//! The mechanism is intentionally tiny: bump the mtime of the registered
-//! manifest file. The daemon's workspace watcher already debounces and
-//! fires `schedule_live_build` on any source change inside a watched repo,
-//! so a synthetic touch is enough to nudge a build without inventing new
-//! IPC.
-//!
-//! Resolution is `(workspace_id, slug)` → registry entry → absolute
-//! `statecraft.yaml` path. Failures (slug not registered
-//! on this machine, manifest path no longer exists)
-//! surface as `anyhow::Error` so both the CLI and the tray can render them.
-//!
-//! Caveat: if the daemon isn't running, the touch is harmless. The
-//! resume-on-startup mtime walk in `build_loop` will pick it up on next
-//! daemon start. If the daemon is running but hasn't yet added the repo
-//! to its watcher (just-imported case), the reconcile loop in
-//! `workspace_watcher` adds the watch and also calls `schedule_live_build`
-//! directly via the issue-1 wire, so that path does not depend on the
-//! touch alone.
-//!
-//! ## Saying that a human asked
-//!
-//! An mtime bump is byte-identical to a source save, so the watcher cannot tell
-//! a `statecraft live build` from a formatter pass. A build the user asked for
-//! therefore queued behind the backlog and, on a repo that had failed three
-//! times, waited out an exponential backoff of up to five minutes (issue #265).
-//! So the touch also drops a marker file, and the watcher consumes it when the
-//! matching build event arrives.
-//!
-//! A file rather than a channel because the two ends are separate processes:
-//! the CLI is short-lived and the tray's Rebuild button goes through this same
-//! function, so neither holds the engine. The marker is consumed rather than
-//! compared, because one request should buy one build, and it is time-bounded
-//! so a marker left behind while the daemon was down doesn't silently promote
-//! the next unrelated save weeks later.
+//! Bumps the registered manifest's mtime so the workspace watcher schedules a
+//! live build without extra IPC. Also drops a time-bounded, one-shot marker
+//! file under the state dir so the watcher (in a separate process) can tell a
+//! human-triggered rebuild from an ordinary save and bypass backlog/backoff.
+//! If the daemon isn't running, the touch is harmless and the startup mtime
+//! walk picks it up on next start.
 
 use std::fs::OpenOptions;
 use std::path::{Path, PathBuf};
@@ -154,10 +126,8 @@ pub fn touch_entry_for_slug(workspace_id: &str, slug: &str) -> Result<PathBuf> {
     Ok(manifest_abs)
 }
 
-/// Metadata-only touch. Verified (macOS FSEvents via notify, #172 repro)
-/// to reach the workspace watcher. The historical "nudge does nothing"
-/// failure was the watcher's yaml-extension dispatch swallowing manifest
-/// events (`workspace_watcher::classify_event`) rather than a missing event.
+/// Metadata-only mtime touch; reaches the workspace watcher (including macOS
+/// FSEvents via `notify`).
 fn bump_mtime(path: &Path) -> std::io::Result<()> {
     let file = OpenOptions::new().append(true).open(path)?;
     file.set_modified(SystemTime::now())

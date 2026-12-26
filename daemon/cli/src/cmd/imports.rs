@@ -680,21 +680,12 @@ pub(crate) async fn wait_journey_runs(
     end
 }
 
-/// Wait for journey runs to end, and print each one.
+/// Wait for journey runs to finish and print each one (default timeout 15m, or
+/// unlimited while `agent` is active; `--timeout 0` disables timeout).
 ///
-/// The default limit is 15 minutes, or none while the user's coding agent
-/// works on the runs. `--timeout 0` waits with no limit.
-///
-/// `agent` is the user's coding agent, running inside this process. Before
-/// this process exits for any reason, the agent is stopped and the server is
-/// told, so the runs do not wait for an agent that is no longer there.
-///
-/// Exit codes (process::exit):
-///   0 — every run landed in `idle` / `done` / `awaiting_pick`
-///   1 — a run landed in `failed`
-///   3 — run not found
-/// 124 — timeout reached
-/// 130 — Ctrl-C while the coding agent works on the runs
+/// Stops `agent` and notifies the server before exiting for any reason.
+/// Exit codes: 0 = idle/done/awaiting_pick, 1 = failed, 3 = not found,
+/// 124 = timeout, 130 = Ctrl-C while agent is running.
 pub(crate) async fn journey_wait(
     client: &BackendHttpClient,
     run_ids: &[String],
@@ -751,25 +742,10 @@ pub(crate) async fn journey_wait(
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// `statecraft design-system import ...` — CLI front-end to the brownfield
-// design-system import agent (issue #247).
-//
-// This was the last agent run in the product that required a browser, which
-// mattered more than the asymmetry suggests: a design system is the first
-// thing a workspace needs (`project create` and `journey import` both require
-// `--design-system`), so a terminal-driven setup stopped at step one.
-//
-// Shape follows `journey import` above — same user-auth mutations the editor
-// calls, same adaptive wait, same exit codes. The one thing it does that the
-// journey verbs don't is serve a local folder itself; see
-// `start_folder_serve`.
-// ─────────────────────────────────────────────────────────────────────────────
+// `statecraft design-system import ...` — CLI front-end for brownfield design-system imports.
 
-/// What a wait loop is waiting *for*. The two goals differ only in whether
-/// `idle` counts as arrival: the agent parks there deliberately, holding a
-/// staged manifest for the user to review, so it's the finish line for `start`
-/// and a waypoint for `--publish`.
+/// Target state for a design-system import wait loop (`idle` stops for `Staged`,
+/// continues for `Published`).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) enum DsImportGoal {
     /// Agent has staged a config (or given up).
@@ -778,27 +754,15 @@ pub(crate) enum DsImportGoal {
     Published,
 }
 
-/// Make `root` readable by an import agent. `run_kind` is `"designSystem"` or
-/// `"journey"`; it only steers which `authorizeFolderServe` mutation is
-/// called, and the enforcement boundary inside `serve_folder_run` is the same
-/// for both.
+/// Expose `root` to an import agent (`run_kind` is `"designSystem"` or `"journey"`).
 ///
-/// Local mode: records the path on the run before returning, so the command
-/// can exit straight away and the worker on this machine still reads the
-/// folder. Returns `None`. Recording it on a background task instead let a
-/// command without `--wait` exit before the path was saved, and the run then
-/// waited for ever.
+/// - Local mode: records the path synchronously on the run before returning `None`
+///   so non-`--wait` commands can exit immediately without stranding the run.
+/// - Team server: serves the folder over the relay on a background task until exit.
 ///
-/// Team server: serves the folder over the relay on a background task and
-/// returns its handle. The serve ends when this process exits.
-///
-/// The tray guards the equivalent call with `is_authorized_import_root`,
-/// because there the request arrives over IPC from a cross-origin editor page
-/// that chose the path. Here the path came from this process's own argv — the
-/// user typed it — so the picker check has nothing to add. Everything that
-/// actually protects the folder (confinement, the secret deny-list, the
-/// `.gitignore` prune, the size cap) lives inside `serve_folder_run` and
-/// applies identically.
+/// Unlike the tray IPC path, no picker allowlist check is needed because `root` came
+/// from CLI argv; confinement, secret deny-list, `.gitignore`, and size caps are
+/// enforced inside `serve_folder_run`.
 pub(crate) async fn start_folder_serve(
     client: &BackendHttpClient,
     run_id: &str,

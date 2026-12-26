@@ -3,39 +3,17 @@ import { DesignSystemAdapter } from '../../types/designSystem';
 import { buildFrameSrcdoc, type BuildFrameSrcdocOptions } from './buildFrameSrcdoc';
 
 /**
- * Build the srcdoc for a React state frame under Proposal A (per-state realm
- * isolation). Reuses `buildFrameSrcdoc` for the shared head shell (fonts,
- * base reset, design-system stylesheets, tokens, global CSS, Tailwind), then
- * injects:
- *   1. an importmap mirroring `index.html` so the iframe loads its OWN React +
- *      CSS-in-JS peers (separate realm; bytes HTTP-cached across frames),
- *   2. a JSON config block carrying the serialisable `reactIframeLoad` data,
- *   3. a bootstrap module that loads the DS bundle, reconstructs scope +
- *      providers locally, and publishes `window.__sc.mount(code, { themeMode })`.
- *
- * Unlike the legacy path, where parent React reaches in via `createPortal`, the
- * user's JS — react-live's transpile and eval, plus the DS bundle's module code —
- * runs inside the iframe realm. `document` and `window` access (modal portals,
- * global CSS injection, scroll-locks) therefore targets the iframe, which is why
- * the styleCache, containment and style-mirror workarounds are gone.
- *
- * Mirrors `buildVueFrameSrcdoc.ts`. Two outward diagnostic channels feed the
- * `_status.md` Layer 2 stream (see `reactLiveRuntime.ts`):
- *   - `{ type: 'sc:react-error', message, severity }`: one-shot boot or mount
- *     failures. `severity: 'warning'` means the frame may still render fine.
- *   - `{ type: 'sc:react-render', error }`: the authoritative per-render status
- *     from inside `LiveProvider`. `error: null` means this render is clean,
- *     which clears a previously-flagged state.
+ * Build the srcdoc for an isolated React state frame (mirroring
+ * `buildVueFrameSrcdoc.ts`). Reuses `buildFrameSrcdoc` for the shared head
+ * shell, then injects a per-frame importmap (own React + CSS-in-JS peers),
+ * serialised `reactIframeLoad` config, and a bootstrap module publishing
+ * `window.__sc.mount(code, { themeMode })` and reporting `sc:react-error` /
+ * `sc:react-render` diagnostics.
  */
 
-// react-live ships sucrase; loading it in-iframe preserves the exact
-// transpile/eval semantics of the legacy LiveProvider path rather than
-// reimplementing them.
-//
-// The canvas serves its own build of react-live (`vite.canvas-runtime.config.ts`)
-// with `react` left as a bare import. The frame's importmap then decides which
-// React it runs on: the design system's own, when the bundle provides one, or
-// the host's copy under /vendor/.
+// Canvas serves its own `react-live` build (`vite.canvas-runtime.config.ts`)
+// with `react` left bare so the frame's importmap selects either the design
+// system's React or the host's copy under /vendor/.
 const REACT_LIVE_PATH = '/canvas-runtime/react-live.mjs';
 
 /** Which routers the frame wraps each state in. See `frameRouters`. */
@@ -60,14 +38,9 @@ export function frameRouters(ownPeers: Record<string, string>): FrameRouters {
     };
 }
 
-// `react-live` is an iframe-only runtime peer the host page doesn't ship. It
-// runs sucrase in-iframe; keeping it loaded the same way preserves the legacy
-// `<LiveProvider>` transpile/eval semantics that react-live's parent-realm
-// version had. It is passed as `alsoLocked` because it is this frame's own
-// transpiler: a design system must not repoint it.
-//
-// Absolute rather than origin-relative: a srcdoc frame resolves importmap URLs
-// against `about:srcdoc` in WebKit (issue #221).
+// `react-live` is an iframe-only peer passed as `alsoLocked` so a design system
+// cannot repoint the frame's transpiler. Absolute URL because WebKit resolves
+// srcdoc importmap entries against `about:srcdoc`.
 function frameOnlyPins(origin: string): Record<string, string> {
     return { 'react-live': `${origin}${REACT_LIVE_PATH}` };
 }
@@ -103,13 +76,9 @@ export function buildReactFrameSrcdoc(
     // Reuse the shared head shell + empty #frame-root body.
     const base = buildFrameSrcdoc(adapter, options);
 
-    // Inject the host origin so the in-srcdoc runtime can build a
-    // fully-qualified same-origin URL for the /api/ds-assets bundle. A srcdoc
-    // iframe's module-import base is `about:srcdoc` in WebKit (Safari /
-    // WKWebView — the desktop shell, issue #221), so an origin-relative
-    // "/api/..." import specifier fails with "does not resolve to a valid
-    // URL". An absolute same-origin URL resolves in every engine and still
-    // loads the bundle (+ its worker + chunks) through this origin's proxy.
+    // Inject host origin so the in-srcdoc runtime builds absolute same-origin
+    // URLs for `/api/ds-assets` bundles: WebKit (Safari / WKWebView) resolves
+    // origin-relative module specifiers against `about:srcdoc` and fails.
     const origin = window.location.origin;
     const ownPeers = Object.fromEntries(
         Object.entries(adapter.reactIframeLoad?.ownPeers ?? {}).map(([spec, url]) => [
@@ -355,17 +324,10 @@ function diagnose(message) {
                 + 'No component from the bundle can render until the bundle loads.',
         };
     }
-    // A frame is about:srcdoc, whose origin is the STRING "null", so a URL
-    // built against it throws (issue #299). opaqueOriginGuard repairs the two
-    // bases we own; a base assembled by string concatenation cannot be
-    // repaired, because location.origin is unforgeable. Mirrors the entry in
-    // adapters/runtimeErrorHints.ts — that one reaches the editor card and
-    // _status.md, this one is what a reader sees inside the frame. No
-    // backticks anywhere in here: this whole module is a template literal.
-    //
-    // Match the base-URL message only. Chromium's "Failed to construct 'URL'"
-    // prefixes every URL failure, so matching it blames the frame's origin for
-    // an ordinary bad string.
+    // about:srcdoc has origin "null", so a URL built against it throws.
+    // opaqueOriginGuard repairs the bases we own, but string concatenation like
+    // location.origin + path cannot be repaired. Match only "Invalid base URL"
+    // so ordinary bad URL strings are not misattributed. Mirrors runtimeErrorHints.ts.
     if (/Invalid base URL/i.test(String(message))) {
         return {
             name: null,
@@ -473,11 +435,9 @@ if (cfg.bundleJsUrl) {
         try {
             const parsed = new URL(cfg.bundleJsUrl, location.href);
             if (parsed.pathname.indexOf('/api/ds-assets/') === 0) {
-                // Absolute SAME-ORIGIN URL (not origin-relative): WebKit srcdoc
-                // frames resolve module specifiers against about:srcdoc, so
-                // "/api/..." fails. cfg.hostOrigin is this iframe's origin,
-                // which proxies /api/ds-assets to Backend — keeps worker+chunks
-                // same-origin while resolving in every engine (issue #221).
+                // Absolute same-origin URL so WebKit srcdoc frames resolve it
+                // instead of failing against about:srcdoc, keeping worker + chunks
+                // same-origin through this origin's /api/ds-assets proxy.
                 bundleUrl = (cfg.hostOrigin || parsed.origin) + parsed.pathname + parsed.search;
             }
         } catch (rewriteErr) {}

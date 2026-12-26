@@ -1,15 +1,8 @@
-// GitHub REST write helpers for the outbound families. The existing
-// prReview/githubApi.ts `ghFetch` is GET-only; this adds a method/body-capable
-// primitive plus the two write paths:
-//   - issue create / update            (issue #208 proposal)
-//   - blob → tree → commit → ref → PR  (issue #186 export)
-//
-// The commit is built entirely from an in-memory file set via the Git Data
-// API — never `git push` — so no code path can touch anything but the work
-// branch. Auth is a GitHub App installation token or the user's personal
-// access token; either way the write needs Issues: Write for proposals and
-// Contents + Pull requests: Write for exports. A write without it 403s and is
-// classified `forbidden_needs_write`, with a hint for that credential.
+// GitHub REST write helpers for outbound runs: issue create/update (proposal)
+// and blob → tree → commit → ref → PR (export). Commits are built in memory via
+// the Git Data API (never `git push`) so only the work branch is touched.
+// 401/403 write failures are classified as `forbidden_needs_write` with a
+// credential-specific hint.
 
 import { githubApiUrl } from '../../../../backend/lib/providerUrls.js';
 import { gitHostOptions } from '../../../../backend/lib/ssrfGuard.js';
@@ -135,7 +128,7 @@ const COMMITTER = {
   email: 'statecraft[bot]@users.noreply.github.com',
 };
 
-// -- Issues (proposal, #208) --------------------------------------------------
+// -- Issues (proposal) --------------------------------------------------------
 
 export interface IssueRef {
   number: number;
@@ -173,7 +166,7 @@ export async function updateIssue(args: {
   return { number: res.number, url: res.html_url };
 }
 
-// -- Pull request via the Git Data API (export, #186) -------------------------
+// -- Pull request via the Git Data API (export) -------------------------------
 
 export interface WriteEntry {
   path: string;
@@ -191,18 +184,11 @@ export interface PrRef {
   branch: string;
 }
 
-// Build one commit from this turn's staged file set and point `workBranch` at
-// it, then open a PR if one isn't already open for the branch.
-//
-// Refinement is incremental over the accumulated work branch (issue #211):
-// the commit is built on top of the work branch's *current* tree (its head is
-// the parent), not re-derived from the base branch. So files created on
-// earlier turns that this turn doesn't touch persist: `base_tree` carries
-// them forward, and this turn's entries (including `sha:null` deletes and
-// moves) overlay them. Only the very first commit, when the work branch
-// doesn't exist yet, bases off `baseBranch`. The ref update is then a plain
-// fast-forward (the new commit's parent is the current work-branch head), so
-// a diverged branch 422s instead of being force-clobbered.
+// Build one commit from staged files, update `workBranch`, and open or reuse a
+// PR. Refinements stack incrementally on `workBranch`'s current head so
+// untouched prior-turn files persist (only the first commit bases off
+// `baseBranch`), and ref updates use `force: false` so a diverged branch 422s
+// instead of being clobbered.
 export async function commitAndOpenPr(args: {
   owner: string;
   repo: string;

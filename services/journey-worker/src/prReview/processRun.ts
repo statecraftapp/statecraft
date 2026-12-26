@@ -1,20 +1,8 @@
-// PR-review run dispatcher. Mirrors `services/journey-worker/src/index.ts`'s
-// journey-import processRun but for PR-review runs:
-//
-//   1. Boot turn + claim phase already done by the caller (round-robin in
-//      index.ts).
-//   2. Resolve GitHub access token for the user behind the PR-review's API
-//      token; fetch PR metadata + diff via REST.
-//   3. Shallow-clone the repo at the PR's headSha.
-//   4. Run the dedicated survey agent (surveyAgent.ts), which proposes one or
-//      more affected journeys.
-//   5. Spawn one journey-import child per proposed journey via the
-//      service-token-gated `prReviewRuns.spawnJourneyImportChild` mutation.
-//      Each child carries `targetedJourney.name = "PR #N: <journey>"` so the
-//      resulting project is identifiable in the workspace list.
-//   6. Poll the children until they all reach a terminal state
-//      (idle/done/failed). Collect their projectIds into `previewLinks`.
-//   7. Mark the PR-review run done.
+// PR-review run dispatcher: fetches PR metadata/diff (or reads a local
+// checkout), shallow-clones at `headSha`, runs `surveyAgent` to identify
+// affected journeys, optionally triggers an ephemeral DS build, spawns one
+// journey-import child per journey, and polls until all children finish to
+// collect `previewLinks`.
 
 import { githubAppConfigured, noGithubCredentialMessage } from '../githubRemedy.js';
 import { promises as fs } from 'node:fs';
@@ -221,10 +209,7 @@ export async function processPrReviewRun(args: {
     }
 
     // -- Resolve where this change lives -----------------------------------------
-    // Issue #207 Phase 3. `provider` absent means github, so every existing run
-    // takes the identical path. The credential above already resolved against
-    // the same coordinates, so a mismatch here would indicate a bug rather than
-    // a configuration problem.
+    // Absent `provider` defaults to GitHub.
     const provider = run.provider ?? 'github';
     const host = provider === 'gitlab' ? (run.host ?? 'gitlab.com') : githubHost();
     const parsedPath = provider === 'gitlab' ? parseRepoPath(run.repo) : parseOwnerRepo(run.repo);
@@ -492,22 +477,9 @@ export async function processPrReviewRun(args: {
     }
 
     // -- DS-build phase (conditional) ------------------------------------------
-    // PR-review v2 uses a runner-side build path. If the GitHub Action runner
-    // did the build itself (via `mintEphemeralPublishToken` + `statecraft
-    // publish` before the action's create-run POST), `_createFromHttp`
-    // pre-populated `dsRowOverrideId` and the worker-side build is skipped
-    // entirely. The runner uses the customer's exact CI environment (their
-    // pnpm version, their lockfile, their `.npmrc`), which avoids the
-    // runtime-mismatch class of bug that broke calendly under our Fly
-    // worker's corepack pnpm-10.
-    //
-    // For v1 callers (no `buildMode` field) and explicit `'worker'`, fall
-    // through to the legacy build branch: dsDiffCheck → spawnDsBuildChild →
-    // poll. The legacy branch stays in place during the 90-day v1
-    // deprecation window so older `pr-review-action@v1` clients keep
-    // working; once telemetry shows no `buildMode !== 'runner'` rows for 30
-    // days, a follow-up PR deletes everything in the `else` branch below and
-    // the `dsDiffCheck` import + file.
+    // In `'runner'` mode the CI runner already built and published the ephemeral
+    // DS row (`dsRowOverrideId`), so skip the worker-side build. Otherwise fall
+    // through to the legacy worker-side `detectDsSourceChange` → publish child path.
     let designSystemIdForChildren: Id<'designSystems'> | undefined;
     if (run.buildMode === 'runner') {
       designSystemIdForChildren = run.dsRowOverrideId ?? undefined;
@@ -516,19 +488,8 @@ export async function processPrReviewRun(args: {
         dsRowOverrideId: designSystemIdForChildren,
       });
     } else {
-    // If the PR touched design-system source, the DS bundle has to be
-    // rebuilt from the PR's checkout into an ephemeral row before the render
-    // children spawn. Otherwise the agent's component palette and the bundle
-    // both come from the last-published, stale workspace DS and the new
-    // components in the PR are invisible. See `dsDiffCheck.ts`.
-    // A review of a local checkout builds that folder in place, so the
-    // change does not have to be on the host.
-    //
-    // The build child runs the existing `processPublishRun` path against the
-    // PR's headSha. On done, it patches the parent's `dsRowOverrideId` so
-    // this poll loop picks it up. On failure, the whole PR-review fails,
-    // since there is no point spawning render children that can't see the
-    // new components.
+    // Rebuild the DS into an ephemeral row when the PR modified DS source so
+    // render children see new/changed components. A build failure fails the run.
     const dsDiff = await detectDsSourceChange({
       repoRoot,
       parsedDiff,

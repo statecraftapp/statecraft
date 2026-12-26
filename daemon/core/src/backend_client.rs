@@ -100,32 +100,17 @@ fn app_error_message(data: &Value) -> Option<String> {
     })
 }
 
-/// How close to JWT expiry we'll proactively refresh.
-///
-/// Sized for the CLI rather than the daemon. A `statecraft` invocation lives
-/// for a second or two, so with the old 120s value against a 24h JWT
-/// (`backend/auth.ts`) a given run landed inside the refresh window about 0.1%
-/// of the time, and the CLI almost always arrived after true expiry and
-/// recovered via a 401 instead. An hour costs at most one extra refresh per day
-/// and makes the proactive path fire.
-///
-/// `botocore` uses a fuller two-tier advisory/mandatory version of this. One
-/// tier is enough while a single lease serializes refreshes.
+/// How close to JWT expiry we proactively refresh (sized for short-lived CLI
+/// runs against a 24h JWT).
 const PROACTIVE_REFRESH_BUFFER: Duration = Duration::from_secs(60 * 60);
 
-/// Sent as `calledBy` on the refresh exchange. `auth:signIn` logs it at INFO,
-/// so a deployment's logs show which binary refreshed a session.
+/// Sent as `calledBy` on the refresh exchange so server logs identify the caller.
 const REFRESH_CALLER: &str = concat!("statecraft-rust/", env!("CARGO_PKG_VERSION"));
 
-/// The session is gone server-side: `auth:signIn` returned `{ tokens: null }`,
-/// which `server/auth` only does after deleting the session row and every
-/// refresh token under it. Terminal by construction: retrying cannot help, and
-/// this is the only outcome allowed to reach `auth::mark_expired()`.
-///
-/// A transport 401, a 5xx or a dropped connection are all recoverable and must
-/// never be confused with this. They were, until #248: the old code keyed
-/// terminality off the string `"HTTP 401 calling auth:signIn"`, which after the
-/// bearer fix above is no longer even reachable for a real expiry.
+/// The session is gone server-side: `auth:signIn` returned `{ tokens: null }`
+/// after deleting the session row and its refresh tokens. Terminal by
+/// construction: retrying cannot help, and this is the only outcome allowed to
+/// reach `auth::mark_expired()` (transport 401/5xx/disconnects are recoverable).
 #[derive(Debug, Clone, Copy)]
 pub struct SessionGone;
 
@@ -137,26 +122,17 @@ impl std::fmt::Display for SessionGone {
 
 impl std::error::Error for SessionGone {}
 
-/// True when `err` carries a [`SessionGone`] anywhere in its cause chain.
-///
-/// Walks the chain rather than inspecting the outermost error because
-/// `refresh_tokens`' callers wrap it (`.context("token refresh failed")`), and
-/// a downcast of the wrapper alone would silently answer `false`.
+/// True when `err` carries a [`SessionGone`] anywhere in its cause chain
+/// (callers wrap errors with `.context(...)`, so downcasting the outer error
+/// alone is insufficient).
 pub fn is_session_gone(err: &anyhow::Error) -> bool {
     err.chain().any(|cause| cause.is::<SessionGone>())
 }
 
-/// Process-wide refresh serialization. Each `BackendHttpClient` carries its
-/// own in-memory token state, but they all share the same on-disk
-/// `auth.json`. Without this lock, two clients hitting expired JWTs at the
-/// same time can both call `auth:signIn` with the same refresh token. The
-/// loser sends a now-rotated token (Backend Auth's 10s reuse window helps,
-/// but doesn't cover all races) and gets 401, surfacing as "session
-/// expired" to the user even though the session is fine.
-///
-/// This covers one binary only. The cross-process half, where the tray daemon
-/// and a `statecraft` CLI invocation share one `auth.json`, is
-/// [`crate::auth_lock`], taken inside this one. See issue #248.
+/// Process-wide refresh serialization so concurrent `BackendHttpClient`
+/// instances don't race on the same refresh token in `auth.json`. Cross-process
+/// serialization (tray daemon vs CLI) is handled by [`crate::auth_lock`], taken
+/// inside this lock.
 static REFRESH_LOCK: LazyLock<tokio::sync::Mutex<()>> =
     LazyLock::new(|| tokio::sync::Mutex::new(()));
 
@@ -164,10 +140,9 @@ static REFRESH_LOCK: LazyLock<tokio::sync::Mutex<()>> =
 /// tokens (e.g. rewrite auth.json).
 pub type PersistTokensFn = Arc<dyn Fn(&Tokens) + Send + Sync>;
 
-/// Called inside the refresh path so the client can pick up tokens that
-/// another in-process client (or a previous run) has written to disk. This
-/// avoids a redundant network refresh and, crucially, avoids POSTing a
-/// rotated refresh token after a sibling has already swapped it.
+/// Called during token refresh to pick up tokens another in-process client
+/// already wrote to disk, avoiding redundant refreshes and preventing reuse of
+/// a rotated refresh token.
 pub type LoadTokensFn = Arc<dyn Fn() -> Option<Tokens> + Send + Sync>;
 
 #[derive(Clone)]
@@ -329,24 +304,11 @@ impl BackendHttpClient {
         self.post_call(endpoint, path, args, bearer).await
     }
 
-    /// A call that deliberately carries no `Authorization` header.
+    /// Deliberately omits the `Authorization` header (used only by token refresh).
     ///
-    /// The refresh exchange is the only caller, and it has to be. Backend
-    /// authenticates the request before dispatching to the function
-    /// (`public_action_post` does `authenticate(..).await?` ahead of
-    /// `execute_public_action`), so an expired-but-validly-signed JWT 401s the
-    /// whole request and `auth:signIn` never runs. Attaching the very token
-    /// we're trying to replace makes the refresh impossible at exactly the
-    /// moment it's needed. That is the second half of issue #248, and why a
-    /// CLI left alone for a day could never recover on its own.
-    ///
-    /// This mirrors `server/auth`'s own client, which routes the refresh
-    /// through `unauthenticatedCall`, a brand-new `BackendHttpClient` with auth
-    /// never set (`dist/react/index.js:48`), while interactive sign-in/out use
-    /// the authenticated path. Sending no bearer is a first-class case
-    /// server-side (`Identity::Unknown(None)`) rather than an error. It is also
-    /// what RFC 6749 §3.2 describes: the access token is the token endpoint's
-    /// output, never an input to it.
+    /// Backend authenticates requests before dispatching to `auth:signIn`, so
+    /// attaching an expired JWT causes a 401 before the refresh action runs.
+    /// Sending no bearer is a first-class unauthenticated call server-side.
     async fn call_once_unauthenticated(
         &self,
         endpoint: &str,
@@ -397,13 +359,8 @@ impl BackendHttpClient {
                 .cloned()
                 .ok_or_else(|| anyhow!("missing 'value' in success response")),
             Some("error") => {
-                // A `BackendError` carries its payload in `errorData` rather than
-                // `errorMessage`, which Backend redacts to a bare "Server Error" on
-                // production deployments. The payload is the only place the real
-                // cause survives the wire, and reading `errorMessage` alone turns
-                // every actionable failure (not a member, wrong role, no
-                // GitHub install) into "Server Error". Decode it, exactly as the web
-                // client does (src/utils/errorMessages.ts).
+                // `BackendError` puts its structured payload in `errorData`;
+                // `errorMessage` is redacted to "Server Error" in production.
                 if let Some(msg) = resp.get("errorData").and_then(app_error_message) {
                     bail!("{msg}");
                 }
@@ -445,36 +402,23 @@ impl BackendHttpClient {
             .is_some_and(|s| !s.is_empty())
     }
 
-    /// Exchange the stored refresh token for a fresh JWT. Updates `self.token`
-    /// and invokes the persist callback (if set) so the caller can write the
-    /// new tokens to disk.
+    /// Exchange the stored refresh token for a fresh JWT, updating in-memory
+    /// state and invoking the persist callback if set.
     ///
-    /// Serialized process-wide via [`REFRESH_LOCK`] and across processes via
-    /// [`crate::auth_lock`] (issue #248). The order is: in-process mutex,
-    /// cross-process lease, re-read disk, POST, persist, drop lease. The sibling
-    /// check must happen under the lease; reading it outside is TOCTOU, and
-    /// losing that race spends a refresh token that has already been rotated.
+    /// Ordering: acquire [`REFRESH_LOCK`], acquire cross-process
+    /// [`crate::auth_lock`] lease, re-read disk (under the lease to avoid TOCTOU
+    /// on a sibling-rotated token), POST without a bearer
+    /// ([`Self::call_once_unauthenticated`]), persist, drop lease.
     ///
-    /// The disk re-read, via the load callback if set, lets a client that
-    /// waited on the lock skip the network: the winner has already written the
-    /// new pair by the time it releases.
-    ///
-    /// The POST carries no bearer (see [`Self::call_once_unauthenticated`]),
-    /// so it still works once the JWT has expired.
-    ///
-    /// The failure modes differ. [`SessionGone`] means the server destroyed the
-    /// session and nothing can revive it; everything else is transient and the
-    /// next invocation should try again. Callers must branch with
-    /// [`is_session_gone`], never on message text.
+    /// Returns [`SessionGone`] only when the server deleted the session
+    /// (`{ tokens: null }`); all other errors are transient. Callers must branch
+    /// with [`is_session_gone`], never on error message text.
     pub async fn refresh_tokens(&self) -> Result<Tokens> {
         let _guard = REFRESH_LOCK.lock().await;
 
-        // Cross-process lease over `auth.json`, held for the whole read → POST
-        // → write cycle. Gated on the persist callback, since that callback means
-        // this client writes the shared credential file: `for_ci` clients and
-        // bare test clients neither read nor write it and must not queue behind
-        // a running tray. `spawn_blocking` because a contended `flock` waits out
-        // the winner's network round-trip, which must not park a runtime worker.
+        // Cross-process lease over `auth.json` (gated on persist callback so
+        // `for_ci` / test clients don't contend with a running tray). Uses
+        // `spawn_blocking` so a contended `flock` doesn't park a Tokio worker.
         let _lease = if self.on_tokens_updated.is_some() {
             let store = crate::auth::current_store();
             tokio::task::spawn_blocking(move || crate::auth_lock::acquire(store))
@@ -485,12 +429,7 @@ impl BackendHttpClient {
             None
         };
 
-        // Sibling-refresh check: if disk has a refresh token we don't have
-        // in memory, adopt it. Two cases this catches:
-        //   1. We waited on the lock while a sibling refreshed, so our cached
-        //      refresh token is now rotated and would 401 if we POSTed it.
-        //   2. The proactive-refresh path fired in two clients at once;
-        //      one wins, the other should fall through to the new token.
+        // Sibling-refresh check: adopt rotated tokens written while we waited.
         if let Some(disk) = self.adopt_disk_tokens() {
             tracing::info!("[backend] adopting refreshed tokens from disk (sibling refreshed)");
             return Ok(disk);
@@ -503,29 +442,15 @@ impl BackendHttpClient {
             .call_once_unauthenticated(
                 "api/action",
                 "auth:signIn",
-                // `calledBy` is logged at INFO by `auth:signIn` itself, so the
-                // deployment's logs name which binary refreshed. Debugging #248
-                // was materially harder without it.
                 &json!({ "refreshToken": rt, "calledBy": REFRESH_CALLER }),
             )
             .await
         {
             Ok(v) => v,
             Err(err) => {
-                // A lost race must not be terminal. Re-read disk: if it now
-                // holds a different refresh token from the one the server just
-                // rejected, a sibling won and its pair is valid, so adopt it
-                // and succeed.
-                //
-                // This arm is only reachable for transport failures (5xx,
-                // connection reset). The request no longer carries a bearer, so
-                // it cannot 401 on our own expiry, and a dead session comes
-                // back as a 200 handled below. Only `SessionGone` reaches
-                // `mark_expired()` now.
-                //
-                // Redundant with the lease above once every process on the
-                // machine has it, and still needed until then, because the tray
-                // and the CLI are installed and updated separately.
+                // If a sibling rotated the token while our POST was in flight
+                // (e.g. an older binary without the cross-process lease), adopt
+                // the winner's tokens from disk instead of failing.
                 if let Some(disk) = self.adopt_disk_tokens() {
                     tracing::info!(
                         "[backend] refresh lost a race (sibling rotated the token first); \
@@ -537,13 +462,7 @@ impl BackendHttpClient {
             }
         };
         let result: SignInResult = serde_json::from_value(v)?;
-        // `auth:signIn` answers a dead session with HTTP 200 and
-        // `{ tokens: null }`, never a 401. By then the server has deleted the
-        // session row and every refresh token under it, so this is the one
-        // terminal outcome and a retry cannot succeed. Typed rather than a
-        // message, because three call sites branch on it and string-matching an
-        // error that gets `.context()`-wrapped is how the first version got it
-        // backwards.
+        // `auth:signIn` answers a dead session with HTTP 200 and `{ tokens: null }`.
         let tokens = result.tokens.ok_or_else(|| anyhow!(SessionGone))?;
         *lock_recover(&self.token) = Some(tokens.token.clone());
         if let Some(new_rt) = &tokens.refresh_token {
@@ -1052,17 +971,9 @@ impl BackendHttpClient {
     }
 
     pub async fn get_yjs_bytes(&self, ids: &[String]) -> Result<Vec<UpdateBytesRow>> {
-        // Backend caps a single function execution at 16 MB of reads, and each
-        // `yjsUpdates` row's `bytes` is up to ~1 MB. Fetching a heavily-edited
-        // project's whole history in one `getBytes` call (the cold-start case)
-        // trips "Too many bytes read in a single function execution" and kills
-        // the sync engine for that project, so it never attends and the editor
-        // shows "Local sync disabled" for it (hit on the marketing-pages dogfood
-        // while verifying #190). Fan the id list out across chunks of 8
-        // (~8 MB/call), mirroring the editor's `YJS_BYTES_CHUNK_SIZE`
-        // (`src/collab/chunk.ts`). If the server's own byte-budget guardrail
-        // omits ids from a chunk, they stay unapplied and are re-requested on
-        // the next poll, so a short chunk self-heals.
+        // Fetch bytes in chunks of 8 (mirroring `src/collab/chunk.ts`) so each
+        // response stays bounded. Any IDs omitted by the server's byte-budget
+        // guardrail remain unapplied and are re-requested on the next poll.
         const YJS_BYTES_CHUNK_SIZE: usize = 8;
         let mut rows = Vec::with_capacity(ids.len());
         for slice in ids.chunks(YJS_BYTES_CHUNK_SIZE) {
@@ -1618,21 +1529,10 @@ impl BackendHttpClient {
         Ok(run_id.to_string())
     }
 
-    /// Folder import (issue #223): authorize this signed-in user's daemon to
-    /// serve files for a `kind:'folder'` run. Mints a fresh rendezvous secret
-    /// (Backend stores only its hash) and returns it plus the relay endpoint;
-    /// the daemon presents the secret to the relay to prove it owns the serve
-    /// side of this run. User-JWT gated + run-ownership checked server-side.
-    ///
-    /// `run_kind` selects the run table. Every one of these exposes an
-    /// identical `authorizeFolderServe` mutation returning the same grant
-    /// shape, so only the name differs.
-    ///
-    /// An unknown kind is an error rather than a fallback. This was `if kind ==
-    /// "designSystem" { … } else { journey }`, which worked with two kinds and
-    /// broke with four: a typo, or a new kind added on the TS side, would
-    /// silently authorize against the journey table, fail the ownership check
-    /// with a confusing message, and look like a relay bug.
+    /// Authorize this signed-in user's daemon to serve files for a
+    /// `kind:'folder'` run. Mints a fresh rendezvous secret (Backend stores
+    /// only its hash) and returns it plus the relay endpoint. `run_kind`
+    /// selects the run table; unknown kinds error rather than falling back.
     pub async fn authorize_folder_serve(
         &self,
         run_id: &str,
@@ -1699,23 +1599,19 @@ fn folder_serve_mutation(run_kind: &str) -> Result<&'static str> {
     Ok(match run_kind {
         "journey" => "journeyImports:authorizeFolderServe",
         "designSystem" => "designSystemImports:authorizeFolderServe",
-        // Issue #244, component editing on folder-imported design systems.
         "componentImport" => "componentImports:authorizeFolderServe",
-        // The only apply-mode grant (issue #244). Mints a write-capable
-        // rendezvous, and lives on componentEdits rather than any
-        // authorizeFolderServe so reuse can't turn a read socket into one.
+        // Write-capable apply-mode rendezvous; lives on `componentEdits` so
+        // read-only `authorizeFolderServe` grants cannot escalate to writes.
         "componentApply" => "componentEdits:authorizeFolderApply",
         "designSystemPreview" => "designSystemPreviewRuns:authorizeFolderServe",
         other => anyhow::bail!("unknown folder run kind: {other}"),
     })
 }
 
-/// Build a `repoSource` object for the journey/proposal create mutations.
-///
-/// Issue #207: `host: None` is the GitHub App arm and keeps the exact shape it
-/// always had (`{kind:'github', repo}`), so no stored row or server branch
-/// changes. `host: Some(..)` is the credential-holding arm, which carries
-/// `repoPath` instead of `repo` because a GitLab path may contain slashes.
+/// Build a `repoSource` object for journey/proposal create mutations.
+/// `host: None` uses the GitHub App shape (`{kind:'github', repo}`);
+/// `host: Some(..)` uses `{kind:'git', host, repoPath}` (since GitLab paths
+/// may contain nested slashes).
 fn build_repo_source(
     repo_path: &str,
     host: Option<&str>,
@@ -1750,9 +1646,7 @@ fn build_agent_repo_source(source: &AgentImportSource<'_>) -> serde_json::Map<St
             git_ref,
         } => build_repo_source(repo_path, *host, *git_ref),
         AgentImportSource::Folder { label } => {
-            // The path never crosses the wire — only a display label. The
-            // server rejects a folder run that carries a `path`
-            // (`folder-path-forbidden`).
+            // Only the display label crosses the wire; server rejects `path`.
             let mut m = serde_json::Map::new();
             m.insert("kind".into(), json!("folder"));
             m.insert("label".into(), json!(label));
@@ -1763,19 +1657,9 @@ fn build_agent_repo_source(source: &AgentImportSource<'_>) -> serde_json::Map<St
 
 /// Build the `(targetRepo, gitSource)` pair for `exportRuns:create`.
 ///
-/// A sibling of `build_repo_source` rather than a reuse of it, because the two
-/// mutations genuinely differ in shape: `proposalRuns:create` takes a
-/// `repoSource` union, while `exportRuns:create` takes a flat `targetRepo`
-/// string plus an optional `gitSource`. They sit together so the mapping is one
-/// thing to read, the same reason the editor keeps its two copies adjacent in
-/// `src/components/handoff/useHandoffRun.ts`.
-///
-/// Issue #207: `host: None` sends exactly what it always sent, so the GitHub
-/// payload is unchanged. With a host, `targetRepo` becomes a display string
-/// (`host/repoPath`, what run pages and the Activity feed render, matching
-/// `repoDisplay` editor-side) and `gitSource` carries the real coordinates.
-/// No `connectionId`: the server resolves the credential from host + path
-/// (`findGitConnection`), same as the proposal arm relies on.
+/// `host: None` keeps the bare GitHub `owner/name` with no `gitSource`.
+/// `host: Some(h)` formats `targetRepo` as `host/repoPath` for display and
+/// passes coordinates in `gitSource` (server resolves credentials by host + path).
 fn build_export_target(repo_path: &str, host: Option<&str>) -> (String, Option<Value>) {
     match host {
         Some(h) => (
@@ -1832,15 +1716,9 @@ fn build_export_args(
     args
 }
 
-/// Build the `destination` object for `proposalRuns:create`.
-///
-/// The server's `DESTINATION_VALIDATOR` (`backend/proposalRuns.ts`) is a
-/// discriminated union: `github-issue` and `markdown` are bare `{ kind }`, but
-/// `linear` requires a `teamId` and `notion` a `parentId`. A bare
-/// `{ kind: "linear" }`, which is what shipped before this helper, is rejected
-/// at create with an `ArgumentValidationError`, so the id-carrying kinds fold
-/// their coordinate in here. `team` and `parent` are assumed present for the
-/// kind that needs them; `cmd_propose` bails first if they are not.
+/// Build the `destination` object for `proposalRuns:create` (`github-issue` and
+/// `markdown` are bare `{ kind }`; `linear` carries `teamId`, `notion` carries
+/// `parentId`). Callers validate required IDs before calling.
 fn build_destination(destination: &str, team: Option<&str>, parent: Option<&str>) -> Value {
     match destination {
         "linear" => json!({ "kind": "linear", "teamId": team.unwrap_or_default() }),
@@ -1850,10 +1728,9 @@ fn build_destination(destination: &str, team: Option<&str>, parent: Option<&str>
 }
 
 impl BackendHttpClient {
-    /// Seed a proposal run (issue #208, publish a plan as a GitHub issue).
-    /// With `state_id` the plan covers that state, otherwise the whole
-    /// project. `coding_agent` names the user's coding agent when it does the
-    /// model work in place of an Anthropic key. Returns the new run id.
+    /// Seed a proposal run (publish a plan as an issue/doc). With `state_id`
+    /// the plan covers that state, otherwise the whole project. `coding_agent`
+    /// names the user's coding agent when used in place of an Anthropic key.
     #[allow(clippy::too_many_arguments)]
     pub async fn proposal_create(
         &self,
@@ -1911,14 +1788,11 @@ impl BackendHttpClient {
             .map(Some)
     }
 
-    /// Seed an export run (issue #186, open a change request of production
-    /// code: a pull request on GitHub, a merge request on GitLab).
-    /// `unit` is "single" (1 state, 1 component file, needs exactly 1 state
-    /// ID) or "feature" (1 route). With `state_ids`, "feature" uses only those
-    /// states, as the editor does; without, it uses every state.
-    /// `repo_host` set → the `gitSource` arm (issue #207). `coding_agent`
-    /// names the user's coding agent when it does the model work in place of
-    /// an Anthropic key.
+    /// Seed an export run (open a PR/MR of production code). `unit` is
+    /// `"single"` (1 state, 1 component file) or `"feature"` (1 route; uses
+    /// `state_ids` if non-empty, else every state). `repo_host` selects the
+    /// `gitSource` arm; `coding_agent` names a local coding agent when used in
+    /// place of an Anthropic key.
     #[allow(clippy::too_many_arguments)]
     pub async fn export_create(
         &self,
@@ -2018,25 +1892,11 @@ impl BackendHttpClient {
         Ok(())
     }
 
-    // -------------------------------------------------------------------------
-    // Design-system import (issue #247), CLI front-end to the same cloud
-    // worker, hitting the same user-auth-gated mutations the editor's
-    // `ImportFromRepoForm` calls. No service token: these are the user's own
-    // runs. The folder arm (issue #223) additionally needs
-    // `authorize_folder_serve` above, which already knows the "designSystem"
-    // run kind.
-    // -------------------------------------------------------------------------
+    // -- Design-system import -------------------------------------------------
 
-    /// Start a brownfield design-system import run.
-    ///
-    /// `source` is one of three arms, mirroring `designSystemImports:create`:
-    /// a GitHub `owner/name` (`host: None`), a path on some other host
-    /// (`host: Some(..)`, credential-gated server-side), or a local folder.
-    ///
-    /// The folder arm sends **only a display label** — never the path. The
-    /// server's validator has no `path` field at all, so this isn't merely a
-    /// convention we're keeping: a bug here is rejected by Backend rather than
-    /// silently leaking a filesystem path off the user's machine.
+    /// Start a brownfield design-system import run. `source` is a GitHub repo,
+    /// a repo on another host, or a local folder (which sends only a display
+    /// label; the server rejects any `path` field).
     pub async fn ds_import_create(
         &self,
         workspace_id: &str,
@@ -2110,19 +1970,14 @@ impl BackendHttpClient {
         Ok(())
     }
 
-    /// YAML-only design system creation (tokens-only imports, or any case
-    /// where there's no bundle to adopt). For bundle-backed imports use
-    /// [`create_design_system_with_bundle`].
+    /// YAML-only design system creation (for bundle-backed imports use
+    /// [`create_design_system_with_bundle`]).
     ///
-    /// `framework` defaults to `"react"` server-side when omitted. Pass
-    /// `Some("vue")` for `init-live --framework vue`; the column drives
-    /// the project-creation framework filter on the editor side.
-    ///
-    /// `slug` pins the row's slug. Pass `Some(&args.slug)` from `init-live` so
-    /// the Backend row matches the slug the daemon already honored locally
-    /// (sidecar + registry + sync-folder filename); omitting it lets the server
-    /// derive the slug from `name`, which silently diverges when `--slug` and
-    /// `--name` disagree (#183 Bug A). The server re-slugifies as a guard.
+    /// `framework` defaults to `"react"` server-side. `slug` pins the row's
+    /// slug so it matches the local sidecar/registry even when `--slug` and
+    /// `--name` differ. `folder_label` records `{ kind: 'folder', label }`
+    /// (display name only, never the path) so component editing recognises
+    /// folder-backed live design systems.
     pub async fn create_design_system(
         &self,
         workspace_id: &str,
@@ -2130,11 +1985,6 @@ impl BackendHttpClient {
         yaml: &str,
         framework: Option<&str>,
         slug: Option<&str>,
-        // Display label for a local repo backing a `kind: live` design system
-        // (issue #244). Sends `{ kind: 'folder', label }`, a display name
-        // rather than the path. Without it the server has no `repoSource` and
-        // component editing refuses the design system, even though we know
-        // where it is.
         folder_label: Option<&str>,
     ) -> Result<DesignSystemCreated> {
         let mut payload = json!({
@@ -2346,16 +2196,10 @@ impl BackendHttpClient {
         Ok(())
     }
 
-    /// Continuous-publish path for `kind: live` design systems. Calls the
-    /// `designSystems:publishLiveBundle` mutation which (a) rotates the
-    /// bundle storage ids patch-before-delete, (b) writes `publishedBundle`
-    /// metadata (jsHash + cssHash + publishedAt + publishedBy), and (c)
-    /// rejects the call if the row's YAML isn't `kind: live`.
-    ///
-    /// `js_hash` and `css_hash` are SHA-256 of the bundle bytes — used by
-    /// the daemon's no-op-rebuild check (skip upload when the new hash
-    /// matches the row's `publishedBundle.jsHash`) and surfaced in
-    /// `_status.md` so engineers can see "last published 2 minutes ago".
+    /// Continuous-publish path for `kind: live` design systems. Rotates bundle
+    /// storage ids patch-before-delete, writes `publishedBundle` metadata, and
+    /// rejects rows whose YAML isn't `kind: live`. `js_hash`/`css_hash` are
+    /// SHA-256 digests used for no-op-rebuild checks and `_status.md`.
     pub async fn publish_live_bundle(
         &self,
         design_system_id: &str,
@@ -2364,28 +2208,18 @@ impl BackendHttpClient {
         js_hash: &str,
         css_hash: Option<&str>,
         bundle_exports: &[String],
-        // The exports that come from an installed npm package. Always sent,
-        // so a build with none clears the previous build's list.
+        // Exports from installed npm packages; always sent so an empty list
+        // clears the previous build's record.
         package_exports: &[crate::importer::bundler::PackageExport],
-        // Stripped manifest YAML (`strip_ci_only_blocks`) to mirror onto the
-        // row so `scope:`/`components:` edits reach the palette and the row
-        // flips to `manifestSource: 'desktop'` (issue #49 follow-up). `None`
-        // leaves the row's YAML untouched (pre-mirror behaviour).
+        // Stripped manifest YAML (`strip_ci_only_blocks`) mirrored onto the row
+        // (flips `manifestSource: 'desktop'`). `None` leaves row YAML untouched.
         row_yaml: Option<&str>,
-        // Full unstripped `statecraft.yaml` for the in-app YAML view (the
-        // copy-friendly source-of-truth view). Optional for symmetry with
-        // `row_yaml`; both are typically sent together.
+        // Full unstripped `statecraft.yaml` for the in-app YAML view.
         manifest_yaml: Option<&str>,
-        // Whether the manifest declares a frame wrapper (path or inline
-        // source). Stamped onto the row so row-only consumers (journey
-        // import) know the canvas already supplies global theme context.
+        // Whether the manifest declares a frame wrapper (path or inline).
         has_frame: bool,
-        // Multi-asset (code-split / Web Worker) manifest. `None` for the
-        // single-file path (the row keeps reading `bundleStorageId`). When
-        // `Some`, the server records the per-asset storage ids + the entry
-        // path + a content hash so the `/api/ds-assets/` route can serve the
-        // whole tree under one base. `bundle_storage_id` above is still set to
-        // the entry's storage id so legacy readers keep working.
+        // Multi-asset (code-split / Web Worker) manifest; `None` for single-file
+        // bundles (`bundle_storage_id` still carries the entry for legacy readers).
         bundle_assets: Option<&[BundleAssetUpload]>,
         bundle_entry_path: Option<&str>,
         bundle_content_hash: Option<&str>,
@@ -2394,9 +2228,7 @@ impl BackendHttpClient {
             "designSystemId": design_system_id,
             "bundleStorageId": bundle_storage_id,
             "jsHash": js_hash,
-            // Always sent (even when empty) so the server stamps the
-            // current build's exports rather than carrying over a stale
-            // `bundleExports` from a previous build.
+            // Always sent (even when empty) so stale `bundleExports` are cleared.
             "bundleExports": bundle_exports,
             "packageExports": package_exports,
             "hasFrame": has_frame,
@@ -2427,26 +2259,18 @@ impl BackendHttpClient {
     }
 
     /// Mirror the stripped manifest YAML onto a `kind: live` row without
-    /// rotating the bundle — the no-op-rebuild counterpart to
-    /// [`Self::publish_live_bundle`]. Stamps `manifestSource: 'desktop'`
-    /// server-side; idempotent when the row already matches (issue #49
-    /// follow-up). `bundle_exports` is sent so the row's scope-vs-export
-    /// diff reflects the current build.
+    /// rotating the bundle (the no-op-rebuild counterpart to
+    /// [`Self::publish_live_bundle`]). Stamps `manifestSource: 'desktop'`
+    /// server-side; idempotent when the row already matches.
     pub async fn push_live_manifest(
         &self,
         design_system_id: &str,
         row_yaml: &str,
-        // Full unstripped `statecraft.yaml` mirrored alongside `row_yaml`
-        // so the in-app YAML view sees the source-of-truth manifest. `None`
-        // skips the field, preserving any value the row already carries.
         manifest_yaml: Option<&str>,
         bundle_exports: &[String],
         has_frame: bool,
-        // Repo-relative path to the manifest (issue #164, decision 8). The
-        // preview build spawns `statecraft publish` inside a clone and has to
-        // be told where to find it, since `statecraft.yaml` at the root is a
-        // convention rather than a guarantee. `None` leaves whatever the row
-        // holds and never clears it.
+        // Repo-relative path to the manifest (used by preview builds inside a
+        // clone). `None` preserves whatever the row already holds.
         manifest_path: Option<&str>,
     ) -> Result<()> {
         let mut args = json!({
@@ -2897,17 +2721,10 @@ impl BackendHttpClient {
         serde_json::from_value(v).context("parsing trash:restore")
     }
 
-    /// Record where a design system's source lives (issue #164/#244).
-    ///
-    /// `source` is the mutation's own union — `{kind:'github', repo, ref?}`,
-    /// `{kind:'git', host, repoPath, ref?}` (issue #207) or
-    /// `{kind:'folder', label}` — passed through verbatim so the CLI can't
-    /// disagree with the editor about the shape. Both remote arms assert access
-    /// server-side (a GitHub App installation, or a stored credential for the
-    /// host) and fail if there isn't any.
-    ///
-    /// This records a LOCATION; it does not re-read the catalogue. A row whose
-    /// components no longer match its repo is fixed by re-importing, not here.
+    /// Record where a design system's source lives (`{kind:'github', repo, ref?}`,
+    /// `{kind:'git', host, repoPath, ref?}`, or `{kind:'folder', label}`).
+    /// Remote arms assert access server-side; this records location only and
+    /// does not re-read the catalogue.
     pub async fn connect_repo_source(
         &self,
         workspace_id: &str,
@@ -2967,7 +2784,7 @@ impl BackendHttpClient {
         Ok(())
     }
 
-    // -- Component editing (issue #164) ---------------------------------------
+    // -- Component editing ----------------------------------------------------
 
     /// Every component of a design system with a pending edit. The catalog
     /// itself comes from the DS YAML, so this is an overlay on it: a component
@@ -2985,10 +2802,9 @@ impl BackendHttpClient {
         serde_json::from_value(v).context("parsing componentEdits:listForDesignSystem")
     }
 
-    /// Mint a component project with no agent run — the CLI half of
-    /// decision 5. Returns the existing project instead when one
-    /// is already open, so the verb is idempotent. With
-    /// `replace_source_path`, an existing project takes the new path.
+    /// Mint a component project with no agent run (idempotent: returns the
+    /// existing project if one is already open). With `replace_source_path`,
+    /// an existing project takes the new path.
     pub async fn create_local_component_edit(
         &self,
         workspace_id: &str,
@@ -3031,12 +2847,8 @@ impl BackendHttpClient {
     }
 
     /// Clear a design system's pending component edits with a workspace API
-    /// token — `statecraft publish --clear-pending-edits` (decision 11).
-    ///
-    /// Token-authenticated rather than session-authenticated because the caller
-    /// is CI, which has no session. Returns the component names cleared so the
-    /// command can name them: this deletes work belonging to the whole
-    /// workspace, and the log is the only record anyone gets.
+    /// token (`statecraft publish --clear-pending-edits`). Returns the cleared
+    /// component names.
     pub async fn clear_pending_component_edits(
         &self,
         token: &str,
@@ -3204,10 +3016,8 @@ pub struct ProjectSummary {
     /// Backend serialises JS numbers as `f64`; we round on display.
     #[serde(default, rename = "statesCount")]
     pub states_count: Option<f64>,
-    /// Set only on a component-editing project (issue #164). Its presence is
-    /// what makes the daemon write `_component.json` into the folder — the one
-    /// fact a local coding agent can't derive from anything else there, namely
-    /// which file in the repo these frames have to reconcile with.
+    /// Set only on a component-editing project; triggers `_component.json`
+    /// generation in the local folder.
     #[serde(default, rename = "componentContext")]
     pub component_context: Option<ComponentContext>,
     /// The design system the project uses, as stored on the row.
@@ -3419,15 +3229,9 @@ pub struct PublishedBundle {
     pub js_hash: String,
     #[serde(rename = "cssHash", skip_serializing_if = "Option::is_none", default)]
     pub css_hash: Option<String>,
-    /// Size of the published CSS chunk in bytes, or `None` for rows
-    /// published before this field shipped. The renderer in
-    /// `agent_docs::ds_status_md` treats `Some(0)` and `None` differently:
-    /// `Some(0)` means "we know the build produced no CSS" (fires the
-    /// no-CSS hint), `None` means "this row predates the field" (no
-    /// inference). Stored as `f64` because Backend `v.number()` round-trips
-    /// JS numbers as floats — `u64` was the original choice but Backend's
-    /// JSON wire format would deser-error on every `cssBytes` value
-    /// (`floating point 78930.0, expected u64`, 2026-05 round-6 trial).
+    /// Published CSS chunk size in bytes (`Some(0.0)` means empty CSS; `None`
+    /// means the row predates this field). Typed `f64` because Backend's
+    /// `v.number()` serializes numbers as JSON floats.
     #[serde(rename = "cssBytes", skip_serializing_if = "Option::is_none", default)]
     pub css_bytes: Option<f64>,
     #[serde(rename = "publishedAt")]
@@ -3458,13 +3262,8 @@ pub struct DesignSystemStatus {
     pub ok: bool,
     pub phase: String,
     pub errors: Vec<DesignSystemStatusError>,
-    /// Non-fatal findings (issue #256). Independent of `ok`: a row can be
-    /// `ok: true` and still carry these, meaning the build worked but the
-    /// manifest, or the bundle it produced, is probably not what the author
-    /// meant. Rendered in `_status.md` under the status line.
-    ///
-    /// Skipped when empty so the mutation argument matches rows written by
-    /// binaries that predate the field.
+    /// Non-fatal build/validation findings rendered in `_status.md` regardless
+    /// of `ok`. Skipped when empty for wire compatibility with older binaries.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<crate::importer::BuildWarning>,
     #[serde(rename = "checkedAt")]
@@ -3731,8 +3530,8 @@ pub struct DesignSystemMetaSlim {
     pub warnings: Vec<crate::importer::BuildWarning>,
 }
 
-/// Status of an outbound run (proposal #208 / export #186). Shared shape —
-/// proposals carry `issue_*`, exports carry `pr_*`; the rest overlap.
+/// Status of an outbound run (proposal or export). Proposals carry `issue_*`,
+/// exports carry `pr_*`.
 #[derive(Debug, Deserialize, Clone)]
 pub struct OutboundRun {
     #[serde(rename = "_id")]
@@ -3808,16 +3607,8 @@ pub struct JourneyRepoSource {
     pub label: Option<String>,
 }
 
-/// Where an agent run should read its code from (issue #247).
-///
-/// Shared by design-system import and journey import: the two run tables
-/// validate `repoSource` identically, and `folder_serve` already takes the run
-/// kind as a parameter, so there was never a second shape to model.
-///
-/// An enum rather than three optional parameters because the arms are mutually
-/// exclusive at the mutation too: a folder run that carried a `repo` is a
-/// server-side validation error (`folder-repo-forbidden`), so making the
-/// combination unrepresentable here means the CLI can't construct it.
+/// Code source for a design-system or journey import run. Mutually exclusive
+/// enum because the server rejects a folder run carrying a `repo` field.
 #[derive(Debug, Clone)]
 pub enum AgentImportSource<'a> {
     /// GitHub `owner/name` when `host` is None; a path on that host otherwise.
@@ -3894,8 +3685,7 @@ pub struct DsImportPublishAck {
     pub status: Option<String>,
 }
 
-/// Result of `journeyImports:authorizeFolderServe` — the rendezvous secret the
-/// daemon presents to the relay + where to dial. Issue #223.
+/// Result of `authorizeFolderServe`: the rendezvous secret and relay URL.
 #[derive(Debug, Clone, Deserialize)]
 pub struct FolderServeGrant {
     #[serde(rename = "runId")]
@@ -4576,9 +4366,6 @@ mod tests {
         assert!(run.proposed_components.is_empty());
     }
 
-    /// Issue #207: the GitHub arm of `exportRuns:create` must keep sending
-    /// exactly what it always sent — a bare `owner/name` and no `gitSource` —
-    /// or every existing export changes shape for a feature it doesn't use.
     #[test]
     fn export_target_is_unchanged_for_github() {
         let (target, git_source) = build_export_target("acme/web-ui", None);
@@ -4586,10 +4373,6 @@ mod tests {
         assert!(git_source.is_none());
     }
 
-    /// The git arm: `targetRepo` carries the display string (`host/path`, what
-    /// the run page renders) while the real coordinates go in `gitSource`.
-    /// Nested groups survive intact, which is why `repoPath` is one field
-    /// rather than an `owner`/`repo` split.
     #[test]
     fn export_target_splits_display_from_coordinates_on_another_host() {
         let (target, git_source) =
@@ -4601,9 +4384,6 @@ mod tests {
         );
     }
 
-    /// C2 / issue #208: `github-issue` and `markdown` are bare `{ kind }` — the
-    /// shape that always shipped. Sending anything more would change every
-    /// existing proposal payload for a field those kinds don't have.
     #[test]
     fn destination_is_bare_for_github_issue_and_markdown() {
         assert_eq!(
@@ -4616,9 +4396,6 @@ mod tests {
         );
     }
 
-    /// The bug this fixes: `linear`/`notion` must fold their id into the
-    /// destination, or the server's discriminated-union validator rejects the
-    /// create. `cmd_propose` guarantees the id is present for its kind.
     #[test]
     fn destination_carries_the_id_for_linear_and_notion() {
         assert_eq!(
@@ -4637,9 +4414,6 @@ mod tests {
         serde_json::from_str(body).unwrap_or_else(|e| panic!("bad body {body}: {e}"))
     }
 
-    /// A design system added from a folder used to turn every CLI export into
-    /// a folder handoff that nothing served, so the run failed. The CLI always
-    /// asks for a change request, and names the coding agent when there is one.
     #[tokio::test]
     async fn export_create_sends_target_repo_states_and_coding_agent() {
         let (url, _, seen) =
@@ -4722,9 +4496,7 @@ mod tests {
     }
 
     /// Stand up a throwaway HTTP server on loopback that answers every request
-    /// with `status`/`body`, counting how many it saw. Returns its base URL and
-    /// the counter. Enough of an HTTP server for `call_once`, which only reads
-    /// the status line and the body.
+    /// with `status`/`body`, counting how many it saw.
     async fn fake_server(
         status: u16,
         body: &'static str,
@@ -4733,9 +4505,7 @@ mod tests {
         (url, hits)
     }
 
-    /// As [`fake_server`], but also hands back every request it received, raw.
-    /// Needed because `a_refresh_never_carries_a_bearer` tests for a header
-    /// that must be absent, which response-mocking cannot observe.
+    /// Like [`fake_server`], but also records every raw HTTP request received.
     async fn recording_server(
         status: u16,
         body: &'static str,
@@ -4773,14 +4543,8 @@ mod tests {
         (format!("http://{addr}"), hits, seen)
     }
 
-    /// Regression test for issue #248's second cause.
-    ///
-    /// `refresh_tokens` used to go through `call_once`, which attaches the
-    /// current bearer to everything. Backend authenticates before dispatching,
-    /// so once the JWT had expired the refresh request was rejected whole and
-    /// `auth:signIn` never ran, leaving the CLI unable to recover however valid
-    /// its refresh token was. Asserted on the wire, against the real
-    /// `refresh_tokens`, because the bug is a header we must not send.
+    /// `refresh_tokens` must not attach an `Authorization` header (an expired
+    /// JWT would 401 before `auth:signIn` runs).
     #[tokio::test]
     async fn a_refresh_never_carries_a_bearer() {
         let (url, _, seen) = recording_server(
@@ -4790,8 +4554,6 @@ mod tests {
         .await;
 
         let client = BackendHttpClient::new(url)
-            // Exactly the state that broke: a token we still hold, but which
-            // the server will refuse.
             .with_token("an-expired-but-validly-signed-jwt")
             .with_refresh_token(Some("still-good-rt".to_string()));
 
@@ -4806,19 +4568,12 @@ mod tests {
             "the refresh must carry no Authorization header, or an expired JWT \
              makes recovery impossible (#248). Request was:\n{req}",
         );
-        // The bearer's absence is only meaningful if the refresh token was
-        // actually presented — otherwise a request that sent nothing at all
-        // would pass this test.
         assert!(
             req.contains("still-good-rt"),
             "the refresh token belongs in the body: {req}",
         );
     }
 
-    /// The two failures that look alike on the wire and must not be treated
-    /// alike. A dead session is the ONLY thing allowed to reach
-    /// `auth::mark_expired()` and tell the user to log in again; a transport
-    /// failure must stay recoverable, because the next invocation will work.
     #[tokio::test]
     async fn a_dead_session_is_terminal_but_a_transport_failure_is_not() {
         // Server destroyed the session: HTTP 200, `tokens: null`.
@@ -4834,7 +4589,6 @@ mod tests {
             is_session_gone(&err),
             "the one terminal outcome must be recognised: {err:#}",
         );
-        // And it must survive being wrapped, which is how every caller sees it.
         let wrapped = Err::<(), _>(err)
             .context("token refresh failed")
             .unwrap_err();
@@ -4843,7 +4597,6 @@ mod tests {
             "must still be detectable through .context(): {wrapped:#}",
         );
 
-        // A 5xx is a transient server failure rather than the session ending.
         let (flaky_url, _) = fake_server(503, "upstream unavailable").await;
         let flaky = BackendHttpClient::new(flaky_url)
             .with_token("jwt")
@@ -4855,21 +4608,8 @@ mod tests {
         );
     }
 
-    /// Issue #248, the failure the user actually saw, modelled exactly: the
-    /// TOCTOU. Disk **agrees** with us when we read it under the lock, so we go
-    /// to the network — and by the time the POST lands a sibling has rotated
-    /// the token and the server 401s. That is a *lost race*, not an expiry: the
-    /// winner's pair is valid and now sitting on disk, so `refresh_tokens` must
-    /// re-read, adopt it, and succeed. Before the fix the 401 propagated, the
-    /// tray turned it into `mark_expired()`, and the CLI demanded a manual
-    /// login while good credentials sat right there.
-    ///
-    /// The two-answer load callback IS the race — a callback that disagreed
-    /// from the start would be caught by the pre-POST sibling check and never
-    /// reach the branch under test (that path has its own test below).
-    ///
-    /// Asserted against the real `refresh_tokens` over a real socket, not a
-    /// re-implementation of its logic.
+    /// If a sibling rotates the refresh token while our POST is in flight,
+    /// re-reading disk on error adopts the winner's tokens instead of failing.
     #[tokio::test]
     async fn a_refresh_that_loses_a_race_adopts_the_winners_tokens() {
         let (url, hits) = fake_server(401, r#"{"code":"Unauthenticated"}"#).await;
@@ -4880,8 +4620,8 @@ mod tests {
             .with_token("stale-jwt")
             .with_refresh_token(Some("ours-then-rotated".to_string()))
             .with_load_callback(Arc::new(move || {
-                // First read: disk still holds our token — nothing to adopt.
-                // Second read (after the 401): the sibling has won and written.
+                // First read: disk still holds our token.
+                // Second read (after 401): sibling has won and written.
                 let winner = reads_cb.fetch_add(1, Ordering::SeqCst) > 0;
                 Some(if winner {
                     Tokens {
@@ -4903,7 +4643,6 @@ mod tests {
 
         assert_eq!(tokens.token, "winners-jwt");
         assert_eq!(tokens.refresh_token.as_deref(), Some("winners-rt"));
-        // And the adoption must stick, or the next call re-POSTs the dead token.
         assert_eq!(
             lock_recover(&client.refresh_token).as_deref(),
             Some("winners-rt"),
@@ -4921,16 +4660,8 @@ mod tests {
         );
     }
 
-    /// The other half of the same branch, and the one that keeps the fix
-    /// honest: when disk still holds the very token the server rejected, nobody
-    /// won a race — the session is genuinely gone. That error MUST propagate,
-    /// because it's what the tray's `mark_expired()` and the CLI's "run
-    /// `statecraft login`" message hang off.
-    ///
-    /// The server's answer here is the *real* shape of a dead session — HTTP
-    /// 200 with `tokens: null` — not the 401 this test used to assert. A 401
-    /// was only ever reachable because we sent our own expired bearer, and
-    /// treating that as terminal is what locked people out.
+    /// When disk still holds the rejected token and the server returns
+    /// `{ tokens: null }`, `SessionGone` must propagate.
     #[tokio::test]
     async fn a_genuine_expiry_still_fails() {
         let (url, _) =

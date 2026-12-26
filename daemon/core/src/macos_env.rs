@@ -1,28 +1,9 @@
-//! macOS-specific PATH enrichment.
+//! macOS-specific PATH enrichment for GUI-launched processes.
 //!
-//! macOS apps launched from Finder / dock / `open(1)` inherit a minimal
-//! PATH (`/usr/bin:/bin:/usr/sbin:/sbin`); the user's shell profile
-//! (.zshrc / .bashrc / .profile) is not sourced. Apps launched from a
-//! Terminal session inherit the parent shell's PATH and don't have this
-//! problem.
-//!
-//! The daemon's bundler shells out to `node`, `npm` / `pnpm` / `yarn`,
-//! and `npx`, none of which live in the minimal PATH. Without
-//! enrichment, every `kind: live` build under the tray app fails with
-//! "Node.js not found" even though the user has Node installed.
-//!
-//! Two-stage enrichment, in priority order:
-//!   1. **Login-shell discovery.** Ask the user's `$SHELL` (login form,
-//!      sources `.zprofile` / `.bash_profile`) where `node` is. Picks up
-//!      nvm / fnm / Volta which install to dynamic, version-specific
-//!      paths. Best-effort; failure (no shell, no node, slow shell init)
-//!      degrades gracefully to stage 2.
-//!   2. **Static prepend.** Add the well-known fixed locations Node
-//!      installers and Homebrew use, regardless of whether they exist.
-//!      Cheap; covers the 80% case (Apple Silicon Homebrew → Intel
-//!      Homebrew → official Node installer → user-local pnpm/yarn/Volta).
-//!
-//! Called once at daemon startup. Idempotent: calling twice is a no-op.
+//! Apps launched from Finder/Dock inherit a minimal PATH (`/usr/bin:/bin:/usr/sbin:/sbin`)
+//! without `node`, `npm`/`pnpm`/`yarn`, or `npx`. At startup (idempotently, once):
+//!   1. Probe `$SHELL -lc` for `node` to pick up dynamic version-manager paths (nvm/fnm/Volta).
+//!   2. Prepend well-known Homebrew, `/usr/local`, version-manager default, Volta, and Bun dirs.
 
 use std::fs;
 use std::path::PathBuf;
@@ -32,21 +13,10 @@ use std::time::{Duration, Instant};
 
 static INIT: Once = Once::new();
 
-/// Bound on the login-shell probe.
+/// Upper bound on the login-shell probe.
 ///
-/// The probe is a convenience: it makes an nvm, fnm or Volta install visible to
-/// a GUI-launched app. It must not be able to hang start-up. It runs from
-/// `main()` on the main thread before anything else logs, so an unbounded wait
-/// here is invisible from every surface at once: the log stops at the previous
-/// instance's last line; `daemon-status.json` still holds the old pid, so
-/// `sync status` reports "not running (stale heartbeat, process gone)" about a
-/// process that is alive and starting; and `--wait` sits behind a daemon that
-/// cannot hear it. Seen once at 4m34s against a shell that answers the same
-/// question in 0.4s from a terminal, so the bound makes no attempt to diagnose
-/// the cause.
-///
-/// Ten seconds is well above any healthy shell init and still short enough
-/// not to look like a hang.
+/// Runs on the main thread during startup before logging or heartbeat updates,
+/// so an unbounded wait would stall daemon startup invisibly.
 const LOGIN_SHELL_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Idempotently augment the process's `PATH` with locations where Node /
@@ -83,17 +53,8 @@ pub fn ensure_path_for_tooling() {
         ] {
             prepend.push(p.to_string());
         }
-        // Version-manager installs, read from their own on-disk layout.
-        //
-        // The login-shell probe above covers nvm and fnm only while it answers,
-        // and it does not always answer. On a machine where node exists only
-        // under nvm (the normal state for an nvm user, with no node in Homebrew
-        // or /usr/local) a failed probe takes every `kind: live` build down with
-        // "Node.js not found", which started happening once the probe gained a
-        // timeout instead of hanging forever.
-        //
-        // This reads each manager's own layout rather than listing known
-        // versions, so a version installed tomorrow is found tomorrow.
+        // Fallback to version-manager on-disk default aliases (nvm/fnm) in case
+        // the login-shell probe timed out or failed on a machine without Homebrew node.
         prepend.extend(version_manager_node_dirs());
         if let Some(home) = std::env::var_os("HOME") {
             let home = PathBuf::from(home);
@@ -107,9 +68,7 @@ pub fn ensure_path_for_tooling() {
             parts.push(current);
         }
         let enriched = parts.join(":");
-        // SAFETY: process startup, no other threads racing on env. Even if
-        // they did, set_var is atomic enough; we only need the first
-        // child-process spawn after this point to see the enriched PATH.
+        // SAFETY: called once at startup before spawning child processes.
         std::env::set_var("PATH", enriched);
         std::env::set_var(PATH_ENRICHED_ENV, "1");
     });
@@ -119,14 +78,10 @@ pub fn ensure_path_for_tooling() {
 /// The local stack passes it through to its children.
 pub const PATH_ENRICHED_ENV: &str = "STATECRAFT_PATH_ENRICHED";
 
-/// The Node directory each version manager names as its default: nvm's
-/// `alias/default` and fnm's `aliases/default`.
+/// Default Node bin directories for nvm (`alias/default`) and fnm (`aliases/default`).
 ///
-/// Ordered after the login shell's answer and after the fixed system
-/// locations, so it only supplies a `node` that nothing else did and cannot
-/// override a version the engineer's own profile selects. Only a default the
-/// engineer set is used. Statecraft does not pick one of the installed
-/// versions itself, so with no default the result is "Node.js not found".
+/// Ordered after the login-shell probe and system locations so it never overrides
+/// the user's shell profile. Only user-configured defaults are returned.
 fn version_manager_node_dirs() -> Vec<String> {
     let home = match std::env::var_os("HOME") {
         Some(h) => PathBuf::from(h),
@@ -134,9 +89,7 @@ fn version_manager_node_dirs() -> Vec<String> {
     };
     let mut out: Vec<String> = Vec::new();
 
-    // nvm. `$NVM_DIR/alias/default` holds either a version (`v22.22.0`) or the
-    // name of another alias. Only the direct form is followed, because chasing
-    // alias chains is nvm's job.
+    // nvm: follow direct version aliases only (not chained aliases).
     let nvm = std::env::var_os("NVM_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| home.join(".nvm"));
@@ -155,8 +108,7 @@ fn version_manager_node_dirs() -> Vec<String> {
             }
         }
     }
-    // fnm keeps a `default` alias symlink in both of the places it may store
-    // state, depending on how it was installed.
+    // fnm stores its `default` alias symlink in one of two locations depending on install method.
     for base in [
         home.join(".local/share/fnm"),
         home.join("Library/Application Support/fnm"),
@@ -169,26 +121,17 @@ fn version_manager_node_dirs() -> Vec<String> {
     out
 }
 
-/// Ask the user's `$SHELL` (login form) for the directory containing
-/// `node`. Returns `None` on any failure: no shell set, shell init
-/// timed out, no `node` in the user's profile, and so on. The caller
-/// falls back to static path prepending.
+/// Ask the user's login `$SHELL` for the directory containing `node`.
+/// Returns `None` on failure or timeout; caller falls back to static paths.
 fn login_shell_node_dir() -> Option<PathBuf> {
     let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/bash".to_string());
     login_shell_node_dir_with(&shell, LOGIN_SHELL_PROBE_TIMEOUT)
 }
 
-/// The body of `login_shell_node_dir`, with the shell and the bound passed in
-/// so a test can point it at a shell that never answers.
+/// Inner implementation of `login_shell_node_dir` with injectable shell and timeout for tests.
 fn login_shell_node_dir_with(shell: &str, timeout: Duration) -> Option<PathBuf> {
-    // `-l` for login (sources .zprofile / .bash_profile / .profile),
-    // `-c` for one-shot command. `command -v` is the POSIX way to ask
-    // "which node?"; suppress stderr so a noisy shell init doesn't
-    // swamp the resolved path.
-    //
-    // Spawned rather than `output()`ed, because `output()` cannot be bounded:
-    // it blocks until the child exits and its pipes close, and an arbitrary
-    // shell profile cannot be trusted to do either promptly.
+    // Spawn + try_wait instead of `output()` so a slow or hung shell profile
+    // cannot block indefinitely; stderr is discarded to avoid noisy init output.
     let mut child = std::process::Command::new(shell)
         .args(["-lc", "command -v node 2>/dev/null"])
         .stdin(Stdio::null())
@@ -258,10 +201,7 @@ mod tests {
         std::fs::write(dir.join("node"), b"#!/bin/sh\n").unwrap();
     }
 
-    /// The second half of the same incident. Bounding the probe is only safe if
-    /// failing it still leaves a usable `node`. On an nvm machine there is no
-    /// node in Homebrew or /usr/local, so the fixed list finds nothing and
-    /// every live build dies on "Node.js not found".
+    /// Resolves nvm's `alias/default` on disk without needing a login shell.
     #[test]
     fn nvm_default_alias_is_found_without_a_shell() {
         let home = std::env::temp_dir().join(format!("sc-nvm-{}", std::process::id()));
@@ -326,10 +266,7 @@ mod tests {
         out
     }
 
-    /// Regression test: a shell that never answers must not hold up start-up.
-    /// Pinned against a stub shell rather than a real one, because the hang this
-    /// fixes was environmental and did not reproduce on demand. The test
-    /// covers our bound rather than anyone's `.zprofile`.
+    /// A shell that never answers must not hold up startup.
     #[test]
     fn login_shell_probe_gives_up_rather_than_hanging() {
         let dir = std::env::temp_dir().join(format!("sc-probe-slow-{}", std::process::id()));
