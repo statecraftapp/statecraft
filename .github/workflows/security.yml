@@ -1,0 +1,48 @@
+name: security
+
+# Weekly dependency advisory checks for Rust (RustSec) and production npm packages.
+
+on:
+  schedule:
+    - cron: '0 8 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: 'true'
+
+jobs:
+  cargo-audit:
+    name: Cargo audit
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Run cargo audit
+        uses: rustsec/audit-check@69366f33c96575abad1ee0dba8212993eecbe998 # v2.0.0
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+          working-directory: daemon
+
+  npm-audit:
+    name: npm audit
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 24
+
+      - name: Audit production npm dependencies
+        run: |
+          status=0
+          for dir in . services/journey-worker services/relay daemon/tray extension; do
+            echo "::group::npm audit ($dir)"
+            npm --prefix "$dir" audit --omit=dev --audit-level=high || status=1
+            echo "::endgroup::"
+          done
+          exit "$status"
