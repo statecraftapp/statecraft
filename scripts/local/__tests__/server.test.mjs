@@ -11,9 +11,34 @@ import {
   createServerEditorRoute,
   devServerTarget,
   isBackendSitePath,
+  resolveMaxStorageUploadBytes,
   resolveServerUrls,
   startRouter,
 } from '../lib/server.mjs';
+
+test('resolveMaxStorageUploadBytes derives upload ceiling from STATECRAFT_BUNDLE_*_MAX_MB', () => {
+  const MB = 1024 * 1024;
+  assert.equal(resolveMaxStorageUploadBytes({}), 40 * MB);
+  assert.equal(resolveMaxStorageUploadBytes({ STATECRAFT_BUNDLE_JS_MAX_MB: '100' }), 100 * MB);
+  assert.equal(resolveMaxStorageUploadBytes({ STATECRAFT_BUNDLE_CSS_MAX_MB: '64' }), 64 * MB);
+  assert.equal(resolveMaxStorageUploadBytes({ STATECRAFT_BUNDLE_TOTAL_MAX_MB: '120' }), 120 * MB);
+  assert.equal(
+    resolveMaxStorageUploadBytes({
+      STATECRAFT_BUNDLE_JS_MAX_MB: '10',
+      STATECRAFT_BUNDLE_CSS_MAX_MB: '5',
+      STATECRAFT_BUNDLE_TOTAL_MAX_MB: '25',
+    }),
+    25 * MB,
+  );
+  // Invalid or non-positive values fall back to defaults.
+  assert.equal(
+    resolveMaxStorageUploadBytes({
+      STATECRAFT_BUNDLE_JS_MAX_MB: '0',
+      STATECRAFT_BUNDLE_TOTAL_MAX_MB: 'not-a-number',
+    }),
+    40 * MB,
+  );
+});
 
 test('resolveServerUrls derives two origins from STATECRAFT_DOMAIN or explicit URLs', () => {
   assert.deepEqual(resolveServerUrls({ STATECRAFT_DOMAIN: 'statecraft.acme.com' }), {

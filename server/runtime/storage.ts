@@ -29,7 +29,22 @@ function recordStorageWrite(writeSet: WriteSet | undefined, id: string): void {
 }
 
 const UPLOAD_TTL_MS = 60 * 60 * 1000; // 1 hour
-const DEFAULT_MAX_UPLOAD_BYTES = 32 * 1024 * 1024; // 32 MiB ceiling matching team-server proxy
+const MB = 1024 * 1024;
+
+function positiveInt(raw: string | undefined, fallback: number): number {
+  const text = raw?.trim();
+  if (!text || !/^\d+$/.test(text)) return fallback;
+  const n = Number(text);
+  return n > 0 ? n : fallback;
+}
+
+function resolveDefaultMaxUploadBytes(env: NodeJS.ProcessEnv = process.env): number {
+  if (env.LOCAL_SINGLE_USER === '1') return Number.POSITIVE_INFINITY;
+  const js = positiveInt(env.STATECRAFT_BUNDLE_JS_MAX_MB, 30);
+  const css = positiveInt(env.STATECRAFT_BUNDLE_CSS_MAX_MB, 16);
+  const total = positiveInt(env.STATECRAFT_BUNDLE_TOTAL_MAX_MB, 40);
+  return Math.max(js, css, total) * MB;
+}
 
 export interface StorageRow {
   _id: GenericId<'_storage'>;
@@ -62,7 +77,7 @@ export class LocalStorageManager {
     this.signingSecret = opts.signingSecret;
     this.getPublicBaseUrl = opts.getPublicBaseUrl;
     this.nextCreationTime = opts.nextCreationTime;
-    this.maxUploadBytes = opts.maxUploadBytes ?? DEFAULT_MAX_UPLOAD_BYTES;
+    this.maxUploadBytes = opts.maxUploadBytes ?? resolveDefaultMaxUploadBytes();
     fs.mkdirSync(this.storageDir, { recursive: true });
   }
 

@@ -64,9 +64,9 @@ function injectConfig(html, config) {
 }
 
 // Routes handled by Backend HTTP actions (`backend/http.ts` and
-// `server/auth`'s `auth.addHttpRoutes`) on `--site-proxy-port`. On a
-// two-origin team server these share the editor origin alongside the Backend
-// query/mutation/storage/sync endpoints (`/api/*`, `/version`).
+// `server/auth`'s `auth.addHttpRoutes`). On a two-origin team server these
+// share the editor origin alongside the Backend query/mutation/storage/sync
+// endpoints (`/api/*`, `/version`).
 const BACKEND_SITE_PREFIXES = [
   '/.well-known/',
   '/oauth/',
@@ -144,16 +144,34 @@ export function resolveServerUrls(env) {
   return urls;
 }
 
-// Single-file cap on `/api/storage/upload` when proxied through the team
-// server's router. Every `record` mutation enforces a tighter per-feature cap
-// (2 MB-30 MB), and `backend/storageSweep.ts` reaps blobs whose `record` never
-// arrives; this stops a single unrecorded upload from writing gigabytes to disk
-// before the sweep runs.
-export const MAX_STORAGE_UPLOAD_BYTES = 32 * 1024 * 1024;
+const MB = 1024 * 1024;
 
-// Host is rewritten to the upstream's. The Backend backend builds absolute URLs
-// (storage, auth redirects) from its `--backend-origin` / `--backend-site` flags,
-// not from Host, so nothing depends on the public one surviving.
+function positiveInt(raw, fallback) {
+  const text = raw?.trim();
+  if (!text || !/^\d+$/.test(text)) return fallback;
+  const n = Number(text);
+  return n > 0 ? n : fallback;
+}
+
+// Single-file cap on `/api/storage/upload` when proxied through the team
+// server's router. Matches the largest bundle cap configured in
+// `backend/lib/operatorLimits.ts` (40 MiB by default, or higher when the
+// operator raises `STATECRAFT_BUNDLE_*_MAX_MB`). Every `record` mutation
+// enforces its own per-feature cap, and `backend/storageSweep.ts` reaps blobs
+// whose `record` never arrives; this stops a single unrecorded upload from
+// writing gigabytes to disk before the sweep runs.
+export function resolveMaxStorageUploadBytes(env = process.env) {
+  const js = positiveInt(env.STATECRAFT_BUNDLE_JS_MAX_MB, 30);
+  const css = positiveInt(env.STATECRAFT_BUNDLE_CSS_MAX_MB, 16);
+  const total = positiveInt(env.STATECRAFT_BUNDLE_TOTAL_MAX_MB, 40);
+  return Math.max(js, css, total) * MB;
+}
+
+export const MAX_STORAGE_UPLOAD_BYTES = resolveMaxStorageUploadBytes();
+
+// Host is rewritten to the upstream's. The backend builds absolute URLs
+// (storage, auth redirects) from its configured public origins rather than
+// the incoming Host header, so nothing depends on the public one surviving.
 function proxy(req, res, upstreamOrigin, { maxUploadBytes = 0, targetPath } = {}) {
   const target = new URL(targetPath ?? req.url, upstreamOrigin);
   const cap = maxUploadBytes > 0 && target.pathname.startsWith('/api/storage/upload') ? maxUploadBytes : 0;
@@ -367,7 +385,7 @@ export function createServerEditorRoute({ editorRoot, config, headers = {}, back
         return;
       }
       if (url.pathname === '/version' || url.pathname.startsWith('/api/')) {
-        proxy(req, res, backendUrl, { maxUploadBytes: MAX_STORAGE_UPLOAD_BYTES });
+        proxy(req, res, backendUrl, { maxUploadBytes: resolveMaxStorageUploadBytes() });
         return;
       }
       staticEditor(req, res);
@@ -628,7 +646,7 @@ export function startRouter({ port, address, routes, expectedOrigins = [], deepH
     } else if (typeof route.handle === 'function') {
       route.handle(req, res);
     } else {
-      proxy(req, res, route.upstream, { maxUploadBytes: MAX_STORAGE_UPLOAD_BYTES });
+      proxy(req, res, route.upstream, { maxUploadBytes: resolveMaxStorageUploadBytes() });
     }
   });
   server.on('upgrade', (req, socket, head) => {
