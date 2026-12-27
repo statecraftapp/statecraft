@@ -132,8 +132,9 @@ export function ConnectAFolder({
             {keyReady && localMachineAvailable ? (
               <Button variant="ghost" size="sm" asChild>
                 <Link
-                  to="/w/$workspaceId/design-systems"
+                  to="/w/$workspaceId/start"
                   params={{ workspaceId }}
+                  search={{ view: 'manifest' }}
                 >
                   Already have a statecraft.yaml?
                 </Link>

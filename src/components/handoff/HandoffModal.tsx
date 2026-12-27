@@ -7,7 +7,7 @@ import { useProject } from '../../store/ProjectContext';
 import { handoffTransitionLines } from './handoffTransitions';
 import { useErrorState } from '../../hooks/useErrorState';
 import { translateLocalError } from '../../utils/errorMessages';
-import { folderImportPlace } from '../../lib/folderImport';
+import { folderImportPlace, resolveDesignSystemFolder } from '../../lib/folderImport';
 import { runtimeConfig } from '../../lib/runtimeConfig';
 import { DEFAULT_ASSETS_FOLDER, normaliseAssetsFolder } from '../../../backend/lib/handoffImages';
 import {
@@ -41,6 +41,13 @@ import {
   type HandoffScope,
 } from './destinations';
 import { HandoffWriteBackReview } from './HandoffWriteBackReview';
+import {
+  clearRememberedFolder,
+  compactFolderPath,
+  folderBasename,
+  readRememberedFolder,
+  saveRememberedFolder,
+} from './rememberedFolder';
 import { useHandoffRun } from './useHandoffRun';
 import { useFolderTarget } from './useFolderTarget';
 import {
@@ -51,6 +58,7 @@ import {
   Disclosure,
   Field,
   FieldLabel,
+  Icon,
   Input,
   Row,
   SegmentedControl,
@@ -75,18 +83,39 @@ export const HandoffModal: React.FC<{
   /** Absent for a collective component handoff, which has no source project. */
   projectId?: string;
   kind: HandoffKind;
-  /** Chosen in the popover. Displayed here, never re-litigated. */
+  /** Initial scope chosen in the popover; project/frame scopes can be switched in-modal. */
   scope: HandoffScope;
   onClose: () => void;
-}> = ({ workspaceId, projectId, kind, scope, onClose }) => {
-  const { projects } = useProject();
+}> = ({ workspaceId, projectId, kind, scope: initialScope, onClose }) => {
+  const { projects, selectedStateIds: canvasSelectedStateIds, activeStateId } = useProject();
   const project = projects.find((p) => p.id === projectId);
+  const [activeScope, setActiveScope] = React.useState<HandoffScope>(initialScope);
+
+  const selectableFrameIds = React.useMemo(() => {
+    if (initialScope.kind === 'states' && initialScope.ids.length > 0) {
+      return initialScope.ids;
+    }
+    if (canvasSelectedStateIds.length > 0) {
+      return canvasSelectedStateIds;
+    }
+    if (activeStateId && project?.states.some((s) => s.id === activeStateId)) {
+      return [activeStateId];
+    }
+    return [];
+  }, [initialScope, canvasSelectedStateIds, activeStateId, project]);
+
+  const statesScopeCandidate: HandoffScope | null = React.useMemo(
+    () => (selectableFrameIds.length > 0 ? { kind: 'states', ids: selectableFrameIds } : null),
+    [selectableFrameIds],
+  );
+  const statesScopeConflict = statesScopeCandidate ? scopeConflict(kind, statesScopeCandidate) : null;
+  const canSwitchScope = initialScope.kind !== 'components' && !!project;
+
   // Folder-served design systems write into the user's working tree via the
   // daemon relay. Collective handoffs name their design system directly since
   // they have no single source project.
-  const activeProject = projects.find((p) => p.id === projectId);
   const scopedDesignSystemId =
-    scope.kind === 'components' ? scope.designSystemId : activeProject?.designSystemId;
+    activeScope.kind === 'components' ? activeScope.designSystemId : project?.designSystemId;
   const folderTarget = useFolderTarget(workspaceId, scopedDesignSystemId);
   const folderDesignSystemId = folderTarget?.id;
   const { run, submitting, error, clearError, agentRoute } = useHandoffRun({
@@ -105,22 +134,22 @@ export const HandoffModal: React.FC<{
 
   // The popover already ruled out an impossible scope by greying the row. This
   // is the second check, and it explains itself if it ever fires.
-  const conflict = scopeConflict(kind, scope);
+  const conflict = scopeConflict(kind, activeScope);
 
-  // What the popover handed us, in words.
+  // What will be handed off, in words.
   const frameName = (id: string) => project?.states.find((s) => s.id === id)?.name || id;
   const scopeSummary =
-    scope.kind === 'components'
-      ? `Every pending edit — ${scope.componentCount} component${
-          scope.componentCount === 1 ? '' : 's'
+    activeScope.kind === 'components'
+      ? `Every pending edit — ${activeScope.componentCount} component${
+          activeScope.componentCount === 1 ? '' : 's'
         }${writesCode ? ', as one change to their real source files' : ', as one plan'}`
-      : scope.kind === 'project'
+      : activeScope.kind === 'project'
       ? `${project?.name || 'This project'} — ${project?.states.length ?? 0} frame${
           (project?.states.length ?? 0) === 1 ? '' : 's'
         }${writesCode ? ' + transitions, assembled into a route' : ' + transitions'}`
-      : scope.ids.length === 1
-        ? `${frameName(scope.ids[0])} — one frame${writesCode ? ', as a single component file' : ''}`
-        : `${scope.ids.length} selected frames + the transitions between them`;
+      : activeScope.ids.length === 1
+        ? `${frameName(activeScope.ids[0])} — one frame${writesCode ? ', as a single component file' : ''}`
+        : `${activeScope.ids.length} selected frames + the transitions between them`;
 
   const [repo, setRepo] = React.useState('');
   const [gitSource, setGitSource] = React.useState<GitSourceValue | null>(null);
@@ -136,7 +165,7 @@ export const HandoffModal: React.FC<{
   // when that does not set one, from this field.
   const handoffAssets = useQuery(
     api.projectImages.handoffAssets,
-    writesCode && projectId && scope.kind !== 'components' && !projectId.startsWith('p-pending-')
+    writesCode && projectId && activeScope.kind !== 'components' && !projectId.startsWith('p-pending-')
       ? { projectId }
       : 'skip',
   );
@@ -181,6 +210,55 @@ export const HandoffModal: React.FC<{
   const [copiedPlan, setCopiedPlan] = React.useState(false);
   const agentErr = useErrorState();
 
+  const folderKeys = React.useMemo(
+    () => ({
+      designSystemId: scopedDesignSystemId,
+      projectId,
+      workspaceId,
+    }),
+    [scopedDesignSystemId, projectId, workspaceId],
+  );
+  const [rememberedFolder, setRememberedFolder] = React.useState<string | null>(() =>
+    readRememberedFolder(folderKeys),
+  );
+  const [folderCleared, setFolderCleared] = React.useState(false);
+
+  React.useEffect(() => {
+    if (!localMachine || !scopedDesignSystemId || rememberedFolder || folderCleared) return;
+    let cancelled = false;
+    void resolveDesignSystemFolder(scopedDesignSystemId)
+      .then((binding) => {
+        if (!cancelled && binding?.root) {
+          setRememberedFolder(binding.root);
+        }
+      })
+      .catch(() => {
+        // Ignore resolution failures; user can still pick a folder manually.
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [localMachine, scopedDesignSystemId, rememberedFolder, folderCleared]);
+
+  const handleChangeRememberedFolder = async () => {
+    agentErr.clearError();
+    try {
+      const picked = await pickImportFolder();
+      if (!picked) return;
+      saveRememberedFolder(picked, folderKeys);
+      setRememberedFolder(picked);
+      setFolderCleared(false);
+    } catch (e) {
+      agentErr.setError(translateLocalError(e, 'Could not choose folder'));
+    }
+  };
+
+  const handleClearRememberedFolder = () => {
+    clearRememberedFolder(folderKeys);
+    setRememberedFolder(null);
+    setFolderCleared(true);
+  };
+
   // Whether `gh` or `glab` can open the request. Without it, the agent pushes
   // the branch and the user opens the request.
   const [cliCheck, setCliCheck] = React.useState<
@@ -209,8 +287,8 @@ export const HandoffModal: React.FC<{
     cliCheck.state === 'done' && cliCheck.status.installed && cliCheck.status.signedIn;
 
   const selectedStateIds = React.useMemo(
-    () => (scope.kind === 'states' ? scope.ids : undefined),
-    [scope],
+    () => (activeScope.kind === 'states' ? activeScope.ids : undefined),
+    [activeScope],
   );
 
   const buildAgentTask = React.useCallback(
@@ -218,9 +296,9 @@ export const HandoffModal: React.FC<{
       kind: (kind === 'local-folder' || changeRequestHost ? 'handoff_code' : 'handoff_plan') as
         | 'handoff_code'
         | 'handoff_plan',
-      projectId: scope.kind === 'components' ? undefined : projectId,
+      projectId: activeScope.kind === 'components' ? undefined : projectId,
       designSystemId:
-        scope.kind === 'components' ? scope.designSystemId : scopedDesignSystemId,
+        activeScope.kind === 'components' ? activeScope.designSystemId : scopedDesignSystemId,
       selectedStateIds,
       prompt: brief.trim() || undefined,
       changeRequest: changeRequestHost
@@ -238,11 +316,12 @@ export const HandoffModal: React.FC<{
       // The agent builds only these, so it does not add navigation the
       // journey does not have.
       transitions:
-        scope.kind !== 'components' && project
+        activeScope.kind !== 'components' && project
           ? handoffTransitionLines(project, selectedStateIds)
           : undefined,
     }),
     [
+      activeScope,
       brief,
       project,
       chosenAssetsFolder,
@@ -251,7 +330,6 @@ export const HandoffModal: React.FC<{
       kind,
       projectId,
       ref,
-      scope,
       scopedDesignSystemId,
       selectedStateIds,
       verifyCommand,
@@ -269,6 +347,11 @@ export const HandoffModal: React.FC<{
         workspaceRef,
         task: buildAgentTask(),
       });
+      if (folder) {
+        saveRememberedFolder(folder, folderKeys);
+        setRememberedFolder(folder);
+        setFolderCleared(false);
+      }
       setAgentRun(snap);
     } catch (e) {
       agentErr.setError(translateLocalError(e, 'Could not start coding agent'));
@@ -285,12 +368,35 @@ export const HandoffModal: React.FC<{
     }
     agentErr.clearError();
     setBusyClientId(client.id);
+    setCopiedPlan(false);
     try {
+      if (rememberedFolder) {
+        try {
+          const snap = await startLocalAgentImport({
+            client: client.id,
+            folder: rememberedFolder,
+            workspaceRef,
+            task: buildAgentTask(),
+          });
+          saveRememberedFolder(rememberedFolder, folderKeys);
+          setAgentRun(snap);
+          setBusyClientId(null);
+          return;
+        } catch (err) {
+          if (!String(err).includes('NEEDS_REPICK')) {
+            throw err;
+          }
+          // Ad-hoc remembered folder needs re-authorization after desktop restart.
+        }
+      }
       const folder = await pickImportFolder();
       if (!folder) {
         setBusyClientId(null);
         return;
       }
+      saveRememberedFolder(folder, folderKeys);
+      setRememberedFolder(folder);
+      setFolderCleared(false);
       await startAgentHandoff(client.id, folder);
     } catch (e) {
       agentErr.setError(translateLocalError(e, 'Could not start coding agent'));
@@ -309,7 +415,7 @@ export const HandoffModal: React.FC<{
 
   const handleDownloadMarkdownPlan = (markdown: string) => {
     const base =
-      scope.kind === 'components'
+      activeScope.kind === 'components'
         ? 'component-edits-plan'
         : (project?.slug || project?.name || 'handoff-plan')
             .toLowerCase()
@@ -366,8 +472,8 @@ export const HandoffModal: React.FC<{
   const coordsReady = kind === 'linear' ? !!teamId : kind === 'notion' ? !!parentId : true;
   const workerNeedsKey = !agentRoute.loading && agentRoute.route === 'needsKey';
   const workerMcpPrompt =
-    scope.kind === 'components'
-      ? `${writesCode ? 'Implement' : 'Write an implementation plan for'} pending component edits on Statecraft designSystemId ${scope.designSystemId}`
+    activeScope.kind === 'components'
+      ? `${writesCode ? 'Implement' : 'Write an implementation plan for'} pending component edits on Statecraft designSystemId ${activeScope.designSystemId}`
       : projectId
         ? `${writesCode ? 'Implement' : 'Write an implementation plan for'} Statecraft project ${projectId}`
         : undefined;
@@ -401,9 +507,13 @@ export const HandoffModal: React.FC<{
         allowDependencyChanges: writesCode ? allowDeps : undefined,
         assetsFolder: writesCode ? chosenAssetsFolder ?? undefined : undefined,
       },
-      scope,
+      activeScope,
     );
   };
+
+  const needsFolderForAgent =
+    kind === 'local-folder' || changeRequestHost !== null || groundInFolder;
+  const rememberedBasename = rememberedFolder ? folderBasename(rememberedFolder) : null;
 
   return (
     <OutboundModalShell
@@ -421,7 +531,7 @@ export const HandoffModal: React.FC<{
             ? `Your coding agent works on a copy of the folder on ${folderImportPlace()}. Statecraft shows you its changes and writes them to your folder only if you approve.`
             : changeRequestHost
               ? `Runs your coding agent on ${folderImportPlace()}. It commits to a new branch and pushes it with your own git credentials.`
-              : 'Runs locally with your coding agent via Statecraft MCP — no extra Anthropic API key required.'
+              : 'Runs locally with your coding agent via Statecraft MCP — no extra LLM API key required.'
           : kind === 'local-folder'
             ? `Writes into your working tree on ${folderImportPlace()}. Nothing is committed, and your existing files are backed up first.`
             : KIND_FOOTER_NOTE[kind]
@@ -533,11 +643,16 @@ export const HandoffModal: React.FC<{
             />
           ) : null}
 
-          <Stack gap={1.5}>
-            <FieldLabel>What to hand off</FieldLabel>
-            <Text size="sm" tone="primary">{scopeSummary}</Text>
-            {conflict ? <Text size="xs" tone="warning">{conflict}</Text> : null}
-          </Stack>
+          <HandoffScopeField
+            canSwitch={canSwitchScope}
+            activeScope={activeScope}
+            projectFrameCount={project?.states.length ?? 0}
+            selectableFrameIds={selectableFrameIds}
+            statesScopeConflict={statesScopeConflict}
+            scopeSummary={scopeSummary}
+            conflict={conflict}
+            onChange={setActiveScope}
+          />
 
           <Field
             label={
@@ -613,6 +728,38 @@ export const HandoffModal: React.FC<{
             />
           ) : null}
 
+          {needsFolderForAgent && rememberedFolder ? (
+            <Stack gap={1.5}>
+              <FieldLabel>Target folder</FieldLabel>
+              <Row gap={2} align="center" justify="between">
+                <Row gap={1.5} align="center">
+                  <Icon name="folder" size={14} tone="secondary" />
+                  <Text as="code" mono size="xs" truncate>
+                    {compactFolderPath(rememberedFolder)}
+                  </Text>
+                </Row>
+                <Row gap={1}>
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    onClick={() => void handleChangeRememberedFolder()}
+                    disabled={busyClientId !== null}
+                  >
+                    Change…
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    onClick={handleClearRememberedFolder}
+                    disabled={busyClientId !== null}
+                  >
+                    Clear
+                  </Button>
+                </Row>
+              </Row>
+            </Stack>
+          ) : null}
+
           <McpCodingAgentsCard
             onPickAndRun={(client) => void handleLaunchCodingAgent(client)}
             busyClientId={busyClientId}
@@ -623,15 +770,21 @@ export const HandoffModal: React.FC<{
             }
             runActionLabel={
               kind === 'local-folder'
-                ? 'Choose folder & apply…'
+                ? rememberedBasename
+                  ? `Apply to ${rememberedBasename}`
+                  : 'Choose folder & apply…'
                 : changeRequestHost
-                  ? 'Choose folder…'
+                  ? rememberedBasename
+                    ? `Run in ${rememberedBasename}`
+                    : 'Choose folder…'
                   : groundInFolder
-                  ? 'Choose folder & plan…'
-                  : 'Generate plan'
+                    ? rememberedBasename
+                      ? `Plan in ${rememberedBasename}`
+                      : 'Choose folder & plan…'
+                    : 'Generate plan'
             }
             busyActionLabel={
-              kind === 'markdown' && !groundInFolder
+              !needsFolderForAgent || rememberedFolder
                 ? 'Starting…'
                 : 'Choosing folder…'
             }
@@ -643,8 +796,8 @@ export const HandoffModal: React.FC<{
                 size="sm"
                 label="Ask your coding agent"
                 value={
-                  (scope.kind === 'components'
-                    ? `${kind === 'local-folder' || changeRequestHost ? 'Implement' : 'Write an implementation plan for'} pending component edits on Statecraft designSystemId ${scope.designSystemId}`
+                  (activeScope.kind === 'components'
+                    ? `${kind === 'local-folder' || changeRequestHost ? 'Implement' : 'Write an implementation plan for'} pending component edits on Statecraft designSystemId ${activeScope.designSystemId}`
                     : `${kind === 'local-folder' || changeRequestHost ? 'Implement' : 'Write an implementation plan for'} Statecraft project ${projectId}`) +
                   (changeRequestHost
                     ? `, then commit it to a new branch, push it and open a ${requestName}`
@@ -674,13 +827,16 @@ export const HandoffModal: React.FC<{
             ]}
           />
         ) : null}
-        {/* What to hand off — decided in the popover, restated here so the modal
-            isn't context-free. Change it by closing and re-picking. */}
-        <Stack gap={1.5}>
-          <FieldLabel>What to hand off</FieldLabel>
-          <Text size="sm" tone="primary">{scopeSummary}</Text>
-          {conflict ? <Text size="xs" tone="warning">{conflict}</Text> : null}
-        </Stack>
+        <HandoffScopeField
+          canSwitch={canSwitchScope}
+          activeScope={activeScope}
+          projectFrameCount={project?.states.length ?? 0}
+          selectableFrameIds={selectableFrameIds}
+          statesScopeConflict={statesScopeConflict}
+          scopeSummary={scopeSummary}
+          conflict={conflict}
+          onChange={setActiveScope}
+        />
 
         {/* Optional shaping — what the frames *are*, so the agent doesn't guess
             (an update to an existing component reads a lot like a new page). */}
@@ -940,5 +1096,78 @@ function ChangeRequestCliNotice({
       }
       actions={checkAgain}
     />
+  );
+}
+
+/** Scope selector allowing switching between whole project and selected frames in-modal. */
+function HandoffScopeField({
+  canSwitch,
+  activeScope,
+  projectFrameCount,
+  selectableFrameIds,
+  statesScopeConflict,
+  scopeSummary,
+  conflict,
+  onChange,
+}: {
+  canSwitch: boolean;
+  activeScope: HandoffScope;
+  projectFrameCount: number;
+  selectableFrameIds: string[];
+  statesScopeConflict: string | null;
+  scopeSummary: string;
+  conflict: string | null;
+  onChange: (next: HandoffScope) => void;
+}) {
+  const hasSelectableFrames = selectableFrameIds.length > 0;
+  const statesDisabled = !hasSelectableFrames || !!statesScopeConflict;
+  const currentKind = activeScope.kind === 'states' ? 'states' : 'project';
+
+  const handleSegmentChange = (next: 'project' | 'states') => {
+    if (next === 'project') {
+      onChange({ kind: 'project' });
+      return;
+    }
+    if (statesDisabled) return;
+    onChange({ kind: 'states', ids: selectableFrameIds });
+  };
+
+  return (
+    <Stack gap={1.5}>
+      <FieldLabel>What to hand off</FieldLabel>
+      {canSwitch ? (
+        <SegmentedControl<'project' | 'states'>
+          label="What to hand off"
+          value={currentKind}
+          onChange={handleSegmentChange}
+          options={[
+            {
+              value: 'project',
+              label: `Whole project (${projectFrameCount})`,
+            },
+            {
+              value: 'states',
+              label: hasSelectableFrames
+                ? statesScopeConflict
+                  ? `Selected frames (${selectableFrameIds.length} — unavailable)`
+                  : `Selected frames (${selectableFrameIds.length})`
+                : 'Selected frames (none selected)',
+            },
+          ]}
+        />
+      ) : null}
+      <Text size="sm" tone="primary">
+        {scopeSummary}
+      </Text>
+      {conflict ? (
+        <Text size="xs" tone="warning">
+          {conflict}
+        </Text>
+      ) : canSwitch && statesScopeConflict && currentKind === 'project' ? (
+        <Text size="xs" tone="secondary">
+          Selected frames unavailable: {statesScopeConflict}
+        </Text>
+      ) : null}
+    </Stack>
   );
 }

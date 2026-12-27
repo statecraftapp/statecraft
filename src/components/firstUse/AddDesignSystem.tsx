@@ -30,6 +30,7 @@ import { RepoUrlFields } from '../git/RepoUrlFields';
 import { CodingAgentImportPanel } from '../imports/CodingAgentImportPanel';
 import { EMPTY_REPO_URL, isRepoUrl } from '../git/repoUrl';
 import {
+  Button,
   CopyField,
   Disclosure,
   Divider,
@@ -56,22 +57,48 @@ import { ChoiceRow } from '../../ui/FirstUse/FirstUse';
  * kept in localStorage. After a reload this screen finds the run again rather
  * than offering to start a second import.
  */
-function localRunKey(workspaceId: string): string {
+export function localRunKey(workspaceId: string): string {
   return `statecraft:firstUseLocalRun:${workspaceId}`;
+}
+
+function localRepoKey(workspaceId: string): string {
+  return `statecraft:firstUseLocalRepo:${workspaceId}`;
+}
+
+function readStoredRepo(workspaceId: string): { url: string; branch: string | undefined } | undefined {
+  try {
+    const raw = localStorage.getItem(localRepoKey(workspaceId));
+    if (!raw) return undefined;
+    const parsed = JSON.parse(raw) as { url?: unknown; branch?: unknown };
+    if (typeof parsed.url !== 'string' || !parsed.url) return undefined;
+    return {
+      url: parsed.url,
+      branch: typeof parsed.branch === 'string' && parsed.branch ? parsed.branch : undefined,
+    };
+  } catch {
+    return undefined;
+  }
 }
 
 export function AddDesignSystem({
   workspaceId,
   onPickSource,
+  onPickFolderKey,
+  onRegisterManifest,
   onUsePlainHtml,
+  onOpenProjects,
+  onLocalRunActiveChange,
 }: {
   workspaceId: Id<'workspaces'>;
   onPickSource: (source: ImportSource) => void;
+  onPickFolderKey?: () => void;
+  onRegisterManifest?: () => void;
   onUsePlainHtml: () => void;
+  onOpenProjects?: () => void;
+  onLocalRunActiveChange?: (active: boolean) => void;
 }) {
   const localMachine = canManageLocalMachine();
   const localMode = runtimeConfig().localMode;
-  const isLocalFirstUse = localMachine || localMode;
   const { rows } = useImportSources();
   const workspaces = useQuery(api.workspaces.list);
 
@@ -85,17 +112,54 @@ export function AddDesignSystem({
   const repoReady = isRepoUrl(repo.url);
   const repoArg = repoReady ? { url: repo.url.trim(), branch: repo.branch.trim() || undefined } : undefined;
   // Retrying a repository import fetches it again rather than reusing the folder.
-  const [lastRepo, setLastRepo] = useState<typeof repoArg>(undefined);
+  const [lastRepo, setLastRepoState] = useState<typeof repoArg>(() =>
+    localMachine ? readStoredRepo(workspaceId) : undefined,
+  );
+
+  const setLastRepo = (target: typeof repoArg) => {
+    try {
+      if (target) localStorage.setItem(localRepoKey(workspaceId), JSON.stringify(target));
+      else localStorage.removeItem(localRepoKey(workspaceId));
+    } catch {
+      // Ignore storage errors (private browsing / restricted storage).
+    }
+    setLastRepoState(target);
+  };
 
   const setActiveRun = (snap: LocalAgentRunSnapshot | null) => {
-    if (snap) localStorage.setItem(localRunKey(workspaceId), snap.runId);
-    else localStorage.removeItem(localRunKey(workspaceId));
+    if (snap) {
+      try {
+        localStorage.setItem(localRunKey(workspaceId), snap.runId);
+      } catch {
+        // Ignore storage errors.
+      }
+      onLocalRunActiveChange?.(true);
+    } else {
+      try {
+        localStorage.removeItem(localRunKey(workspaceId));
+        localStorage.removeItem(localRepoKey(workspaceId));
+      } catch {
+        // Ignore storage errors.
+      }
+      setLastRepoState(undefined);
+      onLocalRunActiveChange?.(false);
+    }
     setActiveRunState(snap);
   };
 
   useEffect(() => {
-    const runId = localMachine ? localStorage.getItem(localRunKey(workspaceId)) : null;
-    if (!runId) return;
+    let runId: string | null = null;
+    if (localMachine) {
+      try {
+        runId = localStorage.getItem(localRunKey(workspaceId));
+      } catch {
+        runId = null;
+      }
+    }
+    if (!runId) {
+      onLocalRunActiveChange?.(false);
+      return;
+    }
     let cancelled = false;
     getLocalAgentImport(runId)
       .then((snap) => {
@@ -103,20 +167,40 @@ export function AddDesignSystem({
         // Gone (the app restarted), cancelled or finished: start again from
         // this screen. A finished import has published, so StartRoute will
         // already have moved on if its design system still exists.
-        if (snap && (snap.state === 'running' || snap.state === 'failed' || snap.state === 'launched_external')) {
+        if (snap && (snap.state === 'running' || snap.state === 'launched_external')) {
           setActiveRunState(snap);
+          onLocalRunActiveChange?.(true);
+        } else if (snap && snap.state === 'failed') {
+          setActiveRunState(snap);
+          // Do not let a failed run block StartRoute from advancing if the user
+          // completed the import via terminal MCP.
+          onLocalRunActiveChange?.(false);
         } else {
-          localStorage.removeItem(localRunKey(workspaceId));
+          try {
+            localStorage.removeItem(localRunKey(workspaceId));
+            localStorage.removeItem(localRepoKey(workspaceId));
+          } catch {
+            // Ignore storage errors.
+          }
+          onLocalRunActiveChange?.(false);
         }
       })
-      .catch(() => localStorage.removeItem(localRunKey(workspaceId)))
+      .catch(() => {
+        try {
+          localStorage.removeItem(localRunKey(workspaceId));
+          localStorage.removeItem(localRepoKey(workspaceId));
+        } catch {
+          // Ignore storage errors.
+        }
+        if (!cancelled) onLocalRunActiveChange?.(false);
+      })
       .finally(() => {
         if (!cancelled) setRestoring(false);
       });
     return () => {
       cancelled = true;
     };
-  }, [localMachine, workspaceId]);
+  }, [localMachine, onLocalRunActiveChange, workspaceId]);
 
   const workspaceRef =
     workspaces?.find((w) => w._id === workspaceId)?.slug ?? workspaceId;
@@ -191,9 +275,40 @@ export function AddDesignSystem({
         onRetry={(clientId, folder) =>
           void (lastRepo ? runWithRepo(clientId, lastRepo) : runWithFolder(clientId, folder))
         }
+        onSnapshotChange={(next) => {
+          if (next.state === 'failed' || next.state === 'cancelled') {
+            onLocalRunActiveChange?.(false);
+          }
+        }}
+        onOpenProjects={
+          onOpenProjects
+            ? () => {
+                setActiveRun(null);
+                onOpenProjects();
+              }
+            : undefined
+        }
       />
     );
   }
+
+  const folderNoAgentsFallback = onPickFolderKey ? (
+    <Button size="sm" variant="ghost" onClick={onPickFolderKey}>
+      {localMode
+        ? 'Use an LLM API key or Ollama instead →'
+        : 'Use an LLM API key instead →'}
+    </Button>
+  ) : undefined;
+
+  const repoNoAgentsFallback = (
+    <Button size="sm" variant="ghost" onClick={() => onPickSource('github')}>
+      {localMode
+        ? 'Use an LLM API key or Ollama instead →'
+        : 'Use an LLM API key instead →'}
+    </Button>
+  );
+
+  const remoteRows = rows.filter((row) => row.source !== 'folder');
 
   return (
     <FirstUseShell
@@ -220,6 +335,7 @@ export function AddDesignSystem({
               <McpCodingAgentsCard
                 onPickAndRun={(client) => void handlePickAndRun(client)}
                 busyClientId={busyClientId}
+                noAgentsFallback={folderNoAgentsFallback}
               />
               <Disclosure summary="Already working in an open terminal or another MCP client?">
                 <Stack gap={2} paddingTop={2}>
@@ -247,6 +363,7 @@ export function AddDesignSystem({
                     void runWithRepo(client.id, repoArg);
                   }}
                   busyClientId={busyClientId}
+                  noAgentsFallback={repoNoAgentsFallback}
                 />
               </Stack>
             </Disclosure>
@@ -273,6 +390,7 @@ export function AddDesignSystem({
                   void runWithRepo(client.id, repoArg);
                 }}
                 busyClientId={busyClientId}
+                noAgentsFallback={repoNoAgentsFallback}
               />
               <Disclosure summary="Already working in an open terminal or another MCP client?">
                 <Stack gap={2} paddingTop={2}>
@@ -294,6 +412,7 @@ export function AddDesignSystem({
                 <McpCodingAgentsCard
                   onPickAndRun={(client) => void handlePickAndRun(client)}
                   busyClientId={busyClientId}
+                  noAgentsFallback={folderNoAgentsFallback}
                 />
               </Stack>
             </Disclosure>
@@ -305,41 +424,77 @@ export function AddDesignSystem({
           <CodingAgentImportPanel workspaceId={workspaceId} kind="designSystem" watch={false} />
         )}
 
-        {!isLocalFirstUse ? (
-          <Disclosure summary="Import on this server instead">
+        {localMode ? (
+          <Disclosure summary="Import with an LLM API key or Ollama instead">
             <Stack gap={2.5} paddingTop={2}>
               <GroupedList>
-                {rows
-                  .filter((row) => row.source !== 'folder')
-                  .map((row) => (
-                    <ChoiceRow
-                      key={row.source}
-                      mark={importSourceTile(row.source)}
-                      title={IMPORT_SOURCE_LABEL[row.source]}
-                      status={row.detail}
-                      trailing={importSourceTrailing(row)}
-                      onClick={() => onPickSource(row.source)}
-                    />
-                  ))}
+                {onPickFolderKey ? (
+                  <ChoiceRow
+                    mark={importSourceTile('folder')}
+                    title={IMPORT_SOURCE_LABEL.folder}
+                    status="Read a local folder with your own API key or Ollama"
+                    onClick={onPickFolderKey}
+                  />
+                ) : null}
+                {remoteRows.map((row) => (
+                  <ChoiceRow
+                    key={row.source}
+                    mark={importSourceTile(row.source)}
+                    title={IMPORT_SOURCE_LABEL[row.source]}
+                    status={row.detail}
+                    trailing={importSourceTrailing(row)}
+                    onClick={() => onPickSource(row.source)}
+                  />
+                ))}
               </GroupedList>
             </Stack>
           </Disclosure>
-        ) : null}
+        ) : (
+          <Disclosure summary="Import on this server instead">
+            <Stack gap={2.5} paddingTop={2}>
+              <GroupedList>
+                {remoteRows.map((row) => (
+                  <ChoiceRow
+                    key={row.source}
+                    mark={importSourceTile(row.source)}
+                    title={IMPORT_SOURCE_LABEL[row.source]}
+                    status={row.detail}
+                    trailing={importSourceTrailing(row)}
+                    onClick={() => onPickSource(row.source)}
+                  />
+                ))}
+              </GroupedList>
+            </Stack>
+          </Disclosure>
+        )}
 
         <Stack gap={3}>
           <Divider />
           <Stack gap={1.5}>
-            {isLocalFirstUse ? (
+            {localMachine ? (
               <Text as="p" size="xs" tone="secondary">
                 Already have a <code>statecraft.yaml</code> in a local repo?{' '}
-                <TextLink asChild>
-                  <Link
-                    to="/w/$workspaceId/design-systems"
-                    params={{ workspaceId }}
+                {onRegisterManifest ? (
+                  <TextLink
+                    href="#manifest"
+                    onClick={(e) => {
+                      e.preventDefault();
+                      onRegisterManifest();
+                    }}
                   >
                     Connect it directly →
-                  </Link>
-                </TextLink>
+                  </TextLink>
+                ) : (
+                  <TextLink asChild>
+                    <Link
+                      to="/w/$workspaceId/start"
+                      params={{ workspaceId }}
+                      search={{ view: 'manifest' }}
+                    >
+                      Connect it directly →
+                    </Link>
+                  </TextLink>
+                )}
               </Text>
             ) : null}
             <Text as="p" size="xs" tone="tertiary">

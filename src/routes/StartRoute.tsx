@@ -1,21 +1,33 @@
 import { useNavigate, useParams, useSearch } from '@tanstack/react-router';
-import { useEffect } from 'react';
+import { useEffect, useState } from 'react';
 import { useQuery } from '../../server/runtime/react';
 import { api } from '../../backend/_generated/api';
 import type { Id } from '../../backend/_generated/dataModel';
+import { useWorkspaceRole } from '../hooks/useWorkspaceRole';
 import { canImportFolder } from '../lib/folderImport';
+import { canManageLocalMachine } from '../lib/localMachine';
 import { isSelectableDesignSystem } from '../adapters/designSystemVisibility';
 import type { ImportSource } from '../components/git/importSources';
-import { AddDesignSystem } from '../components/firstUse/AddDesignSystem';
+import { AddDesignSystem, localRunKey } from '../components/firstUse/AddDesignSystem';
 import { BuildingOrReady } from '../components/firstUse/BuildingOrReady';
 import { StartWithPlainHtml } from '../components/firstUse/StartWithPlainHtml';
 import { ConnectAFolder } from '../components/firstUse/ConnectAFolder';
 import { ConnectYourCode } from '../components/firstUse/ConnectYourCode';
 import { NeedsApproval } from '../components/firstUse/NeedsApproval';
 import { FolderFromTheTerminal } from '../components/firstUse/FolderFromTheTerminal';
+import { RegisterLocalManifest } from '../components/firstUse/RegisterLocalManifest';
 import { runtimeConfig } from '../lib/runtimeConfig';
 import { firstUseFolderStep } from '../components/imports/modeCopy';
 import { PendingInvitesBanner } from './HomeRoute';
+
+function readLocalRunActive(workspaceId: string): boolean {
+  if (!canManageLocalMachine()) return false;
+  try {
+    return localStorage.getItem(localRunKey(workspaceId)) !== null;
+  } catch {
+    return false;
+  }
+}
 
 /**
  * First use — a full-screen flow that lives outside the app IA.
@@ -34,10 +46,27 @@ export function StartRoute() {
   const wsId = workspaceId as Id<'workspaces'>;
   const search = useSearch({ from: '/w/$workspaceId/start' });
   const navigate = useNavigate();
+  const role = useWorkspaceRole(wsId);
+  const canEdit = role !== undefined && role !== 'viewer';
+
+  const [localRunActive, setLocalRunActive] = useState(() => readLocalRunActive(wsId));
+
+  useEffect(() => {
+    setLocalRunActive(readLocalRunActive(wsId));
+  }, [wsId]);
+
+  useEffect(() => {
+    if (role !== 'viewer') return;
+    void navigate({
+      to: '/w/$workspaceId',
+      params: { workspaceId },
+      replace: true,
+    });
+  }, [role, navigate, workspaceId]);
 
   const go = (next: {
     source?: ImportSource;
-    view?: 'plain-html' | 'approval';
+    view?: 'plain-html' | 'approval' | 'folder-key' | 'manifest';
     run?: string;
   }) =>
     navigate({
@@ -53,58 +82,72 @@ export function StartRoute() {
       ? 'plainHtml'
       : search.view === 'approval'
         ? 'approval'
-        : search.source === 'folder'
-          ? // In Local mode the coding agent on this computer imports the
-            // folder, so this shows the first screen, which asks for it.
-            ({ agent: 'ask', folder: 'folder', download: 'download' } as const)[
-              firstUseFolderStep(runtimeConfig().localMode, canImportFolder())
-            ]
-          : search.source
-            ? 'connect'
-            : 'ask';
+        : search.view === 'folder-key'
+          ? canImportFolder()
+            ? 'folder'
+            : 'download'
+          : search.view === 'manifest'
+            ? canManageLocalMachine()
+              ? 'manifest'
+              : 'ask'
+            : search.source === 'folder'
+              ? // In Local mode the coding agent on this computer imports the
+                // folder, so this shows the first screen, which asks for it.
+                ({ agent: 'ask', folder: 'folder', download: 'download' } as const)[
+                  firstUseFolderStep(runtimeConfig().localMode, canImportFolder())
+                ]
+              : search.source
+                ? 'connect'
+                : 'ask';
 
   // Resume. The step lives in the query string, which survives a reload but not
   // a fresh launch of the app: reopening lands on `/`, and the gate sends you to
   // a bare `/start` — asking you to import your components while your import is
   // still running. Only the first screen resumes, so every explicit navigation
   // within the flow (including Back) still does what it says.
+  // Gated on `!localRunActive` so an in-app coding-agent run is never hijacked
+  // mid-stream.
   const resumable = useQuery(
     api.designSystemImports.resumableForFirstUse,
-    step === 'ask' ? { workspaceId: wsId } : 'skip',
+    canEdit && step === 'ask' && !localRunActive ? { workspaceId: wsId } : 'skip',
   );
 
   // Live exit when a connected coding agent publishes a design system via
   // `statecraft mcp` (`publish_local_design_system`) or `statecraft design-system add`:
   // as soon as a selectable design system lands in the workspace, transition
   // straight into Projects with no manual reload.
+  // Also gated on `!localRunActive` so an in-app run finishes with its explicit
+  // "Open Projects" CTA instead of abruptly unmounting mid-stream.
   const dsRows = useQuery(
     api.designSystems.listSlimForWorkspace,
-    step === 'ask' ? { workspaceId: wsId } : 'skip',
+    canEdit && step === 'ask' && !localRunActive ? { workspaceId: wsId } : 'skip',
   );
   const hasDesignSystem = dsRows?.some(isSelectableDesignSystem) ?? false;
 
   useEffect(() => {
-    if (step !== 'ask' || !hasDesignSystem) return;
+    if (!canEdit || step !== 'ask' || localRunActive || !hasDesignSystem) return;
     void navigate({
       to: '/w/$workspaceId',
       params: { workspaceId },
       replace: true,
     });
-  }, [step, hasDesignSystem, navigate, workspaceId]);
+  }, [canEdit, step, localRunActive, hasDesignSystem, navigate, workspaceId]);
 
   useEffect(() => {
-    if (step !== 'ask' || hasDesignSystem || !resumable) return;
+    if (!canEdit || step !== 'ask' || localRunActive || hasDesignSystem || !resumable) return;
     void navigate({
       to: '/w/$workspaceId/start',
       params: { workspaceId },
       search: { run: resumable.runId },
       replace: true,
     });
-  }, [step, hasDesignSystem, resumable, navigate, workspaceId]);
+  }, [canEdit, step, localRunActive, hasDesignSystem, resumable, navigate, workspaceId]);
+
+  if (role === undefined || role === 'viewer') return null;
 
   // Undecided, or about to redirect. A beat of blank beats flashing "Import
   // your components" at someone whose import is already running or finished.
-  if (step === 'ask' && (resumable !== null || hasDesignSystem)) return null;
+  if (step === 'ask' && !localRunActive && (resumable !== null || hasDesignSystem)) return null;
 
   if (step === 'run') {
     return (
@@ -135,6 +178,18 @@ export function StartRoute() {
         onBack={() => go({ source: 'github' })}
         onUsePlainHtml={() => go({ view: 'plain-html' })}
         onUsePublicRepo={() => go({ source: 'github' })}
+      />
+    );
+  }
+
+  if (step === 'manifest') {
+    return (
+      <RegisterLocalManifest
+        workspaceId={wsId}
+        onBack={() => go({})}
+        onOpenProjects={() =>
+          navigate({ to: '/w/$workspaceId', params: { workspaceId }, replace: true })
+        }
       />
     );
   }
@@ -180,9 +235,17 @@ export function StartRoute() {
     <>
       {!runtimeConfig().localMode && <PendingInvitesBanner />}
       <AddDesignSystem
+        key={wsId}
         workspaceId={wsId}
         onPickSource={(source) => go({ source })}
+        onPickFolderKey={() => go({ view: 'folder-key' })}
+        onRegisterManifest={() => go({ view: 'manifest' })}
         onUsePlainHtml={() => go({ view: 'plain-html' })}
+        onLocalRunActiveChange={setLocalRunActive}
+        onOpenProjects={() => {
+          setLocalRunActive(false);
+          void navigate({ to: '/w/$workspaceId', params: { workspaceId }, replace: true });
+        }}
       />
     </>
   );

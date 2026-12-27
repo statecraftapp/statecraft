@@ -3,6 +3,7 @@ import type { LocalAgentRunSnapshot } from '../../lib/desktopTypes';
 export function localAgentImportCopy(
   snap: LocalAgentRunSnapshot,
   companionServerHost?: string | null,
+  hasOpenProjectsAction = false,
 ): { heading: string; lede: string; succeededStatusText: string } {
   const heading =
     snap.state === 'succeeded'
@@ -19,7 +20,9 @@ export function localAgentImportCopy(
     snap.state === 'succeeded'
       ? companionServerHost
         ? `Published to ${companionServerHost}. Any open browser tab on the team server advances automatically.`
-        : 'Opening Projects with your real components ready on the canvas.'
+        : hasOpenProjectsAction
+          ? 'Your real components are ready on the canvas.'
+          : 'Opening Projects with your real components ready on the canvas.'
       : snap.state === 'failed'
         ? 'Review the error below, or try again.'
         : snap.state === 'cancelled'
@@ -34,7 +37,9 @@ export function localAgentImportCopy(
 
   const succeededStatusText = companionServerHost
     ? `Live rebuilds registered on this Mac for ${companionServerHost}.`
-    : 'Opening Projects…';
+    : hasOpenProjectsAction
+      ? 'Import complete'
+      : 'Opening Projects…';
 
   return { heading, lede, succeededStatusText };
 }

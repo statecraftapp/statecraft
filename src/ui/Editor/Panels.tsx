@@ -212,14 +212,22 @@ export function PreviewPlaceholder({ spinning }: { spinning: boolean }) {
   )
 }
 
-/** The code editor's scroll box; the error bar sticks to its top. */
+/** The code editor's flex host; the error bar sits pinned above the CodeMirror scroller. */
 export const CodeScroll = forwardRef<HTMLDivElement, { children: ReactNode }>(function CodeScroll({ children }, ref) {
   return <div ref={ref} className={s.codeScroll}>{children}</div>
 })
 
-/** A syntax error pinned over the code: where, then the message. */
-export const CodeErrorBar = forwardRef<HTMLDivElement, { location: ReactNode; message: ReactNode; title?: string }>(
-  function CodeErrorBar({ location, message, title }, ref) {
+/** A syntax or security error pinned over the code: where, then the message. */
+export const CodeErrorBar = forwardRef<HTMLDivElement, { location: ReactNode; message: ReactNode; title?: string; onClick?: () => void }>(
+  function CodeErrorBar({ location, message, title, onClick }, ref) {
+    if (onClick) {
+      return (
+        <button type="button" className={cx(s.codeError, s.codeErrorInteractive)} title={title} onClick={onClick}>
+          <span className={s.codeErrorWhere}>{location}</span>
+          <span className={s.codeErrorMessage}>{message}</span>
+        </button>
+      )
+    }
     return (
       <div ref={ref} className={s.codeError} title={title}>
         <span className={s.codeErrorWhere}>{location}</span>
@@ -228,11 +236,6 @@ export const CodeErrorBar = forwardRef<HTMLDivElement, { location: ReactNode; me
     )
   },
 )
-
-/** A brief accent wash over the lines of the selected element. Remount (new `key`) to replay. */
-export function CodeFlash({ top, height }: { top: number; height: number }) {
-  return <div className={s.codeFlash} style={{ top, height }} />
-}
 
 /** The keyboard-shortcut sheet: groups in a responsive grid and a footnote. */
 export function ShortcutSheet({ footnote, children }: { footnote?: ReactNode; children: ReactNode }) {

@@ -27,6 +27,7 @@ import {
   type LocalAgentRunSnapshot,
   type McpClientStatus,
 } from '../../lib/localMachine';
+import { canImportFolder } from '../../lib/folderImport';
 import { runtimeConfig } from '../../lib/runtimeConfig';
 import { folderFirst, folderSourceNote, serverImportMeta } from '../imports/modeCopy';
 import {
@@ -193,6 +194,27 @@ export function LocalAgentDsImportForm({
 
   const remoteRows = rows.filter((r) => r.source !== 'folder');
   const askFolderFirst = folderFirst(isLocalOnly, source);
+  const folderImportAllowed = canImportFolder();
+
+  const repoNoAgentsFallback = (
+    <Button
+      size="sm"
+      variant="ghost"
+      onClick={() => onPickServerSource(source && source !== 'folder' ? source : 'github')}
+    >
+      {isLocalOnly
+        ? 'Use an LLM API key or Ollama instead →'
+        : 'Use an LLM API key instead →'}
+    </Button>
+  );
+
+  const folderNoAgentsFallback = folderImportAllowed ? (
+    <Button size="sm" variant="ghost" onClick={() => onPickServerSource('folder')}>
+      {isLocalOnly
+        ? 'Use an LLM API key or Ollama instead →'
+        : 'Use an LLM API key instead →'}
+    </Button>
+  ) : undefined;
 
   const repoFields = (
     <>
@@ -207,6 +229,7 @@ export function LocalAgentDsImportForm({
           void startWithRepo(client.id, repoArg);
         }}
         busyClientId={busyClientId}
+        noAgentsFallback={repoNoAgentsFallback}
       />
     </>
   );
@@ -216,6 +239,7 @@ export function LocalAgentDsImportForm({
       <McpCodingAgentsCard
         onPickAndRun={(client) => void handlePickAndRun(client)}
         busyClientId={busyClientId}
+        noAgentsFallback={folderNoAgentsFallback}
       />
       <Text size="xs" tone="secondary">
         Or ask inside the folder:
@@ -279,9 +303,35 @@ export function LocalAgentDsImportForm({
           </>
         )}
 
-        {/* In local mode the server import is offered only to someone who
-            picked a repository source from the import menu. */}
-        {(!isLocalOnly || (source !== undefined && source !== 'folder')) && remoteRows.length > 0 ? (
+        {isLocalOnly ? (
+          <Disclosure
+            summary="Import with an LLM API key or Ollama instead"
+            meta={serverImportMeta(isLocalOnly)}
+          >
+            <Stack gap={2.5} paddingTop={2}>
+              <GroupedList>
+                {folderImportAllowed ? (
+                  <ChoiceRow
+                    mark={importSourceTile('folder')}
+                    title={IMPORT_SOURCE_LABEL.folder}
+                    status="Read a local folder with your own API key or Ollama"
+                    onClick={() => onPickServerSource('folder')}
+                  />
+                ) : null}
+                {remoteRows.map((row) => (
+                  <ChoiceRow
+                    key={row.source}
+                    mark={importSourceTile(row.source)}
+                    title={IMPORT_SOURCE_LABEL[row.source]}
+                    status={row.detail}
+                    trailing={importSourceTrailing(row)}
+                    onClick={() => onPickServerSource(row.source)}
+                  />
+                ))}
+              </GroupedList>
+            </Stack>
+          </Disclosure>
+        ) : remoteRows.length > 0 ? (
           <Disclosure
             summary="Or import from GitHub or GitLab without a coding agent"
             meta={serverImportMeta(isLocalOnly)}

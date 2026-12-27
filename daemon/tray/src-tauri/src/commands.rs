@@ -1571,10 +1571,8 @@ pub async fn start_local_agent_import(
             if !canon.is_dir() {
                 return Err(format!("Not a folder: {raw}"));
             }
-            if !state.is_authorized_import_root(&canon).await {
-                return Err(
-                    "That folder wasn't chosen via the import picker; pick it again.".to_string(),
-                );
+            if !state.is_authorized_import_root(&canon).await && !is_durable_authorized_root(&canon) {
+                return Err("NEEDS_REPICK".to_string());
             }
             Some(canon)
         }
@@ -1599,19 +1597,83 @@ pub async fn start_local_agent_import(
         on_update: None,
         // Cancel stops the agent and everything it started.
         own_process_group: true,
-        // A code handoff to a local folder asks in a native dialog before
-        // writing, for the same reason `start_component_apply` does.
-        confirm_write_back: Some(native_write_back_confirm(app.clone())),
+        // Pause at `wait_for_decision()` so the editor can inspect per-file
+        // diffs first; approval still goes exclusively through the native OS
+        // dialog in `request_write_back_confirm`.
+        confirm_write_back: None,
     })
     .map_err(|e| format!("{e:#}"))?;
 
     let initial = handle.snapshot();
     let run_id = initial.run_id.clone();
-    state.insert_agent_run(run_id, Arc::new(handle)).await;
+    let handle = Arc::new(handle);
+    state.insert_agent_run(run_id.clone(), Arc::clone(&handle)).await;
+    agent_handles().lock().await.insert(run_id.clone(), handle);
+    let cleanup_id = run_id;
     tauri::async_runtime::spawn(async move {
         let _ = fut.await;
+        agent_handles().lock().await.remove(&cleanup_id);
     });
     Ok(initial)
+}
+
+/// Exact canonical equality check against durable `folder_sources` and
+/// `live_source` roots so remembered bound folders survive app restarts.
+fn is_durable_authorized_root(canon: &std::path::Path) -> bool {
+    if !canon.is_dir() {
+        return false;
+    }
+    if let Ok(entries) = statecraft_sync_core::folder_sources::read() {
+        if entries
+            .into_iter()
+            .filter_map(|e| e.root.canonicalize().ok())
+            .any(|root| canon == root && canon.is_dir())
+        {
+            return true;
+        }
+    }
+    if let Ok(entries) = statecraft_sync_core::live_source::registry::read() {
+        if entries
+            .into_iter()
+            .filter_map(|e| e.repo_root.canonicalize().ok())
+            .any(|root| canon == root && canon.is_dir())
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn agent_handles() -> &'static tokio::sync::Mutex<
+    std::collections::HashMap<String, Arc<statecraft_sync_core::local_agent_run::RunningAgentHandle>>,
+> {
+    static HANDLES: std::sync::OnceLock<
+        tokio::sync::Mutex<
+            std::collections::HashMap<
+                String,
+                Arc<statecraft_sync_core::local_agent_run::RunningAgentHandle>,
+            >,
+        >,
+    > = std::sync::OnceLock::new();
+    HANDLES.get_or_init(|| tokio::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+fn confirm_in_flight() -> &'static std::sync::Mutex<std::collections::HashSet<String>> {
+    static IN_FLIGHT: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+        std::sync::OnceLock::new();
+    IN_FLIGHT.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
+}
+
+struct ConfirmInFlightGuard {
+    run_id: String,
+}
+
+impl Drop for ConfirmInFlightGuard {
+    fn drop(&mut self) {
+        if let Ok(mut set) = confirm_in_flight().lock() {
+            set.remove(&self.run_id);
+        }
+    }
 }
 
 /// Show a two-button native dialog. A dialog that cannot be shown reads as
@@ -1640,36 +1702,112 @@ fn overwrite_conflicts_prompt(conflicts: usize) -> String {
     )
 }
 
-/// The desktop app's approval screen for a code handoff to a local folder
-/// (`statecraft_sync_core::handoff_copy`). It lists each file and marks new
-/// files and files the user changed since the copy was made. It gives the
-/// build check's result and the reason for each file Statecraft will not
-/// write, as the browser does. Conflicts are kept unless the user chooses to
-/// overwrite them in a second dialog.
-fn native_write_back_confirm(app: AppHandle) -> statecraft_sync_core::local_agent_run::ConfirmWriteBack {
+#[tauri::command]
+pub async fn get_local_agent_writeback_diff(
+    run_id: String,
+    rel: String,
+) -> Result<statecraft_sync_core::handoff_copy::WriteBackFileDiff, String> {
+    let handle = agent_handles()
+        .lock()
+        .await
+        .get(&run_id)
+        .cloned()
+        .ok_or_else(|| "This run is not waiting for write-back approval.".to_string())?;
+    tokio::task::spawn_blocking(move || handle.read_writeback_diff(&rel))
+        .await
+        .map_err(|e| format!("{e}"))?
+        .map_err(|e| format!("{e:#}"))
+}
+
+/// Trigger the native OS confirmation dialog for a paused code-handoff run.
+/// Holds an atomic in-flight lock per `run_id` and always executes `ask_native`
+/// in Rust before calling `handle.respond(WriteBackDecision::Approve { .. })`.
+/// Returns `Ok(true)` if approved, `Ok(false)` if the user cancelled the dialog.
+#[tauri::command]
+pub async fn request_write_back_confirm(
+    app: AppHandle,
+    run_id: String,
+) -> Result<bool, String> {
     use statecraft_sync_core::handoff_copy::WriteBackDecision;
-    use statecraft_sync_core::local_agent_run::{write_back_dialog_body, WriteBackReview};
-    Arc::new(move |review: WriteBackReview| {
-        let app = app.clone();
-        Box::pin(async move {
-            let body = write_back_dialog_body(&review);
-            let plan = review.plan;
-            if !ask_native(&app, "Write the agent's changes to your folder?", body, "Write changes", "Decline").await {
-                return WriteBackDecision::Decline;
-            }
-            let conflicts = plan.conflict_count();
-            let overwrite_conflicts = conflicts > 0
-                && ask_native(
-                    &app,
-                    "Overwrite files you changed?",
-                    overwrite_conflicts_prompt(conflicts),
-                    "Overwrite",
-                    "Keep my versions",
-                )
-                .await;
-            WriteBackDecision::Approve { overwrite_conflicts }
-        }) as std::pin::Pin<Box<dyn std::future::Future<Output = WriteBackDecision> + Send>>
-    })
+    use statecraft_sync_core::local_agent_run::{
+        write_back_dialog_body, LocalAgentRunState, WriteBackReview,
+    };
+
+    {
+        let mut set = confirm_in_flight()
+            .lock()
+            .map_err(|_| "Could not acquire confirmation lock.".to_string())?;
+        if !set.insert(run_id.clone()) {
+            return Err("Confirmation dialog is already open for this run.".to_string());
+        }
+    }
+    let _guard = ConfirmInFlightGuard {
+        run_id: run_id.clone(),
+    };
+
+    let handle = agent_handles()
+        .lock()
+        .await
+        .get(&run_id)
+        .cloned()
+        .ok_or_else(|| "This run is not waiting for approval.".to_string())?;
+
+    let snap = handle.snapshot();
+    let plan = match (snap.state, snap.write_back) {
+        (LocalAgentRunState::Running, Some(plan)) => plan,
+        _ => return Err("This run is not waiting for approval.".to_string()),
+    };
+
+    let review = WriteBackReview {
+        label: snap.repo_name,
+        plan: plan.clone(),
+        build_check: snap.build_check,
+        build_check_skipped: snap.build_check_skipped,
+    };
+    let body = write_back_dialog_body(&review);
+    if !ask_native(
+        &app,
+        "Write the agent's changes to your folder?",
+        body,
+        "Write changes",
+        "Cancel",
+    )
+    .await
+    {
+        return Ok(false);
+    }
+
+    let conflicts = plan.conflict_count();
+    let overwrite_conflicts = conflicts > 0
+        && ask_native(
+            &app,
+            "Overwrite files you changed?",
+            overwrite_conflicts_prompt(conflicts),
+            "Overwrite",
+            "Keep my versions",
+        )
+        .await;
+
+    handle.respond(WriteBackDecision::Approve {
+        overwrite_conflicts,
+    });
+    Ok(true)
+}
+
+#[tauri::command]
+pub async fn decline_local_agent_writeback(run_id: String) -> Result<(), String> {
+    use statecraft_sync_core::handoff_copy::WriteBackDecision;
+    let handle = agent_handles()
+        .lock()
+        .await
+        .get(&run_id)
+        .cloned()
+        .ok_or_else(|| "This run is not waiting for approval.".to_string())?;
+    if handle.snapshot().write_back.is_none() {
+        return Err("This run is not waiting for approval.".to_string());
+    }
+    handle.respond(WriteBackDecision::Decline);
+    Ok(())
 }
 
 #[tauri::command]
@@ -2349,8 +2487,42 @@ mod setup_run_tests {
 #[tauri::command]
 pub fn reveal_in_finder(app: AppHandle, path: String) -> Result<(), String> {
     use tauri_plugin_opener::OpenerExt;
-    app.opener()
-        .open_path(path, None::<&str>)
+    let checked = statecraft_sync_core::open_path::check_open_path(std::path::Path::new(&path))
+        .map_err(|e| format!("{e:#}"))?;
+    if checked.is_dir {
+        app.opener()
+            .open_path(checked.path.display().to_string(), None::<&str>)
+            .map_err(|e| format!("{e:#}"))
+    } else {
+        app.opener()
+            .reveal_item_in_dir(&checked.path)
+            .map_err(|e| format!("{e:#}"))
+    }
+}
+
+#[tauri::command]
+pub fn resolve_synced_state_file(
+    project_id: String,
+    state_id: String,
+) -> Result<Option<String>, String> {
+    Ok(
+        statecraft_sync_core::open_path::resolve_synced_state_file(&project_id, &state_id)
+            .map(|p| p.display().to_string()),
+    )
+}
+
+#[tauri::command]
+pub fn detect_installed_editors(
+) -> Result<Vec<statecraft_sync_core::open_path::DetectedEditor>, String> {
+    Ok(statecraft_sync_core::open_path::detect_installed_editors())
+}
+
+#[tauri::command]
+pub fn open_in_editor(
+    path: String,
+    editor: statecraft_sync_core::open_path::LocalEditorApp,
+) -> Result<(), String> {
+    statecraft_sync_core::open_path::open_path_in_editor(std::path::Path::new(&path), editor)
         .map_err(|e| format!("{e:#}"))
 }
 

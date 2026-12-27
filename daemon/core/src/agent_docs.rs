@@ -1144,6 +1144,8 @@ pub enum StaticStatus {
 #[derive(Debug, Clone)]
 pub struct RuntimeStatus {
     pub error: Option<StateError>,
+    pub stack: Option<String>,
+    pub component_stack: Option<String>,
     pub age_seconds: u64,
     pub stale: bool,
 }
@@ -1276,6 +1278,13 @@ check the daemon log for `pull incomplete`.\n",
                 None => "canvas".to_string(),
             };
             render_error_block(&mut out, err, &label);
+            if let Some(rs) = item.runtime_status.as_ref() {
+                render_runtime_stack_details(
+                    &mut out,
+                    rs.component_stack.as_deref(),
+                    rs.stack.as_deref(),
+                );
+            }
         }
 
         // Footer note when runtime info is stale or absent. Agents need to
@@ -1346,6 +1355,81 @@ fn render_error_block(out: &mut String, err: &StateError, source_label: &str) {
         for line in suggestion.lines() {
             out.push_str(line);
             out.push('\n');
+        }
+    }
+}
+
+fn is_internal_stack_frame(line: &str) -> bool {
+    let lower = line.to_ascii_lowercase();
+    lower.contains("react-dom")
+        || lower.contains("scheduler")
+        || lower.contains("react-live")
+        || lower.contains("canvas-runtime/react-live")
+        || lower.contains("/vendor/react")
+        || lower.contains("/vendor/vue")
+        || lower.contains("vue.esm-browser")
+        || lower.contains("vue.runtime")
+        || line.contains("StateLiveProvider")
+        || line.contains("FrameErrorBoundary")
+        || line.contains("CanvasRouterIsolation")
+        || line.contains("PreviewOrError")
+}
+
+/// Cap `_status.md` stack output to top 5 filtered user/DS frames (falling back
+/// to top 5 raw frames if every frame is internal) so agent context stays lean.
+fn top_filtered_stack_frames(stack: &str, limit: usize) -> Vec<&str> {
+    let lines: Vec<&str> = stack
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    if lines.is_empty() {
+        return Vec::new();
+    }
+    // Drop leading "TypeError: ..." header line when stack frames follow it.
+    let frames = if lines.len() > 1
+        && !lines[0].starts_with("at ")
+        && lines[0].contains("Error:")
+    {
+        &lines[1..]
+    } else {
+        &lines[..]
+    };
+    let user_frames: Vec<&str> = frames
+        .iter()
+        .copied()
+        .filter(|l| !is_internal_stack_frame(l))
+        .collect();
+    let chosen = if user_frames.is_empty() {
+        frames.to_vec()
+    } else {
+        user_frames
+    };
+    chosen.into_iter().take(limit).collect()
+}
+
+fn render_runtime_stack_details(
+    out: &mut String,
+    component_stack: Option<&str>,
+    stack: Option<&str>,
+) {
+    if let Some(cs) = component_stack.map(str::trim).filter(|s| !s.is_empty()) {
+        out.push_str("**Component tree:**\n```\n");
+        for line in cs.lines().take(8) {
+            out.push_str(line.trim());
+            out.push('\n');
+        }
+        out.push_str("```\n");
+    }
+    if let Some(st) = stack {
+        let frames = top_filtered_stack_frames(st, 5);
+        if !frames.is_empty() {
+            out.push_str("**Stack (top frames):**\n```\n");
+            for frame in frames {
+                out.push_str(frame);
+                out.push('\n');
+            }
+            out.push_str("```\n");
         }
     }
 }
@@ -2163,6 +2247,18 @@ components:
                     hint_title: Some("List items prop is undefined".into()),
                     hint_suggestion: None,
                 }),
+                stack: Some(
+                    "TypeError: Cannot read properties of undefined\n\
+                     at Frame1 (bundle.js:1:1)\n\
+                     at Frame2 (bundle.js:2:1)\n\
+                     at Frame3 (bundle.js:3:1)\n\
+                     at Frame4 (bundle.js:4:1)\n\
+                     at Frame5 (bundle.js:5:1)\n\
+                     at Frame6 (bundle.js:6:1)\n\
+                     at renderWithHooks (/vendor/react-dom@18.3.1/client.js:1:1)"
+                        .into(),
+                ),
+                component_stack: Some("at PricingCard\nat Dashboard".into()),
                 age_seconds: 4,
                 stale: false,
             }),
@@ -2175,6 +2271,12 @@ components:
         assert!(md.contains("### runtime"));
         assert!(md.contains("(canvas, 4s ago)"));
         assert!(md.contains("Cannot read properties of undefined"));
+        assert!(md.contains("**Component tree:**"));
+        assert!(md.contains("at PricingCard"));
+        assert!(md.contains("**Stack (top frames):**"));
+        assert!(md.contains("at Frame5"));
+        assert!(!md.contains("at Frame6"), "stack must cap at top 5 frames");
+        assert!(!md.contains("renderWithHooks"), "internal react-dom frames must be filtered");
     }
 
     #[test]
@@ -2196,6 +2298,8 @@ components:
                     hint_title: None,
                     hint_suggestion: None,
                 }),
+                stack: None,
+                component_stack: None,
                 age_seconds: 120,
                 stale: true,
             }),

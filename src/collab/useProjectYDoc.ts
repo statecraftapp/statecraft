@@ -222,6 +222,9 @@ export function useProjectYDoc({ projectId, seedProject }: Options): Y.Doc | nul
             requestRebuildRef.current()
             return
           }
+          // Keep the failed update queued so the next edit, WS reconnect, or
+          // unmount flush can persist it instead of silently dropping it.
+          pendingRef.current.unshift(merged)
           logCollabError('append', err)
         })
       }, FLUSH_MS)
@@ -716,7 +719,7 @@ export function useProjectYDoc({ projectId, seedProject }: Options): Y.Doc | nul
     function attachToPorts(p: CanvasBridgePorts) {
       ports = p
       // 1. Inbound from canvas.
-      onPortMessage<DocPortMessage>(p.docPort, (msg) => {
+      portUnsub = onPortMessage<DocPortMessage>(p.docPort, (msg) => {
         if (msg.kind === 'update') {
           const origin = msg.addsFrame ? ORIGIN_ADD_FRAME_FROM_CANVAS : ORIGIN_FROM_CANVAS
           try {
@@ -758,7 +761,7 @@ export function useProjectYDoc({ projectId, seedProject }: Options): Y.Doc | nul
       pushFullStateToCanvas()
     }
 
-    portUnsub = subscribeCanvasPorts((p) => {
+    const subUnsub = subscribeCanvasPorts((p) => {
       // Re-arm on every change. If `p` is null (canvas unmounting), we
       // tear down; if non-null, we attach. If a new handshake replaces
       // the prior ports, we tear down the previous wiring first.
@@ -767,6 +770,7 @@ export function useProjectYDoc({ projectId, seedProject }: Options): Y.Doc | nul
     })
 
     return () => {
+      subUnsub()
       teardown()
     }
   }, [ydoc])

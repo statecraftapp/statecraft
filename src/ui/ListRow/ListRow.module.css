@@ -12,6 +12,21 @@
 .row:last-child {
   border-bottom: 0;
 }
+button.row {
+  width: 100%;
+  border: 0;
+  border-bottom: 1px solid var(--line-soft);
+  background: transparent;
+  font: inherit;
+  text-align: left;
+}
+button.row:last-child {
+  border-bottom: 0;
+}
+button.row:focus-visible {
+  outline: 2px solid var(--accent-solid);
+  outline-offset: -2px;
+}
 .interactive {
   cursor: pointer;
   user-select: none;

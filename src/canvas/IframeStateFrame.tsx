@@ -3,9 +3,8 @@
 // would inherit the editor's origin and auth state.
 import React, { useEffect, useImperativeHandle, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { LiveProvider } from 'react-live';
 import { CanvasRouterIsolation } from './routerIsolation';
-import { PreviewOrError, ReportLiveError } from '../components/DebouncedLiveError';
+import { PreviewOrError, ReportLiveError, StateLiveProvider } from '../components/DebouncedLiveError';
 import { DesignSystemAdapter } from '../types/designSystem';
 import { buildFrameSrcdoc } from '../components/frameHost/buildFrameSrcdoc';
 import { buildVueFrameSrcdoc } from '../components/frameHost/buildVueFrameSrcdoc';
@@ -22,6 +21,12 @@ import { useParseError } from '../utils/parseErrorStore';
 import { setRuntimeError, clearRuntimeError } from '../utils/runtimeErrorStore';
 import { validateStateJsx } from '../utils/astUtils';
 import { validateVueTemplate } from '../utils/vueAstUtils';
+import {
+    IFRAME_COPY_EVENT,
+    IFRAME_PASTE_EVENT,
+    type IframeCopyDetail,
+    type IframePasteDetail,
+} from '../utils/externalPaste';
 
 const EMPTY_SCOPE: Record<string, unknown> = Object.freeze({});
 
@@ -123,8 +128,8 @@ export const IframeStateFrame: React.FC<Props> = ({
     const handle = useIframeContainer(iframeRef, activeSrcdoc, shown.key);
 
     // Validate at the render boundary so edits from any surface are checked.
-    // `useParseError` is debounced to match the editor banner and avoid mid-typing flicker.
-    const parseError = useParseError(stateId);
+    // Pass 0ms debounce so `banned-identifier` blocks render immediately.
+    const parseError = useParseError(stateId, 0);
     useEffect(() => {
         if (framework === 'vue') validateVueTemplate(stateId, codeToRender);
         else validateStateJsx(stateId, codeToRender);
@@ -212,19 +217,27 @@ export const IframeStateFrame: React.FC<Props> = ({
     useEffect(() => {
         if (!useReactRealm || !handle) return;
         const runtime = createReactRuntimeHandle(handle.iframeWindow);
-        runtime.onError((message, severity) => {
+        runtime.onError((message, severity, details) => {
             if (severity === 'warning') {
                 console.warn('[React realm] ' + stateId + ':', message);
                 return;
             }
             console.error('[React realm] ' + stateId + ':', message);
-            setRuntimeError(stateId, message);
+            setRuntimeError(stateId, message, {
+                source: 'react',
+                stack: details?.stack,
+                componentStack: details?.componentStack,
+            });
         });
         // Per-render status is the only signal that clears a previously flagged state.
-        runtime.onRenderStatus((error) => {
+        runtime.onRenderStatus((error, details) => {
             if (error) {
                 console.error('[React realm] ' + stateId + ':', error);
-                setRuntimeError(stateId, error);
+                setRuntimeError(stateId, error, {
+                    source: 'react',
+                    stack: details?.stack,
+                    componentStack: details?.componentStack,
+                });
             } else {
                 clearRuntimeError(stateId);
             }
@@ -272,8 +285,45 @@ export const IframeStateFrame: React.FC<Props> = ({
                 cancelable: true,
             }));
         };
+        const forwardCopy = (e: ClipboardEvent) => {
+            if (isEditable(iframeDoc.activeElement)) return;
+            if (iframeWindow.getSelection()?.toString()) return;
+            const dt = e.clipboardData;
+            if (!dt) return;
+            const detail: IframeCopyDetail = {
+                setText: (text: string) => {
+                    dt.setData('text/plain', text);
+                    e.preventDefault();
+                },
+            };
+            window.dispatchEvent(new CustomEvent<IframeCopyDetail>(IFRAME_COPY_EVENT, { detail }));
+        };
+        const forwardPaste = (e: ClipboardEvent) => {
+            if (isEditable(iframeDoc.activeElement)) return;
+            const dt = e.clipboardData;
+            if (!dt) return;
+            const files: File[] = [];
+            for (const item of Array.from(dt.items ?? [])) {
+                if (item.kind === 'file' && item.type.startsWith('image/')) {
+                    const f = item.getAsFile();
+                    if (f) files.push(f);
+                }
+            }
+            const text = dt.getData('text/plain') || '';
+            if (files.length > 0 || text) {
+                e.preventDefault();
+            }
+            const detail: IframePasteDetail = { text, files };
+            window.dispatchEvent(new CustomEvent<IframePasteDetail>(IFRAME_PASTE_EVENT, { detail }));
+        };
         iframeWindow.addEventListener('keydown', forward);
-        return () => iframeWindow.removeEventListener('keydown', forward);
+        iframeWindow.addEventListener('copy', forwardCopy);
+        iframeWindow.addEventListener('paste', forwardPaste);
+        return () => {
+            iframeWindow.removeEventListener('keydown', forward);
+            iframeWindow.removeEventListener('copy', forwardCopy);
+            iframeWindow.removeEventListener('paste', forwardPaste);
+        };
     }, [handle]);
 
     // Forward wheel events to the host for Canvas zoom/pan so ctrl+wheel does not
@@ -315,10 +365,14 @@ export const IframeStateFrame: React.FC<Props> = ({
         if (framework !== 'vue') return;
         if (!handle) return;
         const runtime = createVueRuntimeHandle(handle.iframeWindow);
-        runtime.onError((message) => {
+        runtime.onError((message, details) => {
             // Vue runtime reports errors only; successful re-mounts clear the error below.
             console.error('[Vue] ' + stateId + ':', message);
-            setRuntimeError(stateId, message);
+            setRuntimeError(stateId, message, {
+                source: 'vue',
+                stack: details?.stack,
+                componentStack: details?.componentStack,
+            });
         });
         vueRuntimeRef.current = runtime;
         return () => {
@@ -388,10 +442,10 @@ export const IframeStateFrame: React.FC<Props> = ({
     const FrameComponent = adapter.frameComponent;
 
     const liveContent = (
-        // Key on adapter id to remount LiveProvider and clear cached errors on DS swap.
+        // Key on adapter id to remount StateLiveProvider and clear cached errors on DS swap.
         // CanvasRouterIsolation provides no-op router contexts (react-router-dom, wouter)
         // so DS components using <Link> do not crash without a real <Router>.
-        <LiveProvider key={adapter.id} code={safeCodeToRender} scope={adapter.scope}>
+        <StateLiveProvider key={adapter.id} code={safeCodeToRender} scope={adapter.scope}>
             <style>{`
                 /* Outline selected elements based on data-element-id */
                 ${selectedElementIds.map(id => `[data-element-id="${id}"]`).join(', ') || '[data-element-id="__none__"]'} {
@@ -431,7 +485,7 @@ export const IframeStateFrame: React.FC<Props> = ({
                 />
             </CanvasRouterIsolation>
             <ReportLiveError stateId={stateId} />
-        </LiveProvider>
+        </StateLiveProvider>
     );
 
     // Wrap order (innermost out): LiveProvider -> FrameComponent -> ThemeWrapper.

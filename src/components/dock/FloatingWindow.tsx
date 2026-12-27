@@ -5,6 +5,8 @@ import { useDock, type PanelId, type WindowRect } from './DockContext';
 interface FloatingWindowProps {
   panelId: PanelId;
   title: string;
+  /** Optional compact controls rendered in the titlebar to the left of Close. */
+  actions?: React.ReactNode;
   /** Used the first time the window opens, before a position is remembered. */
   defaultRect: WindowRect;
   minSize?: { w: number; h: number };
@@ -127,6 +129,7 @@ function clampRect(rect: WindowRect, opts: { biasSideways?: boolean } = {}): Win
 export const FloatingWindow: React.FC<FloatingWindowProps> = ({
   panelId,
   title,
+  actions,
   defaultRect,
   minSize = { w: 240, h: 200 },
   children,
@@ -251,6 +254,7 @@ export const FloatingWindow: React.FC<FloatingWindowProps> = ({
   return (
     <FloatingWindowFrame
       title={title}
+      actions={actions}
       closeLabel={`Close ${title}`}
       onClose={() => close(panelId)}
       x={rect.x}

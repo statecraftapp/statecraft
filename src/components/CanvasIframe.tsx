@@ -143,8 +143,13 @@ export function CanvasIframe({ projectId, onReady, onStatusChange, mode, hidden 
   // Covers "the document never loaded at all". Backs off with each reload
   // (8 → 12 → 16 … capped 30s) and retries indefinitely, with no maximum and
   // no "failed" dead-end. Whenever the cause clears, the next reload connects.
+  const lastWatchedProjectIdRef = useRef<string | null>(projectId)
   useEffect(() => {
     clearWatchdogTimers()
+    if (lastWatchedProjectIdRef.current !== projectId) {
+      lastWatchedProjectIdRef.current = projectId
+      reloadRequestedForRef.current = -1
+    }
     if (!projectId) return
     if (ports) {
       // Connected, so nothing to watch. Reset the per-attempt guard so a later
@@ -195,11 +200,11 @@ export function CanvasIframe({ projectId, onReady, onStatusChange, mode, hidden 
             bottom: 16,
             width: 'min(70vw, 960px)',
             height: 'min(65vh, 720px)',
-            border: '1px solid #2a2f3a',
+            border: '1px solid var(--line)',
             borderRadius: 6,
-            boxShadow: '0 6px 24px rgba(0,0,0,0.5)',
+            boxShadow: 'var(--shadow-window)',
             zIndex: 9999,
-            background: '#0f1115',
+            background: 'var(--ink-0)',
           }
         : { width: '100%', height: '100%', border: 0, display: 'block' }
 

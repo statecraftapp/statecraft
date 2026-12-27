@@ -104,6 +104,54 @@ export interface ClassStyleEntry {
 }
 
 /**
+ * Normalize CSS length values before comparing inspector inputs against
+ * browser-computed probe values:
+ * - Converts `rem` to `px` using `rootFontSizePx` (default 16)
+ * - Normalizes bare `0` / `0rem` / `-0px` to `0px`
+ * - Preserves non-rem values (`16px`, `auto`, `50%`, `center`) trimmed
+ */
+export function normalizeCssLength(value: string, rootFontSizePx = 16): string {
+    const trimmed = value.trim()
+    if (!trimmed) return ''
+    if (trimmed === '0' || trimmed === '-0' || trimmed === '-0px' || trimmed === '0rem' || trimmed === '-0rem') {
+        return '0px'
+    }
+    const remMatch = /^(-?(?:\d+\.?\d*|\.\d+))rem$/i.exec(trimmed)
+    if (remMatch) {
+        const px = Number(remMatch[1]) * rootFontSizePx
+        if (!Number.isFinite(px)) return trimmed
+        if (px === 0) return '0px'
+        // Avoid floating-point noise like 16.000000000000004px
+        const rounded = Math.round(px * 1000) / 1000
+        return `${rounded}px`
+    }
+    return trimmed
+}
+
+/**
+ * Spacing utilities whose resolved value (`0px`) matches an unclassed element's
+ * baseline and would otherwise vanish in `diffAgainstBaseline`. Only emitted
+ * when the probed element actually computed `'0px'` for those CSS properties.
+ */
+const ZERO_BASELINE_CLASS_CSS: Record<string, readonly string[]> = {
+    'p-0': ['padding-top', 'padding-right', 'padding-bottom', 'padding-left'],
+    'px-0': ['padding-left', 'padding-right'],
+    'py-0': ['padding-top', 'padding-bottom'],
+    'pt-0': ['padding-top'],
+    'pr-0': ['padding-right'],
+    'pb-0': ['padding-bottom'],
+    'pl-0': ['padding-left'],
+    'm-0': ['margin-top', 'margin-right', 'margin-bottom', 'margin-left'],
+    'mx-0': ['margin-left', 'margin-right'],
+    'my-0': ['margin-top', 'margin-bottom'],
+    'mt-0': ['margin-top'],
+    'mr-0': ['margin-right'],
+    'mb-0': ['margin-bottom'],
+    'ml-0': ['margin-left'],
+    'gap-0': ['gap'],
+}
+
+/**
  * Maps probed class measurements to `styleKey -> ClassStyleEntry` for the panel.
  * Later tokens win on conflicts, approximating Tailwind's layer order; the row
  * still displays the element's actual computed value.
@@ -116,12 +164,8 @@ export function classStyleEntries(
     if (!baseline) return {}
     const out: Record<string, ClassStyleEntry> = {}
     for (const token of tokens) {
-        const measured = probed[token.base]
-        if (!measured) continue
-        for (const [cssName, value] of Object.entries(measured)) {
-            if (value === baseline[cssName]) continue
-            const styleKey = DECLARED_CSS_NAME_TO_STYLE_KEY[cssName]
-            if (!styleKey) continue
+        const sets = diffAgainstBaseline(probed[token.base], baseline, token.base)
+        for (const [styleKey, value] of Object.entries(sets)) {
             out[styleKey] = { value, className: token.base }
         }
     }
@@ -130,12 +174,14 @@ export function classStyleEntries(
 
 /**
  * Returns the `styleKey -> value` properties where `measured` differs from
- * `baseline`. Used by the write path to check whether a class controls other
- * properties besides the one being edited.
+ * `baseline` (plus verified `0px` declarations for explicit zero-spacing
+ * utilities like `p-0`, `pt-0`, `m-0`). Used by the write path to check
+ * whether a class controls other properties besides the one being edited.
  */
 export function diffAgainstBaseline(
     measured: Record<string, string> | undefined,
     baseline: Record<string, string>,
+    className?: string,
 ): Record<string, string> {
     const out: Record<string, string> = {}
     if (!measured) return out
@@ -143,6 +189,20 @@ export function diffAgainstBaseline(
         if (value === baseline[cssName]) continue
         const styleKey = DECLARED_CSS_NAME_TO_STYLE_KEY[cssName]
         if (styleKey) out[styleKey] = value
+    }
+    if (className) {
+        const zeroCssNames = ZERO_BASELINE_CLASS_CSS[className]
+        if (zeroCssNames) {
+            for (const cssName of zeroCssNames) {
+                const value = measured[cssName]
+                if (value === '0px' || value === '0') {
+                    const styleKey = DECLARED_CSS_NAME_TO_STYLE_KEY[cssName]
+                    if (styleKey && out[styleKey] === undefined) {
+                        out[styleKey] = '0px'
+                    }
+                }
+            }
+        }
     }
     return out
 }
@@ -156,7 +216,7 @@ export function classSetsByToken(
     if (!baseline) return {}
     const out: Record<string, Record<string, string>> = {}
     for (const token of tokens) {
-        out[token.base] = diffAgainstBaseline(probed[token.base], baseline)
+        out[token.base] = diffAgainstBaseline(probed[token.base], baseline, token.base)
     }
     return out
 }

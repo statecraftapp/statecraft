@@ -16,7 +16,6 @@ import { DesktopAuthApp } from './routes/DesktopAuthApp.tsx'
 import { ExtensionAuthApp } from './routes/ExtensionAuthApp.tsx'
 import { UiRoot } from './ui/Root/Root.tsx'
 import { runtimeConfig } from './lib/runtimeConfig.ts'
-import './index.css'
 
 // Fire-and-forget paths in collab / presence sometimes escape their .catch()
 // blocks. Route them through the translator for log consistency without

@@ -18,7 +18,6 @@ import {
     insertSnippetAtPosition,
     insertSnippetsAtPosition,
     prepareFreshFrameCode,
-    regeneratePidsInCode,
     removeElement,
     getAncestorChain,
     filterToTopmost,
@@ -33,7 +32,6 @@ import {
     moveElement as vueMoveElement,
     getElementTree as vueGetElementTree,
     removeElement as vueRemoveElement,
-    regeneratePidsInCode as vueRegeneratePidsInCode,
     getElementSource as vueGetElementSource,
     insertSnippetAtPosition as vueInsertSnippetAtPosition,
     insertSnippetsAtPosition as vueInsertSnippetsAtPosition,
@@ -47,6 +45,13 @@ import { detectParentAxis, getStateFrame, subscribeCanvasDropPreview, CanvasDrop
 import { findFrameSource } from '../utils/frameSource';
 import { buildDivSnippet, buildTextSnippet, isDivToolSnippet, isTextToolSnippet } from '../utils/textRoles';
 import { showHint, useTransientHint } from '../utils/transientHintStore';
+import {
+    IFRAME_COPY_EVENT,
+    IFRAME_PASTE_EVENT,
+    prepareExternalPaste,
+    type IframeCopyEvent,
+    type IframePasteEvent,
+} from '../utils/externalPaste';
 import { FrameBody } from './FrameBody';
 import { usePaletteDrag } from './usePaletteDrag';
 import { useImageDrop } from './useImageDrop';
@@ -432,6 +437,7 @@ export const Canvas: React.FC<CanvasProps> = ({ showTransitions, onZoomChange, o
     const elementClipboardRef = useRef<{
         snippets: string[];
         offsets: Array<{ dx: number; dy: number; width: number; height: number }>;
+        rawText: string;
     } | null>(null);
 
     const {
@@ -684,6 +690,216 @@ export const Canvas: React.FC<CanvasProps> = ({ showTransitions, onZoomChange, o
             return undefined;
         };
 
+        const copySelectedElements = (): string | null => {
+            const project = projects.find(b => b.id === activeProjectId);
+            const framework = project?.framework ?? 'react';
+            const isVue = framework === 'vue';
+            const state = findFrameSource(project, activeStateId);
+            if (!state || !state.code) return null;
+
+            const rawIds = selectedElementIds.length > 0
+                ? selectedElementIds
+                : (activeElementId ? [activeElementId] : []);
+            if (rawIds.length === 0) return null;
+            const filterFn = isVue ? vueFilterToTopmost : filterToTopmost;
+            const sourceFn = isVue ? vueGetElementSource : getElementSource;
+            const ids = filterFn(state.code, rawIds, state.id);
+            if (ids.length === 0) return null;
+            const idxOf = (id: string): number => {
+                const m = /-el-(\d+)$/.exec(id);
+                return m ? Number(m[1]) : -1;
+            };
+            const ordered = [...ids].sort((a, b) => idxOf(a) - idxOf(b));
+            const snippets: string[] = [];
+            for (const id of ordered) {
+                const snip = sourceFn(state.code, id, state.id);
+                if (!snip) return null;
+                snippets.push(snip);
+            }
+
+            // Capture iframe-local offsets relative to the first element for canvas-paste.
+            const api = getStateFrame(state.id);
+            const container = api?.container as HTMLElement | undefined;
+            const rectFor = (id: string) => {
+                const el = container?.querySelector(
+                    `[data-element-id="${CSS.escape(id)}"]`,
+                ) as HTMLElement | null;
+                return el ? el.getBoundingClientRect() : null;
+            };
+            const scale = canvasTransform.scale || 1;
+            const norm = (r: DOMRect | null) => r
+                ? (iframeFrames
+                    ? { x: r.left, y: r.top, w: r.width, h: r.height }
+                    : { x: r.left / scale, y: r.top / scale, w: r.width / scale, h: r.height / scale })
+                : null;
+            const anchor = norm(rectFor(ordered[0]));
+            const offsets = ordered.map(id => {
+                const n = norm(rectFor(id));
+                if (!n || !anchor) return { dx: 0, dy: 0, width: 0, height: 0 };
+                return { dx: n.x - anchor.x, dy: n.y - anchor.y, width: n.w, height: n.h };
+            });
+            const rawText = snippets.join('\n');
+            elementClipboardRef.current = { snippets, offsets, rawText };
+            return rawText;
+        };
+
+        const commitPasteText = (clipboardText: string): boolean => {
+            if (wasImagePasteRecentlyHandled()) return false;
+            const project = projects.find(b => b.id === activeProjectId);
+            const framework = project?.framework ?? 'react';
+            const isVue = framework === 'vue';
+            const state = findFrameSource(project, activeStateId);
+            const prepFn = isVue ? vuePrepareFreshFrameCode : prepareFreshFrameCode;
+            const treeFn = isVue ? vueGetElementTree : getElementTree;
+
+            const clip = elementClipboardRef.current;
+            const matchesInternal =
+                !!clip &&
+                clip.snippets.length > 0 &&
+                (clipboardText === '' || clipboardText === clip.rawText);
+
+            if (matchesInternal && clip) {
+                if (activeElementId && state?.code) {
+                    const newCode = clip.snippets.length > 1
+                        ? (isVue
+                            ? vueInsertSnippetsAtPosition(state.code, activeElementId, 'after', clip.snippets, state.id)
+                            : insertSnippetsAtPosition(state.code, activeElementId, 'after', clip.snippets, state.id))
+                        : (isVue
+                            ? vueInsertSnippetAtPosition(state.code, activeElementId, 'after', clip.snippets[0], state.id)
+                            : insertSnippetAtPosition(state.code, activeElementId, 'after', clip.snippets[0], state.id));
+                    if (newCode) updateStateCode(state.id, newCode);
+                    return true;
+                }
+
+                // Empty active state frame: populate it directly instead of spawning a new frame.
+                if (state && state.kind === 'state' && !state.code.trim()) {
+                    const newCode = clip.snippets
+                        .map(s => prepFn(s, { preservePids: false }))
+                        .join('\n');
+                    updateStateCode(state.id, newCode);
+                    const tree = treeFn(newCode, state.id);
+                    setSelectedElementIds(tree.map(node => node.id));
+                    return true;
+                }
+
+                // Nothing selected: spawn one frame per snippet at viewport center
+                // using the copy-time offsets, with regenerated + backfilled pids.
+                const rect = canvasAreaRef.current?.getBoundingClientRect();
+                if (!rect) return false;
+                const { x: anchorX, y: anchorY } = clientToCanvas(rect.left + rect.width / 2, rect.top + rect.height / 2);
+                const stamp = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+                const orderBase = Date.now();
+                const els = clip.snippets.map((snippet, i) => {
+                    const off = clip.offsets[i] ?? { dx: 0, dy: 0, width: 0, height: 0 };
+                    return {
+                        id: `cel-${stamp}-${i}`,
+                        x: anchorX + off.dx,
+                        y: anchorY + off.dy,
+                        width: off.width || undefined,
+                        height: off.height || undefined,
+                        code: prepFn(snippet, { preservePids: false }),
+                        order: orderBase + i,
+                    };
+                });
+                if (els.length === 1) {
+                    addFrame(els[0]);
+                } else {
+                    addFrames(els);
+                }
+                return true;
+            }
+
+            if (!clipboardText.trim()) return false;
+
+            const prepared = prepareExternalPaste(clipboardText, {
+                framework,
+                existingCode: state?.code,
+            });
+            if (!prepared.ok) {
+                if (prepared.reason !== 'empty') {
+                    showHint(prepared.message);
+                }
+                return false;
+            }
+
+            if (activeElementId && state?.code) {
+                const newCode = isVue
+                    ? vueInsertSnippetAtPosition(state.code, activeElementId, 'after', prepared.code, state.id)
+                    : insertSnippetAtPosition(state.code, activeElementId, 'after', prepared.code, state.id);
+                if (newCode) updateStateCode(state.id, newCode);
+                return true;
+            }
+
+            if (state && state.kind === 'state' && !state.code.trim()) {
+                updateStateCode(state.id, prepared.code);
+                const tree = treeFn(prepared.code, state.id);
+                setSelectedElementIds(tree.map(node => node.id));
+                return true;
+            }
+
+            const rect = canvasAreaRef.current?.getBoundingClientRect();
+            if (!rect) return false;
+            const { x: anchorX, y: anchorY } = clientToCanvas(rect.left + rect.width / 2, rect.top + rect.height / 2);
+            const stamp = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+            addFrame({
+                id: `cel-${stamp}-0`,
+                x: anchorX,
+                y: anchorY,
+                code: prepared.code,
+                order: Date.now(),
+            });
+            return true;
+        };
+
+        const handleCopy = (e: ClipboardEvent) => {
+            if (isEditableTarget(e.target) || editingElementId || isReadOnly) return;
+            // Let native text selection copy normally if the user highlighted text.
+            if (window.getSelection()?.toString()) return;
+            const rawText = copySelectedElements();
+            if (rawText === null) return;
+            if (e.clipboardData) {
+                e.clipboardData.setData('text/plain', rawText);
+                e.preventDefault();
+            }
+        };
+
+        const handlePaste = (e: ClipboardEvent) => {
+            if (isEditableTarget(e.target) || editingElementId || isReadOnly) return;
+            const items = e.clipboardData?.items;
+            if (items) {
+                for (const item of Array.from(items)) {
+                    if (item.kind === 'file' && item.type.startsWith('image/')) {
+                        // Image paste is handled by `useImageDrop`.
+                        return;
+                    }
+                }
+            }
+            const text = e.clipboardData?.getData('text/plain') ?? '';
+            if (commitPasteText(text)) {
+                e.preventDefault();
+            }
+        };
+
+        const handleIframeCopy = (e: Event) => {
+            if (editingElementId || isReadOnly) return;
+            const detail = (e as IframeCopyEvent).detail;
+            if (!detail) return;
+            const rawText = copySelectedElements();
+            if (rawText === null) return;
+            detail.setText(rawText);
+        };
+
+        const handleIframePaste = (e: Event) => {
+            if (editingElementId || isReadOnly) return;
+            const detail = (e as IframePasteEvent).detail;
+            if (!detail) return;
+            if (detail.files?.some((f) => f.type.startsWith('image/'))) {
+                // Image paste is handled by `useImageDrop`.
+                return;
+            }
+            commitPasteText(detail.text ?? '');
+        };
+
         const handleKeyDown = (e: KeyboardEvent) => {
             if (isEditableTarget(e.target)) return;
             // Iframe keydowns arrive re-dispatched on `window`, so `isEditableTarget`
@@ -695,70 +911,6 @@ export const Canvas: React.FC<CanvasProps> = ({ showTransitions, onZoomChange, o
             const framework = project?.framework ?? 'react';
             const isVue = framework === 'vue';
             const state = findFrameSource(project, activeStateId);
-
-            // Cmd/Ctrl+V: handled before the active-frame guard because pasting
-            // with nothing selected creates a new frame at viewport center.
-            if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'v') {
-                const clip = elementClipboardRef.current;
-                if (!clip || clip.snippets.length === 0) return;
-                e.preventDefault();
-
-                // Defer one RAF so `useImageDrop`'s `paste` handler can stamp its flag first.
-                requestAnimationFrame(() => {
-                    if (wasImagePasteRecentlyHandled()) return;
-
-                    if (activeElementId && state?.code) {
-                        const newCode = clip.snippets.length > 1
-                            ? (isVue
-                                ? vueInsertSnippetsAtPosition(state.code, activeElementId, 'after', clip.snippets, state.id)
-                                : insertSnippetsAtPosition(state.code, activeElementId, 'after', clip.snippets, state.id))
-                            : (isVue
-                                ? vueInsertSnippetAtPosition(state.code, activeElementId, 'after', clip.snippets[0], state.id)
-                                : insertSnippetAtPosition(state.code, activeElementId, 'after', clip.snippets[0], state.id));
-                        if (newCode) updateStateCode(state.id, newCode);
-                        return;
-                    }
-
-                    // Empty active state frame: populate it directly instead of spawning a new frame.
-                    if (state && state.kind === 'state' && !state.code.trim()) {
-                        const prepFn = isVue ? vuePrepareFreshFrameCode : prepareFreshFrameCode;
-                        const treeFn = isVue ? vueGetElementTree : getElementTree;
-                        const newCode = clip.snippets
-                            .map(s => prepFn(s, { preservePids: false }))
-                            .join('\n');
-                        updateStateCode(state.id, newCode);
-                        const tree = treeFn(newCode, state.id);
-                        setSelectedElementIds(tree.map(node => node.id));
-                        return;
-                    }
-
-                    // Nothing selected: spawn one frame per snippet at viewport center
-                    // using the copy-time offsets, with regenerated pids.
-                    const rect = canvasAreaRef.current?.getBoundingClientRect();
-                    if (!rect) return;
-                    const { x: anchorX, y: anchorY } = clientToCanvas(rect.left + rect.width / 2, rect.top + rect.height / 2);
-                    const stamp = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
-                    const orderBase = Date.now();
-                    const els = clip.snippets.map((snippet, i) => {
-                        const off = clip.offsets[i] ?? { dx: 0, dy: 0, width: 0, height: 0 };
-                        return {
-                            id: `cel-${stamp}-${i}`,
-                            x: anchorX + off.dx,
-                            y: anchorY + off.dy,
-                            width: off.width || undefined,
-                            height: off.height || undefined,
-                            code: isVue ? vueRegeneratePidsInCode(snippet) : regeneratePidsInCode(snippet),
-                            order: orderBase + i,
-                        };
-                    });
-                    if (els.length === 1) {
-                        addFrame(els[0]);
-                    } else {
-                        addFrames(els);
-                    }
-                });
-                return;
-            }
 
             // `T`: Text tool placement mode (works without an active frame).
             if (!e.metaKey && !e.ctrlKey && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 't') {
@@ -784,53 +936,11 @@ export const Canvas: React.FC<CanvasProps> = ({ showTransitions, onZoomChange, o
 
             if (!state || !state.code) return;
 
-            // Cmd/Ctrl+C
+            // Cmd/Ctrl+C: populate in-memory clipboard without preventing default
+            // so the browser's native `copy` event still fires and writes to the
+            // OS clipboard via `ClipboardEvent.clipboardData` (no Permissions Policy).
             if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'c') {
-                const rawIds = selectedElementIds.length > 0
-                    ? selectedElementIds
-                    : (activeElementId ? [activeElementId] : []);
-                if (rawIds.length === 0) return;
-                const filterFn = isVue ? vueFilterToTopmost : filterToTopmost;
-                const sourceFn = isVue ? vueGetElementSource : getElementSource;
-                const ids = filterFn(state.code, rawIds, state.id);
-                if (ids.length === 0) return;
-                const idxOf = (id: string): number => {
-                    const m = /-el-(\d+)$/.exec(id);
-                    return m ? Number(m[1]) : -1;
-                };
-                const ordered = [...ids].sort((a, b) => idxOf(a) - idxOf(b));
-                const snippets: string[] = [];
-                for (const id of ordered) {
-                    const snip = sourceFn(state.code, id, state.id);
-                    if (!snip) return;
-                    snippets.push(snip);
-                }
-                e.preventDefault();
-                // Capture iframe-local offsets relative to the first element for canvas-paste.
-                const api = getStateFrame(state.id);
-                const container = api?.container as HTMLElement | undefined;
-                const rectFor = (id: string) => {
-                    const el = container?.querySelector(
-                        `[data-element-id="${CSS.escape(id)}"]`,
-                    ) as HTMLElement | null;
-                    return el ? el.getBoundingClientRect() : null;
-                };
-                const scale = canvasTransform.scale || 1;
-                const norm = (r: DOMRect | null) => r
-                    ? (iframeFrames
-                        ? { x: r.left, y: r.top, w: r.width, h: r.height }
-                        : { x: r.left / scale, y: r.top / scale, w: r.width / scale, h: r.height / scale })
-                    : null;
-                const anchor = norm(rectFor(ordered[0]));
-                const offsets = ordered.map(id => {
-                    const n = norm(rectFor(id));
-                    if (!n || !anchor) return { dx: 0, dy: 0, width: 0, height: 0 };
-                    return { dx: n.x - anchor.x, dy: n.y - anchor.y, width: n.w, height: n.h };
-                });
-                elementClipboardRef.current = { snippets, offsets };
-                if (navigator.clipboard?.writeText) {
-                    navigator.clipboard.writeText(snippets.join('\n')).catch(() => { /* ignore */ });
-                }
+                copySelectedElements();
                 return;
             }
 
@@ -970,8 +1080,18 @@ export const Canvas: React.FC<CanvasProps> = ({ showTransitions, onZoomChange, o
             }
         };
         window.addEventListener('keydown', handleKeyDown);
-        return () => window.removeEventListener('keydown', handleKeyDown);
-    }, [projects, activeProjectId, activeStateId, activeElementId, selectedElementIds, isReadOnly, editingElementId, updateStateCode, setActiveElementId, setSelectedElementIds, addFrame, addFrames, clientToCanvas, setActiveStateId, activeAdapter, groupDefaults, setPlacementSnippet]);
+        window.addEventListener('copy', handleCopy);
+        window.addEventListener('paste', handlePaste);
+        window.addEventListener(IFRAME_COPY_EVENT, handleIframeCopy);
+        window.addEventListener(IFRAME_PASTE_EVENT, handleIframePaste);
+        return () => {
+            window.removeEventListener('keydown', handleKeyDown);
+            window.removeEventListener('copy', handleCopy);
+            window.removeEventListener('paste', handlePaste);
+            window.removeEventListener(IFRAME_COPY_EVENT, handleIframeCopy);
+            window.removeEventListener(IFRAME_PASTE_EVENT, handleIframePaste);
+        };
+    }, [projects, activeProjectId, activeStateId, activeElementId, selectedElementIds, isReadOnly, editingElementId, updateStateCode, setActiveElementId, setSelectedElementIds, addFrame, addFrames, clientToCanvas, setActiveStateId, activeAdapter, groupDefaults, setPlacementSnippet, canvasTransform.scale, iframeFrames]);
 
     const handleCanvasClick = (e: React.MouseEvent) => {
         if ((e.target as HTMLElement).closest('[id^="frame-"]')) return;

@@ -1,4 +1,4 @@
-import React, { useMemo, useEffect, useState } from "react";
+import React, { useMemo, useEffect, useRef, useState } from "react";
 import { useParams } from "@tanstack/react-router";
 import { useQuery, useMutation } from "../../server/runtime/react";
 import { api } from "../../backend/_generated/api";
@@ -66,12 +66,20 @@ import {
   looksLikeTailwind,
   parseClassName,
   probeListFor,
+  type ClassToken,
 } from "../utils/tailwind/classStyles";
 import {
-  candidatesForStyleKey,
+  ALL_CLASSES,
+  candidatesForStyleKeys,
   isWritableAsClass,
 } from "../utils/tailwind/utilitySlots";
-import { applyUtilityEdit } from "../utils/tailwind/applyUtility";
+import { applyUtilityEdits } from "../utils/tailwind/applyUtility";
+import {
+  getNativeHtmlProps,
+  getPropNameSuggestions,
+  isNativeHtmlTag,
+} from "../utils/nativeHtmlProps";
+import { validateJsxExpression } from "../utils/externalPaste";
 import {
   SpacingBox,
   isCssSpacingDef,
@@ -90,6 +98,7 @@ import {
   Button,
   Checkbox,
   Heading,
+  IconButton,
   Input,
   MenuItem,
   Row,
@@ -280,7 +289,7 @@ export const PropertiesPanel: React.FC<{
     removeStickyNote,
     updateProject,
   } = useProject();
-  const { activeAdapter } = useDesignSystem();
+  const { activeAdapter, themeMode } = useDesignSystem();
   const parseError = useParseError(activeStateId);
 
   const { workspaceId } = useParams({ strict: false }) as {
@@ -405,6 +414,35 @@ export const PropertiesPanel: React.FC<{
   );
 
   const probeFrame = useFrameStyleProbe(canvasPorts);
+  // Cache probed utility class measurements per (stateId, adapterId, themeMode)
+  // so repeated SpacingBox / inspector edits resolve without redundant IPC.
+  const probeCacheRef = useRef<
+    Map<string, Record<string, Record<string, string>>>
+  >(new Map());
+  const cssEditSeqRef = useRef(0);
+  const latestFrameRef = useRef<{
+    stateId: string | null;
+    frameId: string | null;
+    code: string | null;
+    elementId: string | null;
+    className: string;
+    currentClassSets: Record<string, Record<string, string>>;
+  }>({
+    stateId: null,
+    frameId: null,
+    code: null,
+    elementId: null,
+    className: "",
+    currentClassSets: {},
+  });
+  latestFrameRef.current = {
+    stateId: activeStateId,
+    frameId: activeFrame?.id ?? null,
+    code: activeFrame?.code ?? null,
+    elementId: activeElementId,
+    className: elementClassName,
+    currentClassSets,
+  };
 
   // `null` means `style` is a non-literal expression (`:style="myRef"`, `style={expr}`).
   const styleEntries = useMemo(() => {
@@ -675,10 +713,7 @@ export const PropertiesPanel: React.FC<{
     const finalType = type;
 
     if (type === "boolean") {
-      finalValue =
-        value === "true" ||
-        value === "true" ||
-        value.toLowerCase() === "true";
+      finalValue = value.toLowerCase() === "true";
     } else if (type === "number") {
       finalValue = Number(value);
       if (isNaN(finalValue)) return;
@@ -737,114 +772,182 @@ export const PropertiesPanel: React.FC<{
     if (newCode !== activeFrame.code) updateStateCode(activeStateId, newCode);
   };
 
-  const writeInlineStyle = (styleKey: string, value: string) => {
-    if (!activeFrame?.code || !activeElementId) return;
-    const next = value === "" ? null : value;
-    const newCode = updateStyleObjectProperty(
-      activeFrame.code,
-      activeElementId,
-      activeFrame.id,
-      styleKey,
-      next,
-    );
-    if (newCode) updateStateCode(activeStateId, newCode);
-  };
-
-  /**
-   * Writes a CSS edit back to source. On Tailwind frames, edits to class-owned
-   * properties probe candidate utility classes in the live frame first and fall
-   * back to an inline style if no candidate matches.
-   */
-  const handleCssChange = (styleKey: string, value: string) => {
-    if (!activeFrame?.code || !activeElementId) return;
-
-    const inlineOwns = styleEntries?.[styleKey] !== undefined;
-    const classOwns = classEntries[styleKey] !== undefined;
-    const shouldTryClass =
-      isTailwindFrame &&
-      !inlineOwns &&
-      (classOwns || elementClassName.trim() !== "") &&
-      isWritableAsClass(styleKey) &&
-      updateElementClassName !== undefined;
-
-    if (!shouldTryClass) {
-      writeInlineStyle(styleKey, value);
-      return;
-    }
-
-    void (async () => {
-      const written = await writeUtilityClass(styleKey, value);
-      if (!written) writeInlineStyle(styleKey, value);
-    })();
-  };
-
-  /** Returns true when the edit was committed as a class change. */
-  const writeUtilityClass = async (
-    styleKey: string,
-    value: string,
-  ): Promise<boolean> => {
-    if (!activeFrame?.code || !activeElementId || !activeStateId) return false;
-    const candidates = candidatesForStyleKey(styleKey);
-    if (candidates.length === 0) return false;
-
-    const reading = await probeFrame({
-      stateId: activeStateId,
-      properties: PANEL_CSS_NAMES,
-      probeClasses: [BASELINE_PROBE, ...candidates],
-    });
-    const baseline = reading.probed[BASELINE_PROBE];
-    if (!baseline) return false;
-
-    const resolved = candidates
-      .map((className) => ({
-        className,
-        sets: diffAgainstBaseline(reading.probed[className], baseline),
-      }))
-      .filter((c) => c.sets[styleKey] !== undefined);
-
-    const nextClassName = applyUtilityEdit(
-      { styleKey, value: value === "" ? null : value },
-      {
-        className: elementClassName,
-        resolved,
-        current: currentClassSets,
-      },
-    );
-    if (nextClassName === null) return false;
-
-    const newCode = updateElementClassName(
-      activeFrame.code,
-      activeElementId,
-      activeFrame.id,
-      nextClassName,
-    );
-    if (!newCode) return false;
-    updateStateCode(activeStateId, newCode);
-    return true;
-  };
-
-  // Chains style updates onto one working string so multi-key writes (e.g. expanding
-  // a spacing shorthand) commit atomically in a single state update.
-  const handleCssChangeMany = (
+  const writeInlineStylesMany = (
     updates: Array<{ styleKey: string; value: string | null }>,
   ) => {
-    if (!activeFrame?.code || !activeElementId) return;
-    let code = activeFrame.code;
+    const latest = latestFrameRef.current;
+    if (!latest.code || !latest.elementId || !latest.frameId || !latest.stateId) return;
+    let code = latest.code;
     let changed = false;
     for (const { styleKey, value } of updates) {
+      const normalized = value === "" ? null : value;
       const next = updateStyleObjectProperty(
         code,
-        activeElementId,
-        activeFrame.id,
+        latest.elementId,
+        latest.frameId,
         styleKey,
-        value,
+        normalized,
       );
       if (next) {
         code = next;
         changed = true;
       }
     }
-    if (changed) updateStateCode(activeStateId, code);
+    if (changed) updateStateCode(latest.stateId, code);
+  };
+
+  /**
+   * Unified CSS edit commit path for both single-property (`handleCssChange`)
+   * and multi-property (`handleCssChangeMany`, e.g. SpacingBox) edits.
+   *
+   * On Tailwind frames, probes candidate utility classes once per
+   * `(stateId, adapterId, themeMode)` cache key, applies shorthand collapse /
+   * atomic expansion via `applyUtilityEdits`, and re-reads the latest
+   * `activeFrame.code` at commit time to avoid clobbering rapid edits.
+   */
+  const commitCssEdits = (
+    updates: Array<{ styleKey: string; value: string | null }>,
+  ) => {
+    if (!activeFrame?.code || !activeElementId || !activeStateId || updates.length === 0) {
+      return;
+    }
+
+    const canTryClass =
+      isTailwindFrame &&
+      !classListIsExpression &&
+      updateElementClassName !== undefined &&
+      updates.every(({ styleKey }) => {
+        const inlineOwns = styleEntries?.[styleKey] !== undefined;
+        const classOwns = classEntries[styleKey] !== undefined;
+        return (
+          !inlineOwns &&
+          (classOwns || elementClassName.trim() !== "") &&
+          isWritableAsClass(styleKey)
+        );
+      });
+
+    if (!canTryClass) {
+      writeInlineStylesMany(updates);
+      return;
+    }
+
+    const styleKeys = updates.map((u) => u.styleKey);
+    const candidates = candidatesForStyleKeys(styleKeys);
+    if (candidates.length === 0) {
+      writeInlineStylesMany(updates);
+      return;
+    }
+
+    const targetStateId = activeStateId;
+    const targetElementId = activeElementId;
+    const cacheKey = `${targetStateId}|${activeAdapter.id}|${themeMode}`;
+    const seq = ++cssEditSeqRef.current;
+
+    const commitWithProbed = (probed: Record<string, Record<string, string>>): boolean => {
+      // Drop stale async completions if the user switched elements/states or issued a newer edit.
+      const latest = latestFrameRef.current;
+      if (
+        cssEditSeqRef.current !== seq ||
+        latest.stateId !== targetStateId ||
+        latest.elementId !== targetElementId ||
+        !latest.code ||
+        !latest.frameId
+      ) {
+        return true;
+      }
+
+      const baseline = probed[BASELINE_PROBE];
+      if (!baseline) return false;
+
+      const resolved = candidates
+        .map((className) => ({
+          className,
+          sets: diffAgainstBaseline(probed[className], baseline, className),
+        }))
+        .filter((c) => Object.keys(c.sets).length > 0);
+
+      const nextClassName = applyUtilityEdits(
+        updates.map(({ styleKey, value }) => ({
+          styleKey,
+          value: value === "" ? null : value,
+        })),
+        {
+          className: latest.className,
+          resolved,
+          current: latest.currentClassSets,
+        },
+      );
+      if (nextClassName === null) return false;
+
+      const newCode = updateElementClassName(
+        latest.code,
+        latest.elementId,
+        latest.frameId,
+        nextClassName,
+      );
+      if (!newCode) return false;
+      updateStateCode(targetStateId, newCode);
+      return true;
+    };
+
+    const cached = probeCacheRef.current.get(cacheKey);
+    const needed = [BASELINE_PROBE, ...candidates];
+    const missing = cached ? needed.filter((cls) => cached[cls] === undefined) : needed;
+
+    if (cached && missing.length === 0) {
+      if (!commitWithProbed(cached)) {
+        writeInlineStylesMany(updates);
+      }
+      return;
+    }
+
+    void (async () => {
+      try {
+        const reading = await probeFrame({
+          stateId: targetStateId,
+          properties: PANEL_CSS_NAMES,
+          probeClasses: missing,
+        });
+        const merged = {
+          ...(probeCacheRef.current.get(cacheKey) ?? {}),
+          ...reading.probed,
+        };
+        probeCacheRef.current.set(cacheKey, merged);
+        if (commitWithProbed(merged)) return;
+      } catch {
+        // Fall back to inline styles if the frame detached or the probe timed out.
+      }
+      // Only fall back to inline styles if this edit is still the latest for the same element.
+      const latest = latestFrameRef.current;
+      if (
+        cssEditSeqRef.current === seq &&
+        latest.stateId === targetStateId &&
+        latest.elementId === targetElementId
+      ) {
+        writeInlineStylesMany(updates);
+      }
+    })();
+  };
+
+  const handleCssChange = (styleKey: string, value: string) => {
+    commitCssEdits([{ styleKey, value: value === "" ? null : value }]);
+  };
+
+  const handleCssChangeMany = (
+    updates: Array<{ styleKey: string; value: string | null }>,
+  ) => {
+    commitCssEdits(updates);
+  };
+
+  const handleElementClassNameChange = (nextClassName: string) => {
+    if (!activeFrame?.code || !activeElementId || !activeStateId) return;
+    const newCode = updateElementClassName(
+      activeFrame.code,
+      activeElementId,
+      activeFrame.id,
+      nextClassName,
+    );
+    if (newCode) updateStateCode(activeStateId, newCode);
   };
 
   // Chains prop updates onto one working string so axis edits (`pt` + `pb`) commit atomically.
@@ -895,6 +998,7 @@ export const PropertiesPanel: React.FC<{
     (name.includes(".")
       ? findDef(name.substring(name.indexOf(".") + 1))
       : undefined);
+  const isNativeElement = !componentDef && isNativeHtmlTag(name);
   const reactFallback: PropSchema[] = [
     { name: "children", type: "expression", label: "Content" },
     { name: "className", type: "string", label: "Class Name" },
@@ -910,7 +1014,11 @@ export const PropertiesPanel: React.FC<{
       : activeAdapter.fallbackProps?.length
         ? activeAdapter.fallbackProps
         : reactFallback;
-  const baseFields = componentDef?.props.length ? componentDef.props : fallback;
+  const baseFields = componentDef?.props.length
+    ? componentDef.props
+    : isNativeElement
+      ? getNativeHtmlProps(name, framework)
+      : fallback;
 
   // Include any props already present in the AST even if absent from the schema.
   const allProps = [...baseFields];
@@ -931,11 +1039,14 @@ export const PropertiesPanel: React.FC<{
     (p) => !isAbsorbedSpacingSchema(p) && p.name !== "style",
   );
 
-  // Show the Props section only for components (declared in DS, PascalCase JSX, or hyphenated Vue tag).
+  // Show the Props / Attributes section for components, native HTML elements,
+  // and any element that already has AST attributes.
   const showProps =
     !!componentDef ||
+    isNativeElement ||
     /^[A-Z]/.test(name) ||
-    (framework === "vue" && name.includes("-"));
+    (framework === "vue" && name.includes("-")) ||
+    visibleProps.length > 0;
   const showRoleSwitcher =
     isTextTag(name) ||
     textStyleTags.has(name) ||
@@ -999,8 +1110,12 @@ export const PropertiesPanel: React.FC<{
       <Stack padding={4} gap={4}>
         {showProps && (
           <SectionHeader
-            title="Props"
-            description="Component properties from the design system."
+            title={isNativeElement ? "Attributes" : "Props"}
+            description={
+              isNativeElement
+                ? "HTML attributes on this element."
+                : "Component properties from the design system."
+            }
             first
           />
         )}
@@ -1123,18 +1238,33 @@ export const PropertiesPanel: React.FC<{
               <PropertyRow
                 key={propConfig.name}
                 label={propConfig.label || propConfig.name}
+                action={
+                  propData !== undefined ? (
+                    <IconButton
+                      size="sm"
+                      label={`Remove ${propConfig.name}`}
+                      onClick={() => handlePropClear(propConfig.name)}
+                    >
+                      ×
+                    </IconButton>
+                  ) : undefined
+                }
               >
                 {propConfig.type === "boolean" ||
                 propData?.type === "boolean" ? (
                   <Select
                     value={currentValue}
-                    onChange={(e) =>
+                    onChange={(e) => {
+                      if (e.target.value === "") {
+                        handlePropClear(propConfig.name);
+                        return;
+                      }
                       handlePropChange(
                         propConfig.name,
                         e.target.value,
                         "boolean",
-                      )
-                    }
+                      );
+                    }}
                   >
                     <option value="">Not set</option>
                     <option value="true">True</option>
@@ -1162,6 +1292,17 @@ export const PropertiesPanel: React.FC<{
               </PropertyRow>
             );
           })}
+        {showProps && (
+          <AddPropControl
+            key={activeElementId}
+            framework={framework}
+            isNativeElement={isNativeElement}
+            existingPropNames={Object.keys(props)}
+            onAdd={(propName, propVal, propType) =>
+              handlePropChange(propName, propVal, propType)
+            }
+          />
+        )}
 
         {showTransitions && (
           <>
@@ -1308,28 +1449,458 @@ export const PropertiesPanel: React.FC<{
             });
           })()
         )}
-        {/* Surface unparsed variant classes (e.g. hover:, md:) so elements styled only by variants don't look unstyled. */}
-        {isTailwindFrame && parsedClasses.passthrough.length > 0 && (
-          <Stack paddingY={3} gap={1}>
-            <SectionHeader
-              title="Other classes"
-              description="Variants are not editable here yet. They're preserved exactly as written."
-            />
-            <ChipRow>
-              {parsedClasses.passthrough.map((token) => (
-                <InlineChip
-                  key={token.index}
-                  mono
-                  title={`Applies when: ${token.variants.join(", ")}`}
-                >
-                  {token.raw}
-                </InlineChip>
-              ))}
-            </ChipRow>
-          </Stack>
+        {/* Interactive Classes & Variants editor (respecting dynamic class expressions). */}
+        {isTailwindFrame && (
+          <VariantClassesEditor
+            key={activeElementId}
+            classValue={elementClassName}
+            passthroughTokens={parsedClasses.passthrough}
+            classListIsExpression={classListIsExpression}
+            framework={framework}
+            onChangeClassName={handleElementClassNameChange}
+          />
         )}
       </Stack>
     </InspectorPanel>
+  );
+};
+
+const ADD_PROP_TYPES: ReadonlyArray<{
+  value: "string" | "boolean" | "number" | "expression";
+  label: string;
+}> = [
+  { value: "string", label: "String" },
+  { value: "boolean", label: "Boolean" },
+  { value: "number", label: "Number" },
+  { value: "expression", label: "Expr" },
+];
+
+const VALID_PROP_NAME_RE = /^[A-Za-z_:@][A-Za-z0-9_.:-]*$/;
+
+const AddPropControl: React.FC<{
+  framework: "react" | "vue";
+  isNativeElement: boolean;
+  existingPropNames: string[];
+  onAdd: (
+    name: string,
+    value: string,
+    type: "string" | "boolean" | "number" | "expression",
+  ) => void;
+}> = ({ framework, isNativeElement, existingPropNames, onAdd }) => {
+  const [open, setOpen] = useState(false);
+  const [propName, setPropName] = useState("");
+  const [propType, setPropType] = useState<
+    "string" | "boolean" | "number" | "expression"
+  >("string");
+  const [propValue, setPropValue] = useState("");
+  const [error, setError] = useState<string | null>(null);
+  const formRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    const raf = requestAnimationFrame(() => {
+      formRef.current?.scrollIntoView({ block: "nearest" });
+    });
+    return () => cancelAnimationFrame(raf);
+  }, [open]);
+
+  const suggestions = useMemo(() => {
+    const existing = new Set(existingPropNames);
+    const q = propName.trim().toLowerCase();
+    return getPropNameSuggestions(framework)
+      .filter((s) => !existing.has(s) && (!q || s.toLowerCase().includes(q)))
+      .slice(0, 6);
+  }, [framework, existingPropNames, propName]);
+
+  const reset = () => {
+    setOpen(false);
+    setPropName("");
+    setPropType("string");
+    setPropValue("");
+    setError(null);
+  };
+
+  const handleSubmit = () => {
+    const name = propName.trim();
+    if (!name) {
+      setError("Enter a prop name.");
+      return;
+    }
+    if (!VALID_PROP_NAME_RE.test(name)) {
+      setError("Invalid attribute/prop name.");
+      return;
+    }
+    if (propType === "number" && (propValue.trim() === "" || isNaN(Number(propValue)))) {
+      setError("Enter a valid number.");
+      return;
+    }
+    if (propType === "expression") {
+      // Synchronous parse + BANNED_GLOBALS check before writing to AST (Red-Team Amendment #2).
+      const check = validateJsxExpression(propValue, framework);
+      if (!check.ok) {
+        setError(check.error);
+        return;
+      }
+    }
+    const finalValue =
+      propType === "boolean" ? (propValue === "false" ? "false" : "true") : propValue;
+    onAdd(name, finalValue, propType);
+    reset();
+  };
+
+  if (!open) {
+    return (
+      <Row>
+        <Button
+          size="sm"
+          variant="secondary"
+          onClick={() => setOpen(true)}
+        >
+          + Add {isNativeElement ? "attribute" : "prop"}
+        </Button>
+      </Row>
+    );
+  }
+
+  return (
+    <div ref={formRef}>
+      <Stack gap={2} paddingY={1}>
+      <PropertyRow label={isNativeElement ? "Attribute name" : "Prop name"}>
+        <InspectorInput
+          autoFocus
+          placeholder="e.g. aria-label, data-testid"
+          value={propName}
+          onChange={(e) => {
+            setPropName(e.target.value);
+            setError(null);
+          }}
+          onKeyDown={(e) => {
+            if (e.key === "Enter") {
+              e.preventDefault();
+              handleSubmit();
+            } else if (e.key === "Escape") {
+              reset();
+            }
+          }}
+        />
+        {suggestions.length > 0 && (
+          <ChipRow>
+            {suggestions.map((s) => (
+              <TokenChip
+                key={s}
+                onClick={() => {
+                  setPropName(s);
+                  setError(null);
+                }}
+              >
+                {s}
+              </TokenChip>
+            ))}
+          </ChipRow>
+        )}
+      </PropertyRow>
+
+      <PropertyRow label="Type">
+        <OptionChips
+          value={propType}
+          options={ADD_PROP_TYPES}
+          onChange={(v) => {
+            const nextType = v as "string" | "boolean" | "number" | "expression";
+            setPropType(nextType);
+            setPropValue(nextType === "boolean" ? "true" : "");
+            setError(null);
+          }}
+        />
+      </PropertyRow>
+
+      <PropertyRow label="Value">
+        {propType === "boolean" ? (
+          <Select
+            value={propValue || "true"}
+            onChange={(e) => setPropValue(e.target.value)}
+          >
+            <option value="true">True</option>
+            <option value="false">False</option>
+          </Select>
+        ) : (
+          <InspectorInput
+            placeholder={
+              propType === "expression"
+                ? "e.g. items.length"
+                : propType === "number"
+                  ? "e.g. 0"
+                  : "Value..."
+            }
+            value={propValue}
+            onChange={(e) => {
+              setPropValue(e.target.value);
+              setError(null);
+            }}
+            onKeyDown={(e) => {
+              if (e.key === "Enter") {
+                e.preventDefault();
+                handleSubmit();
+              } else if (e.key === "Escape") {
+                reset();
+              }
+            }}
+          />
+        )}
+      </PropertyRow>
+
+      {error && (
+        <Text size="xs" tone="error">
+          {error}
+        </Text>
+      )}
+
+      <Row gap={1.5}>
+        <Button size="sm" variant="primary" onClick={handleSubmit}>
+          Add
+        </Button>
+        <Button size="sm" variant="secondary" onClick={reset}>
+          Cancel
+        </Button>
+      </Row>
+      </Stack>
+    </div>
+  );
+};
+
+const VARIANT_PREFIXES = [
+  "hover:",
+  "focus:",
+  "active:",
+  "sm:",
+  "md:",
+  "lg:",
+  "dark:",
+] as const;
+
+const VariantClassesEditor: React.FC<{
+  classValue: string;
+  passthroughTokens: readonly ClassToken[];
+  classListIsExpression: boolean;
+  framework: "react" | "vue";
+  onChangeClassName: (nextClassName: string) => void;
+}> = ({
+  classValue,
+  passthroughTokens,
+  classListIsExpression,
+  framework,
+  onChangeClassName,
+}) => {
+  const [editingIndex, setEditingIndex] = useState<number | null>(null);
+  const [editDraft, setEditDraft] = useState("");
+  const [adding, setAdding] = useState(false);
+  const [addDraft, setAddDraft] = useState("");
+
+  const allTokens = useMemo(
+    () => classValue.split(/\s+/).filter(Boolean),
+    [classValue],
+  );
+
+  // Split draft into variant prefix chain (e.g. "md:hover:") and utility query ("bg-").
+  const { prefixPart, queryPart } = useMemo(() => {
+    const trimmed = addDraft.trim();
+    const lastColon = trimmed.lastIndexOf(":");
+    if (lastColon === -1) return { prefixPart: "", queryPart: trimmed };
+    return {
+      prefixPart: trimmed.slice(0, lastColon + 1),
+      queryPart: trimmed.slice(lastColon + 1),
+    };
+  }, [addDraft]);
+
+  const classSuggestions = useMemo(() => {
+    const q = queryPart.toLowerCase();
+    if (!q) return [];
+    const prefixMatches: string[] = [];
+    const includesMatches: string[] = [];
+    for (const cls of ALL_CLASSES) {
+      if (cls.startsWith(q)) prefixMatches.push(cls);
+      else if (cls.includes(q)) includesMatches.push(cls);
+      if (prefixMatches.length >= 8) break;
+    }
+    return [...prefixMatches, ...includesMatches].slice(0, 8);
+  }, [queryPart]);
+
+  const removeTokenAt = (index: number) => {
+    const next = allTokens.filter((_, i) => i !== index).join(" ");
+    onChangeClassName(next);
+  };
+
+  const commitEditAt = (index: number) => {
+    const cleaned = editDraft.trim().replace(/\s+/g, " ");
+    setEditingIndex(null);
+    setEditDraft("");
+    if (!cleaned) {
+      removeTokenAt(index);
+      return;
+    }
+    const next = allTokens
+      .map((tok, i) => (i === index ? cleaned : tok))
+      .join(" ");
+    onChangeClassName(next);
+  };
+
+  const commitAdd = (rawValue?: string) => {
+    const val = (rawValue ?? addDraft).trim();
+    if (!val) {
+      setAdding(false);
+      setAddDraft("");
+      return;
+    }
+    const incoming = val.split(/\s+/).filter(Boolean);
+    const merged = [...allTokens];
+    for (const tok of incoming) {
+      if (!merged.includes(tok)) merged.push(tok);
+    }
+    onChangeClassName(merged.join(" "));
+    setAddDraft("");
+    setAdding(false);
+  };
+
+  const toggleVariantPrefix = (prefix: string) => {
+    if (addDraft.startsWith(prefix)) {
+      setAddDraft(addDraft.slice(prefix.length));
+    } else {
+      setAddDraft(`${prefix}${addDraft}`);
+    }
+  };
+
+  if (classListIsExpression) {
+    return (
+      <Stack paddingY={3} gap={1}>
+        <SectionHeader
+          title="Classes & Variants"
+          description={
+            framework === "vue"
+              ? "This element's :class binding is a dynamic expression — edit classes in code."
+              : "This element's className is a dynamic expression — edit classes in code."
+          }
+        />
+      </Stack>
+    );
+  }
+
+  return (
+    <Stack paddingY={3} gap={2}>
+      <SectionHeader
+        title="Classes & Variants"
+        description="Variant classes (hover:, md:, dark:) apply when defined in your design system's CSS."
+      />
+      {passthroughTokens.length > 0 && (
+        <ChipRow>
+          {passthroughTokens.map((token) =>
+            editingIndex === token.index ? (
+              <InspectorInput
+                key={token.index}
+                autoFocus
+                value={editDraft}
+                onChange={(e) => setEditDraft(e.target.value)}
+                onBlur={() => commitEditAt(token.index)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") {
+                    e.preventDefault();
+                    commitEditAt(token.index);
+                  } else if (e.key === "Escape") {
+                    setEditingIndex(null);
+                    setEditDraft("");
+                  }
+                }}
+              />
+            ) : (
+              <Row key={token.index} gap={0.5} align="center">
+                <TokenChip
+                  title={`Applies when: ${token.variants.join(", ")} (click to edit)`}
+                  onClick={() => {
+                    setEditingIndex(token.index);
+                    setEditDraft(token.raw);
+                  }}
+                >
+                  {token.raw}
+                </TokenChip>
+                <IconButton
+                  size="sm"
+                  label={`Remove ${token.raw}`}
+                  onClick={() => removeTokenAt(token.index)}
+                >
+                  ×
+                </IconButton>
+              </Row>
+            ),
+          )}
+        </ChipRow>
+      )}
+
+      {adding ? (
+        <Stack gap={1.5}>
+          <ChipRow>
+            {VARIANT_PREFIXES.map((prefix) => (
+              <TokenChip
+                key={prefix}
+                active={addDraft.startsWith(prefix)}
+                onClick={() => toggleVariantPrefix(prefix)}
+              >
+                {prefix}
+              </TokenChip>
+            ))}
+          </ChipRow>
+          <InspectorInput
+            autoFocus
+            placeholder="e.g. hover:bg-blue-500, md:flex"
+            value={addDraft}
+            onChange={(e) => setAddDraft(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter") {
+                e.preventDefault();
+                commitAdd();
+              } else if (e.key === "Escape") {
+                setAdding(false);
+                setAddDraft("");
+              }
+            }}
+          />
+          {classSuggestions.length > 0 && (
+            <ChipRow>
+              {classSuggestions.map((cls) => {
+                const full = `${prefixPart}${cls}`;
+                return (
+                  <TokenChip key={full} onClick={() => commitAdd(full)}>
+                    {full}
+                  </TokenChip>
+                );
+              })}
+            </ChipRow>
+          )}
+          <Row gap={1.5}>
+            <Button size="sm" variant="primary" onClick={() => commitAdd()}>
+              Add
+            </Button>
+            <Button
+              size="sm"
+              variant="secondary"
+              onClick={() => {
+                setAdding(false);
+                setAddDraft("");
+              }}
+            >
+              Cancel
+            </Button>
+          </Row>
+        </Stack>
+      ) : (
+        <Row>
+          <Button
+            size="sm"
+            variant="secondary"
+            onClick={() => setAdding(true)}
+          >
+            + Add class
+          </Button>
+        </Row>
+      )}
+    </Stack>
   );
 };
 
@@ -1381,7 +1952,7 @@ const CssPropertyRow: React.FC<CssPropertyRowProps> = ({
         {sourceClassName && (
           <InlineChip
             mono
-            title={`Set by the \`${sourceClassName}\` class. Editing this writes an inline style, which overrides it.`}
+            title={`Set by the \`${sourceClassName}\` class. Editing this updates the utility class or writes an inline style override.`}
           >
             {sourceClassName}
           </InlineChip>

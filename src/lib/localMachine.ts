@@ -16,6 +16,7 @@ import type {
   ChangeRequestCliStatus,
   ChangeRequestHost,
   CliInstallStatus,
+  DetectedEditor,
   ImportedProject,
   LiveDsRow,
   LiveInitResult,
@@ -25,6 +26,8 @@ import type {
   LocalAgentRunState,
   LocalAgentWriteBack,
   LocalAgentWriteBackDecision,
+  LocalAgentWriteBackFileDiff,
+  LocalEditorApp,
   LocalUnregisterResult,
   McpClientStatus,
   McpSetupStatus,
@@ -44,12 +47,15 @@ export type {
   ChangeRequestCliStatus,
   ChangeRequestHost,
   DaemonStatus,
+  DetectedEditor,
   LocalAgentActivity,
   LocalAgentPhase,
   LocalAgentRunSnapshot,
   LocalAgentRunState,
   LocalAgentWriteBack,
   LocalAgentWriteBackDecision,
+  LocalAgentWriteBackFileDiff,
+  LocalEditorApp,
   McpClientStatus,
   McpSetupStatus,
 }
@@ -310,8 +316,10 @@ export async function cancelLocalAgentImport(
 }
 
 /**
- * Whether the editor shows the buttons that approve or decline a code
- * handoff's changes. The desktop app asks in a native dialog instead.
+ * Whether the editor sends write-back approval directly over HTTP.
+ * In desktop mode, clicking "Write changes" triggers a native OS confirmation
+ * dialog via `requestDesktopWriteBackConfirm` so the user can review diffs
+ * first without bypassing the native confirmation guarantee.
  */
 export function answersWriteBackInEditor(): boolean {
   return !isDesktop()
@@ -324,6 +332,70 @@ export async function respondLocalAgentWriteBack(
 ): Promise<void> {
   if (isDesktop()) throw new Error('Answer in the Statecraft dialog.')
   await localApiPost('machine/agent-import/respond', { runId, decision })
+}
+
+/** Fetch on-demand before/after text diff for a single file in a pending write-back plan. */
+export async function getLocalAgentWriteBackDiff(
+  runId: string,
+  rel: string,
+): Promise<LocalAgentWriteBackFileDiff> {
+  if (isDesktop()) return desktop.getLocalAgentWriteBackDiff(runId, rel)
+  const { diff } = await localApiPost<{ diff: LocalAgentWriteBackFileDiff }>(
+    'machine/agent-import/diff',
+    { runId, rel },
+  )
+  return diff
+}
+
+/** Trigger the native OS confirmation dialog in desktop mode. Returns true if approved. */
+export function requestDesktopWriteBackConfirm(runId: string): Promise<boolean> {
+  if (!isDesktop()) {
+    return Promise.reject(new Error('Native write-back confirmation is desktop-only.'))
+  }
+  return desktop.requestWriteBackConfirm(runId)
+}
+
+/** Decline a pending code handoff write-back in desktop or browser-local mode. */
+export async function declineLocalAgentWriteBack(runId: string): Promise<void> {
+  if (isDesktop()) {
+    await desktop.declineLocalAgentWriteBack(runId)
+    return
+  }
+  await localApiPost('machine/agent-import/respond', { runId, decision: 'decline' })
+}
+
+/** Resolve the synced on-disk file path for `(projectId, stateId)`, or null. */
+export async function resolveSyncedStateFile(
+  projectId: string,
+  stateId: string,
+): Promise<string | null> {
+  if (isDesktop()) return desktop.resolveSyncedStateFile(projectId, stateId)
+  const { path } = await localApiPost<{ path: string | null }>(
+    'machine/resolve-state-file',
+    { projectId, stateId },
+  )
+  return path ?? null
+}
+
+/** Detect allow-listed local IDEs installed on this machine. */
+export async function detectInstalledEditors(): Promise<DetectedEditor[]> {
+  if (isDesktop()) return desktop.detectInstalledEditors()
+  const { editors } = await localApiPost<{ editors: DetectedEditor[] }>(
+    'machine/detect-editors',
+  )
+  return editors ?? []
+}
+
+/** Open a confined local file path in an allow-listed IDE. */
+export async function openInEditor(
+  path: string,
+  editor: LocalEditorApp,
+): Promise<void> {
+  if (isDesktop()) {
+    await desktop.openInEditor(path, editor)
+    return
+  }
+  await localApiPost('machine/open-in-editor', { path, editor })
 }
 
 /**

@@ -329,7 +329,9 @@ pub(super) async fn finish_handoff_copy(
             build_check_skipped: snap.build_check_skipped.clone(),
         }
     };
+    let diff_guard = super::types::register_diff_source(&snapshot, Arc::clone(&copy), plan.clone());
     let decision = wait_for_decision(review, &mut cancel_rx, &mut decision_rx, confirm).await;
+    drop(diff_guard);
     lock_recover(&snapshot).write_back = None;
     let overwrite = match decision {
         None => {

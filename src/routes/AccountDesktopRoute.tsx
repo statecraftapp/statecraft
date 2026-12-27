@@ -157,7 +157,7 @@ export function AccountDesktopRoute() {
                 where projects sync to disk, the command-line tool, and background file sync.
               </>
             ) : (
-              'What works directly in this browser, what the command-line tool and your coding agent add on your computer, and when an Anthropic API key or the macOS desktop app is needed.'
+              'What works directly in this browser, what the command-line tool and your coding agent add on your computer, and when an LLM API key or the macOS desktop app is needed.'
             )
           }
         />
@@ -398,7 +398,7 @@ export function AccountDesktopRoute() {
 
 // Shown when opening a team server in a regular web browser (`!canManageLocalMachine()`).
 // Explains what works in the browser as-is, what the `statecraft` CLI + MCP add on
-// macOS and Linux without an Anthropic API key, and when an Anthropic API key or
+// macOS and Linux without an LLM API key, and when an LLM API key or
 // the macOS desktop app is needed for in-app agent screens.
 function BrowserTeamServerGuide() {
   const connection = useQuery(api.agentRuns.myConnection, {});
@@ -412,7 +412,7 @@ function BrowserTeamServerGuide() {
     <Stack>
       <SettingsSection
         title="In this browser"
-        help="Works in any browser with no local install and no Anthropic API key."
+        help="Works in any browser with no local install and no LLM API key."
       >
         <Card tone="quiet" paddingX={4} paddingY={3.5}>
           <List size="sm" tone="secondary" loose>
@@ -434,7 +434,7 @@ function BrowserTeamServerGuide() {
 
       <SettingsSection
         title="Command line & coding agents"
-        help="Works on macOS and Linux with your own Claude Code, Codex, Cursor or Claude Desktop sign-in — no Anthropic API key needed on this server."
+        help="Works on macOS and Linux with your own Claude Code, Codex, Cursor or Claude Desktop sign-in — no LLM API key needed on this server."
       >
         <Stack gap={3}>
           {connection ? (
@@ -501,15 +501,15 @@ function BrowserTeamServerGuide() {
                   </Row>
                   <Text size="xs" tone="secondary" lineHeight="normal">
                     {keyLoading
-                      ? 'Checking Anthropic API key…'
+                      ? 'Checking LLM API key…'
                       : keyReady
-                        ? 'Ready — an Anthropic API key is configured, so every AI feature works in this browser.'
-                        : 'Needs an Anthropic API key (yours under Integrations, or a shared key set on this server).'}
+                        ? 'Ready — an LLM API key is configured, so every AI feature works in this browser.'
+                        : 'Needs an LLM API key (yours under Integrations, or a shared key set on this server).'}
                   </Text>
                 </Stack>
                 {!keyLoading && !keyReady ? (
                   <Button asChild size="sm" variant="primary">
-                    <Link to="/account/integrations">Add Anthropic API key</Link>
+                    <Link to="/account/integrations">Add LLM API key</Link>
                   </Button>
                 ) : null}
               </Row>
@@ -523,7 +523,7 @@ function BrowserTeamServerGuide() {
                   </Text>
                   <Text size="xs" tone="secondary" lineHeight="normal">
                     On a Mac with Apple silicon, the Statecraft desktop app joins this server, runs
-                    these features through local Claude Code or Codex with no Anthropic API key, and
+                    these features through local Claude Code or Codex with no LLM API key, and
                     connects local folders without the terminal.
                   </Text>
                 </Stack>

@@ -754,6 +754,8 @@ export default defineSchema({
         hintTitle: v.optional(v.string()),
         hintSuggestion: v.optional(v.string()),
         offendingComponent: v.optional(v.string()),
+        stack: v.optional(v.string()),
+        componentStack: v.optional(v.string()),
       }),
     ),
     reportedAt: v.number(),

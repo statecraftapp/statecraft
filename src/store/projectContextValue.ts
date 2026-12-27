@@ -58,16 +58,14 @@ export interface ProjectContextType {
   setActiveWorkspaceId: (id: Id<'workspaces'>) => void;
   setActiveSnapshotId: (id: string | null) => void;
   createProject: (name: string, goal: string, designSystemId: string, framework?: 'react' | 'vue') => void;
-  // Frictionless "New project": creates an auto-named, blank Plain HTML / React
-  // scratch project and opens it, flagging it so the onboarding window appears.
+  // Frictionless "New project": creates an auto-named, blank scratch project
+  // bound to the workspace's oldest selectable design system (or Plain HTML).
   createBlankScratchProject: () => Promise<void>;
-  // Id of the just-created project for which the onboarding window should show
-  // (one-shot). Null when no window is pending.
+  /** @deprecated Retired no-op; awaiting App.tsx OnboardingDesignSystemWindow removal. */
   pendingOnboardingProjectId: string | null;
-  // Clears the onboarding signal (also the "Start from scratch" / close action).
+  /** @deprecated Retired no-op; awaiting App.tsx OnboardingDesignSystemWindow removal. */
   dismissOnboarding: () => void;
-  // Applies an onboarding design-system pick to the active project: a live
-  // same-framework swap, or a framework re-base (which reloads the editor).
+  /** @deprecated Retired no-op; awaiting App.tsx OnboardingDesignSystemWindow removal. */
   selectOnboardingDesignSystem: (choice: OnboardingDsChoice) => Promise<void>;
   duplicateProject: (id: string, name: string, goal: string) => Promise<void>;
 

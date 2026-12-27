@@ -20,9 +20,6 @@ import {
   listLiveDesignSystems,
   localMachineShelfTitle,
   onLiveSourcesChanged,
-  pickManifestFile,
-  readManifestSlug,
-  registerLiveManifest,
   revealInFinder,
   triggerLiveBuild,
   unregisterLiveSource,
@@ -40,31 +37,18 @@ import {
 import { DsPaletteChip } from '../DesignSystemListRow'
 import { SetupCommandPanel } from './SetupCommandPanel'
 import { setupCommandPanelKey } from './setupCommandButton'
-import { initialSlug } from './manifestSlug'
 import {
-  Badge, Button, Card, Field, IconTile, Input, ListRow, Row, Stack, StatusDot, Text,
+  LocalManifestRegisterCard,
+  pickLocalManifest,
+  type SelectedManifest,
+} from './LocalManifestRegisterCard'
+import {
+  Badge, Button, Card, IconTile, ListRow, Row, Stack, StatusDot, Text,
 } from '../../ui'
 
 function capitalize(s: string): string {
   return s ? s.charAt(0).toUpperCase() + s.slice(1) : s
 }
-
-
-// --- slug rules (mirror daemon/core/src/live_source/init.rs validate_slug) --
-const SLUG_RE = /^[a-z0-9](?:[a-z0-9-]{1,30}[a-z0-9])$/
-
-function validateSlug(slug: string): string | null {
-  if (!slug) return 'Required.'
-  if (slug.length < 3) return 'Too short — minimum 3 characters.'
-  if (slug.length > 32) return 'Too long — maximum 32 characters.'
-  if (!SLUG_RE.test(slug))
-    return 'Lower-case letters, digits and dashes only; cannot start or end with a dash.'
-  return null
-}
-
-// --- path helpers (macOS, `/` separators) ----------------------------------
-const dirname = (p: string) =>
-  p.replace(/\/+$/, '').replace(/\/[^/]*$/, '') || '/'
 
 // --- status (see `onThisMacStatus.ts`) -------------------------------------
 const DOT_TONE: Record<StatusVariant, 'success' | 'warning' | 'error' | 'muted'> = {
@@ -226,45 +210,15 @@ export function OnThisMacDesignSystems({
   }, [refetch])
 
   // --- register-existing-manifest form -------------------------------------
-  const [register, setRegister] = useState<
-    { manifestPath: string; repoRoot: string; slug: string } | null
-  >(null)
-  const [registering, setRegistering] = useState(false)
-  const [registerError, setRegisterError] = useState<string | null>(null)
+  const [register, setRegister] = useState<{
+    manifest: SelectedManifest
+    error: string | null
+  } | null>(null)
 
   const onConnect = async () => {
-    setRegisterError(null)
-    const manifestPath = await pickManifestFile()
-    if (!manifestPath) return
-    const repoRoot = dirname(manifestPath)
-    const { slug, error } = await initialSlug(manifestPath, readManifestSlug)
-    setRegister({ manifestPath, repoRoot, slug })
-    setRegisterError(error)
-  }
-
-  const onSubmitRegister = async () => {
-    if (!register) return
-    const slugErr = validateSlug(register.slug)
-    if (slugErr) {
-      setRegisterError(slugErr)
-      return
-    }
-    setRegistering(true)
-    setRegisterError(null)
-    try {
-      await registerLiveManifest({
-        repoRoot: register.repoRoot,
-        workspaceId,
-        slug: register.slug,
-        manifestPath: register.manifestPath,
-      })
-      setRegister(null)
-      await refetch()
-    } catch (e) {
-      setRegisterError(e instanceof Error ? e.message : String(e))
-    } finally {
-      setRegistering(false)
-    }
+    const picked = await pickLocalManifest()
+    if (!picked) return
+    setRegister(picked)
   }
 
   const onRebuild = async (row: LiveDsRow) => {
@@ -329,62 +283,17 @@ export function OnThisMacDesignSystems({
       </Row>
 
       {register ? (
-        <Card tone="quiet" paddingY={4} paddingX={4.5}>
-          <Stack gap={3}>
-            <Text as="div" size="xs" tone="secondary">
-              Registering{' '}
-              <Text as="code" mono tone="primary">{register.manifestPath}</Text>
-              <br />
-              Repo root:{' '}
-              <Text as="code" mono tone="primary">{register.repoRoot}</Text>
-            </Text>
-            <Stack maxWidth={320}>
-              <Field
-                label="Slug"
-                id="ds-slug"
-                hint={
-                  register.slug ? undefined : (
-                    <>
-                      Enter a slug, such as acme-ui, or add <code>slug:</code> to statecraft.yaml
-                    </>
-                  )
-                }
-                error={registerError ?? undefined}
-              >
-                <Input
-                  // The visible label is linked through `id`. The name is also
-                  // set on the input, so tools that read only the input's own
-                  // attributes find it.
-                  name="slug"
-                  aria-label="Slug"
-                  value={register.slug}
-                  autoFocus
-                  required
-                  onChange={(e) => setRegister({ ...register, slug: e.target.value })}
-                  placeholder="acme-ui"
-                />
-              </Field>
-            </Stack>
-            <Row gap={2}>
-              <Button
-                variant="primary"
-                disabled={registering || validateSlug(register.slug) !== null}
-                onClick={onSubmitRegister}
-              >
-                {registering ? 'Registering…' : 'Register'}
-              </Button>
-              <Button
-                disabled={registering}
-                onClick={() => {
-                  setRegister(null)
-                  setRegisterError(null)
-                }}
-              >
-                Cancel
-              </Button>
-            </Row>
-          </Stack>
-        </Card>
+        <LocalManifestRegisterCard
+          key={register.manifest.manifestPath}
+          workspaceId={workspaceId}
+          manifest={register.manifest}
+          initialError={register.error}
+          onCancel={() => setRegister(null)}
+          onRegistered={async () => {
+            setRegister(null)
+            await refetch()
+          }}
+        />
       ) : null}
 
       {error ? (

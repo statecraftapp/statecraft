@@ -536,7 +536,7 @@ Restoring it brings them back. Other files in the folder stay.
   server's import agent reads the codebase, works out framework / entry /
   install / Tailwind / CSS engine / frame, curates the component
   catalogue, and proves it with real builds. It uses the server's
-  configured LLM provider (or your personal Anthropic key) and takes
+  configured LLM provider (or your personal LLM API key) and takes
   minutes, so prefer \`design-system add\` when you can read the repo and
   work the config out yourself — that needs no API key and is instant.
   \`--folder\` serves a local checkout from this machine, so the command
@@ -553,7 +553,7 @@ Restoring it brings them back. Other files in the folder stay.
   — an agent reads the codebase and rebuilds one user journey as a
   new project, one state per screen, in the design system's framework.
   It takes minutes. It uses the server's configured LLM provider (or
-  your personal Anthropic key) if one is set. Without one, your coding
+  your personal LLM API key) if one is set. Without one, your coding
   agent (Claude Code or Codex) does the work: the command starts it on
   this computer and waits until the run ends. Pass \`--agent claude-code\`
   or \`--agent codex\` when both are installed. If you are going to write

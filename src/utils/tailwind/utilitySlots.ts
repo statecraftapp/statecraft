@@ -127,7 +127,7 @@ const LITERAL_SLOTS: Record<string, string[]> = {
 }
 
 /** All class names in the surface, expanded once. */
-const ALL_CLASSES: string[] = (() => {
+export const ALL_CLASSES: readonly string[] = (() => {
     const out = new Set<string>()
     for (const exp of EXPANSIONS) for (const c of expand(exp)) out.add(c)
     for (const lit of LITERALS) out.add(lit)
@@ -166,6 +166,32 @@ export function candidatesForStyleKey(styleKey: string): string[] {
         out.push(...(byPrefix.get(`-${prefix}`) ?? []))
     }
     return out
+}
+
+const PADDING_SIDES = ['paddingTop', 'paddingRight', 'paddingBottom', 'paddingLeft'] as const
+const MARGIN_SIDES = ['marginTop', 'marginRight', 'marginBottom', 'marginLeft'] as const
+
+/**
+ * Deduplicated union of candidate classes for a batch of style keys.
+ * When any padding or margin side is included, all 4 sides of that group are
+ * probed together so shorthand expansion (`p-4` → `px-4 pt-6 pb-4`) and
+ * collapsing (`pl-4 pr-4` → `px-4`) resolve in a single `probeFrame` call.
+ */
+export function candidatesForStyleKeys(styleKeys: readonly string[]): string[] {
+    const expandedKeys = new Set<string>(styleKeys)
+    for (const key of styleKeys) {
+        if ((PADDING_SIDES as readonly string[]).includes(key) || key === 'padding') {
+            for (const side of PADDING_SIDES) expandedKeys.add(side)
+        }
+        if ((MARGIN_SIDES as readonly string[]).includes(key) || key === 'margin') {
+            for (const side of MARGIN_SIDES) expandedKeys.add(side)
+        }
+    }
+    const out = new Set<string>()
+    for (const key of expandedKeys) {
+        for (const cls of candidatesForStyleKey(key)) out.add(cls)
+    }
+    return [...out]
 }
 
 /** True when the panel can express this property as a utility class at all. */

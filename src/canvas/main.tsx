@@ -15,12 +15,9 @@ import { attachErrorBridge } from './attachErrorBridge'
 import { CanvasApp } from './CanvasApp'
 import { CanvasCaptureSurface, CanvasPlaySurface, CanvasTileSurface } from './PreviewSurfaces'
 import { installBackspaceNavGuard } from '../lib/backspaceNavGuard'
-// <UiRoot> loads the design tokens and the dark / light @media rules. Without
-// it every `var(--…)` in App.css resolves to nothing, which is why canvas
-// chrome once looked off-colour.
+// <UiRoot> loads the design tokens and the dark / light @media rules.
 import { UiRoot } from '../ui/Root/Root'
 import { CanvasBootShell } from '../ui/Canvas/Canvas'
-import '../index.css'
 
 const rootEl = document.getElementById('root')
 if (!rootEl) {

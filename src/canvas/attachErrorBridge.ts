@@ -31,13 +31,10 @@ export function attachErrorBridge({ errorPort }: Options): () => void {
       postOnPort<ErrorPortMessage>(errorPort, {
         kind: 'runtime-error',
         stateId,
-        // Source is currently always 'react' since runtimeErrorStore is
-        // populated by react-live's LiveContext. Vue runtime errors come
-        // in through a separate channel (the in-iframe Vue runtime posts
-        // to the frameHost) and bypass this store. Task #8 follow-up if
-        // Vue runtime errors need to reach the daemon's _status.md too.
-        source: 'react',
+        source: err.source ?? 'react',
         message: err.message,
+        ...(err.stack ? { stack: err.stack } : {}),
+        ...(err.componentStack ? { componentStack: err.componentStack } : {}),
       })
     } else {
       postOnPort<ErrorPortMessage>(errorPort, {

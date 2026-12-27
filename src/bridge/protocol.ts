@@ -175,6 +175,7 @@ export interface RuntimeErrorMessage {
   source: 'react' | 'vue'
   message: string
   stack?: string
+  componentStack?: string
 }
 
 export interface RuntimeErrorClearedMessage {

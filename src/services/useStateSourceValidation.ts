@@ -28,6 +28,8 @@ import type { Project } from '../types';
  * the store, avoiding an import cycle. Same placement as
  * `stateRenderStatusReporter.ts`.
  */
+const VALIDATION_DEBOUNCE_MS = 150;
+
 export function useStateSourceValidation(project: Project | null | undefined): void {
     const lastSource = useRef(new Map<string, string>()); // id -> last-parsed code
     const knownIds = useRef(new Set<string>());
@@ -38,7 +40,8 @@ export function useStateSourceValidation(project: Project | null | undefined): v
 
         // Reset trackers on project switch so a stale "unchanged" cache entry
         // can't skip a needed re-parse in the new project.
-        if (trackedProjectId.current !== project.id) {
+        const isProjectSwitch = trackedProjectId.current !== project.id;
+        if (isProjectSwitch) {
             trackedProjectId.current = project.id;
             lastSource.current.clear();
             knownIds.current.clear();
@@ -53,22 +56,16 @@ export function useStateSourceValidation(project: Project | null | undefined): v
         }));
 
         const seen = new Set<string>();
-        for (const { id, code } of frames) {
-            seen.add(id);
-            knownIds.current.add(id);
-            if (lastSource.current.get(id) === code) continue; // unchanged, skip re-parse
-            lastSource.current.set(id, code);
-
-            // A blank artboard is valid (renders an empty frame, never an error).
-            const err = code.trim() === '' ? null : check(code);
-            if (err) {
-                setParseError(id, err); // preserves an existing banned-identifier
-            } else if (getParseError(id)?.kind !== 'banned-identifier') {
-                clearParseError(id); // don't clobber a ban
+        const dirty: Array<{ id: string; code: string }> = [];
+        for (const frame of frames) {
+            seen.add(frame.id);
+            knownIds.current.add(frame.id);
+            if (lastSource.current.get(frame.id) !== frame.code) {
+                dirty.push(frame);
             }
         }
 
-        // Clear-on-delete: a removed state/element must not strand its error.
+        // Clear-on-delete immediately so a removed state/element never strands its error.
         for (const id of Array.from(knownIds.current)) {
             if (!seen.has(id)) {
                 clearParseError(id);
@@ -76,5 +73,28 @@ export function useStateSourceValidation(project: Project | null | undefined): v
                 lastSource.current.delete(id);
             }
         }
+
+        if (dirty.length === 0) return;
+
+        const run = () => {
+            for (const { id, code } of dirty) {
+                lastSource.current.set(id, code);
+                // A blank artboard is valid (renders an empty frame, never an error).
+                const err = code.trim() === '' ? null : check(code);
+                if (err) {
+                    setParseError(id, err); // preserves an existing banned-identifier
+                } else if (getParseError(id)?.kind !== 'banned-identifier') {
+                    clearParseError(id); // don't clobber a ban
+                }
+            }
+        };
+
+        if (isProjectSwitch) {
+            run();
+            return;
+        }
+
+        const timer = setTimeout(run, VALIDATION_DEBOUNCE_MS);
+        return () => clearTimeout(timer);
     }, [project]);
 }

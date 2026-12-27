@@ -14,7 +14,7 @@ import {
   type DisplayBlock,
   type UiMessage,
 } from '../store/EditorChatRunContext';
-import { useSelectionContext } from '../hooks/useSelectionContext';
+import { useSelectionContext, type SelectionContext } from '../hooks/useSelectionContext';
 import {
   canManageLocalMachine,
   getMcpStatus,
@@ -49,7 +49,17 @@ export const ChatPanel: React.FC<{
   onThreadCreated: (threadId: Id<'editorAgentThreads'>, title: string) => void;
   /** Pre-check "Share selection" — set when opened via the inspector's button. */
   initialShareSelection?: boolean;
-}> = ({ threadId, projectId, threadTitle, onBack, onThreadCreated, initialShareSelection }) => {
+  /** Incremented by AgentsPanel when the user clicks "Attach to chat" or "Ask for changes". */
+  attachSelectionToken?: number;
+}> = ({
+  threadId,
+  projectId,
+  threadTitle,
+  onBack,
+  onThreadCreated,
+  initialShareSelection,
+  attachSelectionToken,
+}) => {
   const project = useProject();
   const run = useEditorChatRun();
   const selectionContext = useSelectionContext();
@@ -75,10 +85,15 @@ export const ChatPanel: React.FC<{
   const [localMessages, setLocalMessages] = useState<UiMessage[]>([]);
   const [input, setInput] = useState('');
   const [sendError, setSendError] = useState<string | null>(null);
-  // "Share selection" attaches the currently-selected element to the next send.
-  // Seeded on from the inspector's "Ask for changes" entry point.
+  // "Share selection" attaches the snapshotted (or currently-selected) element
+  // to the next send. Seeded on from the inspector's "Ask for changes" /
+  // "Attach to chat" entry points.
   const [shareSelection, setShareSelection] = useState(initialShareSelection ?? false);
+  const [pinnedSelection, setPinnedSelection] = useState<SelectionContext | null>(
+    initialShareSelection ? selectionContext : null,
+  );
   const scrollRef = useRef<HTMLElement | null>(null);
+  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
 
   // Hydrate DB history for a thread that isn't the engine's live one (the live
   // thread's transcript comes from the engine store). Never re-hydrate the same
@@ -108,17 +123,11 @@ export const ChatPanel: React.FC<{
   const displayMessages = isThisThreadLive ? live.messages : localMessages;
   const activeUserKey = isThisThreadLive ? live.activeUserKey : null;
 
-  // Pre-check the box when opened via the inspector's "Ask for changes". The
-  // useState initializer covers a fresh mount (list → new chat); this covers a
-  // reused instance (already in a conversation when the button is clicked).
-  useEffect(() => {
-    if (initialShareSelection) setShareSelection(true);
-  }, [initialShareSelection]);
-
-  useEffect(() => {
-    const el = scrollRef.current;
-    if (el) el.scrollTop = el.scrollHeight;
-  }, [displayMessages]);
+  // Snapshot the latest selectionContext via ref so attachSelectionToken
+  // captures what was selected when clicked without re-firing on every selection change.
+  const selectionContextRef = useRef(selectionContext);
+  const readyRef = useRef(false);
+  const busyRef = useRef(false);
 
   // --- Readiness / empty state ----------------------------------------------
   const keyInfo = chatContext?.keyInfo;
@@ -149,6 +158,46 @@ export const ChatPanel: React.FC<{
   }, [hasApiKey, localMachine]);
 
   const ready = hasApiKey || localCliAgent !== null;
+  const busy = isRunning || otherThreadRunning;
+
+  useEffect(() => {
+    selectionContextRef.current = selectionContext;
+    readyRef.current = ready;
+    busyRef.current = busy;
+  }, [selectionContext, ready, busy]);
+
+  // Pre-check the box when opened via the inspector's "Ask for changes". The
+  // useState initializer covers a fresh mount (list → new chat); this covers a
+  // reused instance (already in a conversation when the button is clicked).
+  useEffect(() => {
+    if (initialShareSelection) {
+      setShareSelection(true);
+      setPinnedSelection(selectionContextRef.current);
+    }
+  }, [initialShareSelection]);
+
+  // Handle explicit "Attach to chat" / "Ask for changes" intents: check the
+  // box, snapshot the clicked element so subsequent canvas clicks don't
+  // silently mutate what gets sent, and focus the composer when interactive.
+  const lastAttachTokenRef = useRef(0);
+  useEffect(() => {
+    if (!attachSelectionToken || attachSelectionToken === lastAttachTokenRef.current) return;
+    lastAttachTokenRef.current = attachSelectionToken;
+    setShareSelection(true);
+    setPinnedSelection(selectionContextRef.current);
+    if (readyRef.current && !busyRef.current) {
+      requestAnimationFrame(() => {
+        if (!textareaRef.current?.disabled) {
+          textareaRef.current?.focus();
+        }
+      });
+    }
+  }, [attachSelectionToken]);
+
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (el) el.scrollTop = el.scrollHeight;
+  }, [displayMessages]);
 
   // A reloaded thread whose last persisted turn is a user message means the
   // previous run never wrote its assistant reply, because the page was closed
@@ -162,12 +211,12 @@ export const ChatPanel: React.FC<{
   const handleSend = useCallback(async () => {
     const text = input.trim();
     if (!text || isRunning || otherThreadRunning || !ready || !projectId || !workspaceId) return;
-    // Snapshot the shared selection at send time, then clear the box. It is a
-    // one-shot attach ("share whatever I have selected right now").
-    const attachedSelection = shareSelection ? selectionContext : null;
+    // Send the snapshotted selection (if attached) or live selection, then clear.
+    const attachedSelection = shareSelection ? (pinnedSelection ?? selectionContext) : null;
     setInput('');
     setSendError(null);
     setShareSelection(false);
+    setPinnedSelection(null);
 
     // Create-on-first-send: a brand-new chat has no thread row until now. Its
     // title is derived from this first message. Once created we tell the parent
@@ -208,8 +257,13 @@ export const ChatPanel: React.FC<{
     onThreadCreated,
     run,
     shareSelection,
+    pinnedSelection,
     selectionContext,
   ]);
+
+  const effectiveSelection = shareSelection
+    ? (pinnedSelection ?? selectionContext)
+    : selectionContext;
 
   // --- render ----------------------------------------------------------------
   return (
@@ -257,17 +311,21 @@ export const ChatPanel: React.FC<{
         </ChatBar>
       )}
 
-      {(selectionContext || shareSelection) && (
+      {(effectiveSelection || shareSelection) && (
         <ShareSelectionRow
           checked={shareSelection}
-          label={selectionContext?.label ?? null}
-          onChange={setShareSelection}
+          label={effectiveSelection?.label ?? null}
+          onChange={(next) => {
+            setShareSelection(next);
+            setPinnedSelection(next ? selectionContext : null);
+          }}
         />
       )}
 
       <ChatBar>
         <Row gap={2} align="end">
           <Textarea
+            ref={textareaRef}
             size="sm"
             value={input}
             onChange={(e) => setInput(e.target.value)}
@@ -307,10 +365,9 @@ export const ChatPanel: React.FC<{
   );
 };
 
-// "Share selection" checkbox above the composer. When an element is selected it
-// names it (`<Button /> in Confirmation-Screen`); when it's checked but the
-// selection was since cleared it greys out, and the next send attaches
-// nothing.
+// "Share with chat" checkbox above the composer. Snapshots the selected
+// element when attached so subsequent canvas clicks don't silently change
+// what gets sent.
 const ShareSelectionRow: React.FC<{
   checked: boolean;
   label: string | null;
@@ -320,7 +377,7 @@ const ShareSelectionRow: React.FC<{
     density="compact"
     title={
       label
-        ? 'Send the selected element and its frame to Statecraft so you can ask for changes to it directly. Shares whatever you have selected at send time.'
+        ? 'Send the attached element and its frame to Statecraft so you can ask for changes to it directly.'
         : 'Select an element on the canvas to share it.'
     }
   >
@@ -331,10 +388,10 @@ const ShareSelectionRow: React.FC<{
       label={
         label ? (
           <Text size="xs" tone="secondary" truncate>
-            Share selection (<Text mono>{label}</Text>)
+            Share with chat (<Text mono>{label}</Text>)
           </Text>
         ) : (
-          <Text size="xs" tone="tertiary">Share selection (no element selected)</Text>
+          <Text size="xs" tone="tertiary">Share with chat (no element selected)</Text>
         )
       }
     />

@@ -46,6 +46,8 @@ interface RuntimeErrorPayload {
     hintTitle?: string;
     hintSuggestion?: string;
     offendingComponent?: string;
+    stack?: string;
+    componentStack?: string;
 }
 
 interface Snapshot {
@@ -99,13 +101,22 @@ export function useStateRenderStatusReporter(
                 : null;
             let runtimeError: RuntimeErrorPayload | null = null;
             if (runtimeRaw) {
-                const hint = scope ? formatRuntimeErrorHint(runtimeRaw.message, scope) : undefined;
-                const offending = extractOffendingComponent(runtimeRaw.message);
+                const hint = formatRuntimeErrorHint(
+                    runtimeRaw.message,
+                    scope ?? undefined,
+                    runtimeRaw.componentStack,
+                );
+                const offending = extractOffendingComponent(
+                    runtimeRaw.message,
+                    runtimeRaw.componentStack,
+                );
                 runtimeError = {
                     message: runtimeRaw.message,
                     ...(hint?.title && { hintTitle: hint.title }),
                     ...(hint?.suggestion && { hintSuggestion: hint.suggestion }),
                     ...(offending && { offendingComponent: offending }),
+                    ...(runtimeRaw.stack && { stack: runtimeRaw.stack }),
+                    ...(runtimeRaw.componentStack && { componentStack: runtimeRaw.componentStack }),
                 };
             }
             return { parseError, runtimeError };

@@ -28,10 +28,9 @@ import {
   createProjectFile,
   duplicateProjectFile,
   projectMetaFromRow,
-  persistProjectDesignSystem,
-  rebaseProjectFramework,
 } from '../services/projectPersistence';
 import { useProjectYDoc } from '../collab/useProjectYDoc';
+import { serverNow } from '../collab/serverClock';
 import { hashSnapshotData } from '../utils/snapshotHash';
 import {
   ORIGIN_LOCAL,
@@ -92,17 +91,12 @@ import {
 // `ProjectContextType` lives in `./projectContextValue` so the canvas
 // bundle's CanvasProjectContext can target the same shape without
 // pulling in this provider's Backend imports.
-import type { ProjectContextType, OnboardingDsChoice } from './projectContextValue';
+import type { ProjectContextType } from './projectContextValue';
 import {
   useProjectSelectorStore,
   useStoreProjectSelector,
   type ProjectSelectorStore,
 } from './projectSelectorStore';
-
-
-// Per-project localStorage flag so the onboarding window survives reloads until dismissed.
-const onboardingPendingKey = (projectId: string) =>
-  `statecraft:onboarding-pending:${projectId}`;
 
 const ProjectContext = createContext<ProjectContextType | undefined>(undefined);
 const ProjectStoreContext = createContext<ProjectSelectorStore | undefined>(undefined);
@@ -184,9 +178,8 @@ export const ProjectProvider: React.FC<{ children: React.ReactNode }> = ({ child
   const { isPreviewing, previewComponentsInView } = useDesignSystem();
   const isReadOnly = !!activeSnapshotId || !canEdit || isPreviewing;
   const notifyCommentAction = useAction(api.comments.notifyComment);
-  // Find-or-create the workspace Plain HTML design system for scratch onboarding.
+  // Find-or-create the workspace Plain HTML design system for scratch projects.
   const ensurePlainHtmlMutation = useMutation(api.designSystemGallery.ensurePlainHtml);
-  const [pendingOnboardingProjectId, setPendingOnboardingProjectId] = useState<string | null>(null);
   // Snapshot bodies are stored in Backend storage (`backend/projectSnapshots.ts`) rather than the Y.Doc.
   const backend = useBackend();
   const generateSnapshotUploadUrl = useMutation(api.projectSnapshots.generateUploadUrl);
@@ -376,6 +369,9 @@ export const ProjectProvider: React.FC<{ children: React.ReactNode }> = ({ child
     ],
   );
 
+  const currentSelectionShapeRef = useRef<SelectionShape>(currentSelectionShape);
+  currentSelectionShapeRef.current = currentSelectionShape;
+
   useEffect(() => {
     let stopInbound: (() => void) | null = null;
     const unsub = subscribeCanvasPorts((ports) => {
@@ -399,6 +395,12 @@ export const ProjectProvider: React.FC<{ children: React.ReactNode }> = ({ child
         setPickElementForTransitionIdState(shape.pickElementForTransitionId);
         setPickStateForTransitionIdState(shape.pickStateForTransitionId);
       });
+      // Push any editor selection restored before ports connected (e.g. sessionStorage activeStateId).
+      const pending = currentSelectionShapeRef.current;
+      if (!selectionShapeEqual(pending, lastSyncedSelectionRef.current)) {
+        lastSyncedSelectionRef.current = pending;
+        postOnPort<SelectionPortMessage>(ports.selectionPort, toSelectionMessage(pending));
+      }
     });
     return () => {
       stopInbound?.();
@@ -499,16 +501,30 @@ export const ProjectProvider: React.FC<{ children: React.ReactNode }> = ({ child
       setFramesInTrash((prev) => (prev.length === 0 ? prev : []));
       return;
     }
+    let disposed = false;
+    let scheduled = false;
     const fire = () => {
+      if (disposed) return;
       setActiveProjection((prev) => yDocToProject(ydoc, prev ?? undefined));
       setFramesInTrash((prev) => {
         const next = listTrash(ydoc);
         return sameTrashedFrames(prev, next) ? prev : next;
       });
     };
+    const scheduleFire = () => {
+      if (scheduled || disposed) return;
+      scheduled = true;
+      queueMicrotask(() => {
+        scheduled = false;
+        fire();
+      });
+    };
     fire();
-    ydoc.on('update', fire);
-    return () => { ydoc.off('update', fire); };
+    ydoc.on('update', scheduleFire);
+    return () => {
+      disposed = true;
+      ydoc.off('update', scheduleFire);
+    };
   }, [ydoc]);
 
   useEffect(
@@ -837,7 +853,7 @@ export const ProjectProvider: React.FC<{ children: React.ReactNode }> = ({ child
   };
 
   // Create a blank scratch project bound to the workspace's oldest selectable
-  // design system, or Plain HTML + onboarding modal if none exists.
+  // design system, or Plain HTML if none exists.
   const createBlankScratchProject = async (): Promise<void> => {
     if (!activeWorkspaceId) throw new Error('No active workspace');
     // Query once if the subscription hasn't loaded yet so we don't treat it as empty.
@@ -870,59 +886,12 @@ export const ProjectProvider: React.FC<{ children: React.ReactNode }> = ({ child
       framework,
     };
     const { id } = await createProjectFile(draft, activeWorkspaceId);
-    // Show onboarding only when no design system was inherited; persist across reloads.
-    if (!inherited) {
-      try { localStorage.setItem(onboardingPendingKey(id), '1'); } catch { /* ignore */ }
-      setPendingOnboardingProjectId(id);
-    }
     setActiveStateId(initialStateId);
     setActiveElementId(null);
     navigate({
       to: '/w/$workspaceId/p/$projectId',
       params: { workspaceId: activeWorkspaceId, projectId: id },
     });
-  };
-
-  // Clear persisted onboarding flag once the user makes a choice.
-  const dismissOnboarding = () => {
-    if (activeProjectId) {
-      try { localStorage.removeItem(onboardingPendingKey(activeProjectId)); } catch { /* ignore */ }
-    }
-    setPendingOnboardingProjectId(null);
-  };
-
-  // Re-hydrate onboarding pending flag from localStorage on project change.
-  useEffect(() => {
-    if (!activeProjectId) return;
-    let pending = false;
-    try {
-      pending = localStorage.getItem(onboardingPendingKey(activeProjectId)) === '1';
-    } catch { /* ignore */ }
-    setPendingOnboardingProjectId((prev) =>
-      pending ? activeProjectId : prev === activeProjectId ? null : prev,
-    );
-  }, [activeProjectId]);
-
-  // Apply an onboarding DS choice. Same-framework swaps live; cross-framework
-  // rebases the empty project server-side and reloads.
-  const selectOnboardingDesignSystem = async (choice: OnboardingDsChoice): Promise<void> => {
-    if (!activeProjectId || !activeWorkspaceId) return;
-    const project = localProjects.find((p) => p.id === activeProjectId);
-    const currentFramework = project?.framework ?? 'react';
-
-    const { adapterId: designSystemId, framework: targetFramework } = choice;
-
-    if (targetFramework === currentFramework) {
-      updateProject({ designSystemId });
-      await persistProjectDesignSystem(activeProjectId, designSystemId);
-      dismissOnboarding();
-      return;
-    }
-
-    // Cross-framework rebase: update row + reseed doc log, then reload.
-    await rebaseProjectFramework(activeProjectId, designSystemId, targetFramework);
-    dismissOnboarding();
-    window.location.reload();
   };
 
   const duplicateProjectAction = async (
@@ -1059,7 +1028,7 @@ export const ProjectProvider: React.FC<{ children: React.ReactNode }> = ({ child
   const removeState = (stateId: string) => {
     withYDoc((doc) => {
       const frame = findStateMap(doc, stateId);
-      if (frame) trashFrame(frame, { at: Date.now() });
+      if (frame) trashFrame(frame, { at: serverNow() });
     });
     if (activeStateId === stateId && activeProject) {
       const remaining = activeProject.states.filter((s) => s.id !== stateId);
@@ -1802,9 +1771,9 @@ export const ProjectProvider: React.FC<{ children: React.ReactNode }> = ({ child
       setActiveSnapshotId,
       createProject: createProjectAction,
       createBlankScratchProject,
-      pendingOnboardingProjectId,
-      dismissOnboarding,
-      selectOnboardingDesignSystem,
+      pendingOnboardingProjectId: null,
+      dismissOnboarding: () => {},
+      selectOnboardingDesignSystem: async () => {},
       duplicateProject: duplicateProjectAction,
       setActiveStateId,
       setActiveElementId,
@@ -1878,7 +1847,6 @@ export const ProjectProvider: React.FC<{ children: React.ReactNode }> = ({ child
       activeSnapshotBody,
       activeStateId,
       activeElementId,
-      pendingOnboardingProjectId,
       selectedElementIds,
       selectedStateIds,
       setSelectedStateIds,

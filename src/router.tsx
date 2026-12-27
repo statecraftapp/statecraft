@@ -186,12 +186,17 @@ const startSearch = (
   search: Record<string, unknown>,
 ): {
   source?: ImportSource;
-  view?: 'plain-html' | 'approval';
+  view?: 'plain-html' | 'approval' | 'folder-key' | 'manifest';
   run?: string;
 } => ({
   source: isImportSource(search.source) ? search.source : undefined,
   view:
-    search.view === 'plain-html' || search.view === 'approval' ? search.view : undefined,
+    search.view === 'plain-html' ||
+    search.view === 'approval' ||
+    search.view === 'folder-key' ||
+    search.view === 'manifest'
+      ? search.view
+      : undefined,
   run: typeof search.run === 'string' && search.run ? search.run : undefined,
 });
 

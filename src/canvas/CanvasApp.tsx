@@ -7,10 +7,6 @@ import { getActiveCanvasPortsCanvasSide, subscribeCanvasPortsCanvasSide } from '
 import { onPortMessage, postOnPort, type CommandPortMessage } from '../bridge/protocol'
 import { getStateFrame } from '../utils/canvasDragRegistry'
 import { CanvasBootShell, CanvasDocument } from '../ui/Canvas/Canvas'
-// The legacy class layer stays loaded until the last canvas-bundle consumer of
-// a legacy class (CommentThread, FrameSizeInput, LengthInput at HEAD) is on
-// src/ui. Canvas chrome in this directory no longer uses it.
-import '../App.css'
 
 /**
  * Root component of the canvas bundle's React tree.

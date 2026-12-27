@@ -121,7 +121,7 @@ export function LocalAgentImportRunBody({
   onBack,
   onRetry,
   backLabel = 'Choose another folder',
-  succeededStatusText = 'Opening Projects…',
+  succeededStatusText = 'Import complete',
   succeededActions,
 }: {
   initialSnapshot: LocalAgentRunSnapshot;

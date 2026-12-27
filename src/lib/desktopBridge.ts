@@ -537,3 +537,46 @@ export function cancelLocalAgentImport(
     { runId },
   )
 }
+
+export function getLocalAgentWriteBackDiff(
+  runId: string,
+  rel: string,
+): Promise<import('./desktopTypes').LocalAgentWriteBackFileDiff> {
+  return tauriInvoke<import('./desktopTypes').LocalAgentWriteBackFileDiff>(
+    'get_local_agent_writeback_diff',
+    { runId, rel },
+  )
+}
+
+export function requestWriteBackConfirm(runId: string): Promise<boolean> {
+  return tauriInvoke<boolean>('request_write_back_confirm', { runId })
+}
+
+export function declineLocalAgentWriteBack(runId: string): Promise<void> {
+  return tauriInvoke<void>('decline_local_agent_writeback', { runId })
+}
+
+export function resolveSyncedStateFile(
+  projectId: string,
+  stateId: string,
+): Promise<string | null> {
+  return tauriInvoke<string | null>('resolve_synced_state_file', {
+    projectId,
+    stateId,
+  })
+}
+
+export function detectInstalledEditors(): Promise<
+  import('./desktopTypes').DetectedEditor[]
+> {
+  return tauriInvoke<import('./desktopTypes').DetectedEditor[]>(
+    'detect_installed_editors',
+  )
+}
+
+export function openInEditor(
+  path: string,
+  editor: import('./desktopTypes').LocalEditorApp,
+): Promise<void> {
+  return tauriInvoke<void>('open_in_editor', { path, editor })
+}
