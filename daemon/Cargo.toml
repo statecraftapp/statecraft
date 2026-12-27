@@ -29,7 +29,7 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal", "syn
 # stack — no OpenSSL) + `futures-util` for the split stream/sink loop. `ignore`
 # is ripgrep's walker: it gives `.gitignore` respect + fast in-process walking
 # for the manifest + grep, keeping confinement airtight (no shelling out).
-tokio-tungstenite = { version = "0.24", default-features = false, features = ["connect", "rustls-tls-webpki-roots"] }
+tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect", "rustls-tls-webpki-roots"] }
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 # OS RNG for the PKCE browser-handoff nonces (`core::pkce`), shared by the tray
 # and the CLI. Direct rather than via `rand`, which is otherwise unused.
