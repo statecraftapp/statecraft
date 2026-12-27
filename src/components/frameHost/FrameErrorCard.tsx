@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import type { ResolveErrorHint } from '../../adapters/resolver';
 import {
   DEFAULT_VISIBLE_STACK_FRAMES,
@@ -29,6 +29,13 @@ export function FrameErrorCard({
 }) {
   const [showFullStack, setShowFullStack] = useState(false);
   const [copied, setCopied] = useState(false);
+  const copiedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (copiedTimerRef.current) clearTimeout(copiedTimerRef.current);
+    };
+  }, []);
 
   const cleanStack = useMemo(() => sanitizeStack(stack), [stack]);
   const cleanComponentStack = useMemo(
@@ -56,7 +63,8 @@ export function FrameErrorCard({
     if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
       void navigator.clipboard.writeText(text).then(() => {
         setCopied(true);
-        setTimeout(() => setCopied(false), 1800);
+        if (copiedTimerRef.current) clearTimeout(copiedTimerRef.current);
+        copiedTimerRef.current = setTimeout(() => setCopied(false), 1800);
       }).catch(() => {});
     }
   };

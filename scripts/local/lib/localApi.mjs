@@ -778,14 +778,17 @@ export function createLocalApi({
         { id: 'windsurf', label: 'Windsurf', bin: 'windsurf', macApp: 'Windsurf.app' },
       ];
       const pathDirs = (process.env.PATH ?? '').split(path.delimiter).filter(Boolean);
-      const hasBin = (bin) =>
-        pathDirs.some((dir) => {
-          try {
-            return fs.statSync(path.join(dir, bin)).isFile();
-          } catch {
-            return false;
-          }
-        });
+      const isExecutableFile = (full) => {
+        try {
+          const st = fs.statSync(full);
+          if (!st.isFile()) return false;
+          if (process.platform === 'win32') return true;
+          return (st.mode & 0o111) !== 0;
+        } catch {
+          return false;
+        }
+      };
+      const hasBin = (bin) => pathDirs.some((dir) => isExecutableFile(path.join(dir, bin)));
       const hasMacApp = (app) =>
         process.platform === 'darwin' &&
         (fs.existsSync(path.join('/Applications', app)) ||
@@ -819,25 +822,35 @@ export function createLocalApi({
         for (const dir of pathDirs) {
           const full = path.join(dir, bin);
           try {
-            if (fs.statSync(full).isFile()) return full;
+            const st = fs.statSync(full);
+            if (st.isFile() && (process.platform === 'win32' || (st.mode & 0o111) !== 0)) {
+              return full;
+            }
           } catch {
             // continue
           }
         }
         return null;
       };
+      const spawnDetached = (cmd, args) => {
+        const child = spawn(cmd, args, { stdio: 'ignore', detached: true });
+        child.on('error', () => {
+          // Detached launcher failures must not crash the local API server.
+        });
+        child.unref();
+      };
       const exe = findBin(spec.bin);
       if (exe) {
-        spawn(exe, ['--', checked.path], { stdio: 'ignore', detached: true }).unref();
+        spawnDetached(exe, ['--', checked.path]);
         return { ok: true };
       }
       if (process.platform === 'darwin') {
         const args = spec.macApp ? ['-a', spec.macApp, '--', checked.path] : ['--', checked.path];
-        spawn('/usr/bin/open', args, { stdio: 'ignore', detached: true }).unref();
+        spawnDetached('/usr/bin/open', args);
         return { ok: true };
       }
       if (editor === 'default') {
-        spawn('xdg-open', [checked.path], { stdio: 'ignore', detached: true }).unref();
+        spawnDetached('xdg-open', [checked.path]);
         return { ok: true };
       }
       throw new ApiError(400, `${editor} is not installed on PATH`);

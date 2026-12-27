@@ -277,20 +277,23 @@ export function applyUtilityEdits(
 
     // 2. Apply non-spacing edits individually.
     for (const edit of otherEdits) {
-        const holder = baseTokens.find(
+        const holders = baseTokens.filter(
             (t) => currentMap[t.base]?.[edit.styleKey] !== undefined,
         )
 
-        if (holder) {
+        for (const holder of holders) {
             const alsoSets = Object.keys(currentMap[holder.base] ?? {}).filter(
                 (k) => k !== edit.styleKey,
             )
             if (alsoSets.length > 0) return null
         }
 
+        const holderSet = new Set(holders)
+        const lastHolder = holders.length > 0 ? holders[holders.length - 1] : null
+
         if (edit.value === null || edit.value.trim() === '') {
-            if (holder) {
-                baseTokens = baseTokens.filter((t) => t !== holder)
+            if (holderSet.size > 0) {
+                baseTokens = baseTokens.filter((t) => !holderSet.has(t))
             }
             continue
         }
@@ -304,10 +307,12 @@ export function applyUtilityEdits(
 
         currentMap[match.className] = match.sets
 
-        if (holder) {
-            baseTokens = baseTokens.map((t) =>
-                t === holder ? { ...t, raw: match.className, base: match.className } : t,
-            )
+        if (lastHolder) {
+            baseTokens = baseTokens
+                .filter((t) => !holderSet.has(t) || t === lastHolder)
+                .map((t) =>
+                    t === lastHolder ? { ...t, raw: match.className, base: match.className } : t,
+                )
         } else {
             const maxIndex = [...baseTokens, ...passthroughTokens].reduce(
                 (m, t) => Math.max(m, t.index),

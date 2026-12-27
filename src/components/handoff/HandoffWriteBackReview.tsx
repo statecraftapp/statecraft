@@ -110,26 +110,27 @@ export function HandoffWriteBackReview({
           const entry = diffCache[cacheKey];
           return (
             <React.Fragment key={file.rel}>
-              <ListRow
-                paddingX={3.5}
-                selected={isExpanded}
-                onClick={() => toggleFile(file.rel)}
-                aria-expanded={isExpanded}
-              >
-                <Icon
-                  name={isExpanded ? 'chevronDown' : 'chevronRight'}
-                  size={13}
-                  tone="secondary"
-                />
-                <Icon name="fileCode" size={14} tone="secondary" />
-                <Text as="code" mono size="xs" truncate>
-                  {file.rel}
-                </Text>
-                {file.conflict ? (
-                  <Tag tone="warning">You changed this file since the copy was made</Tag>
-                ) : file.newFile ? (
-                  <Tag tone="accent">New</Tag>
-                ) : null}
+              <ListRow asChild paddingX={3.5} selected={isExpanded}>
+                <button
+                  type="button"
+                  onClick={() => toggleFile(file.rel)}
+                  aria-expanded={isExpanded}
+                >
+                  <Icon
+                    name={isExpanded ? 'chevronDown' : 'chevronRight'}
+                    size={13}
+                    tone="secondary"
+                  />
+                  <Icon name="fileCode" size={14} tone="secondary" />
+                  <Text as="code" mono size="xs" truncate>
+                    {file.rel}
+                  </Text>
+                  {file.conflict ? (
+                    <Tag tone="warning">You changed this file since the copy was made</Tag>
+                  ) : file.newFile ? (
+                    <Tag tone="accent">New</Tag>
+                  ) : null}
+                </button>
               </ListRow>
               {isExpanded ? (
                 <DiffViewer

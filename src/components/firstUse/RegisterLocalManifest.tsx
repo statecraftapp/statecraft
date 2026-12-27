@@ -87,9 +87,14 @@ export function RegisterLocalManifest({
   }, [registeredSlug, refetchRow])
 
   const handleChoose = async () => {
-    const result = await pickLocalManifest()
-    if (!result) return
-    setPicked(result)
+    setStatusError(null)
+    try {
+      const result = await pickLocalManifest()
+      if (!result) return
+      setPicked(result)
+    } catch (e) {
+      setStatusError(e instanceof Error ? e.message : String(e))
+    }
   }
 
   const handleRebuild = async () => {

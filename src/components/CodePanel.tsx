@@ -59,15 +59,35 @@ export const CodePanel: React.FC<{ wordWrap?: boolean; onFormat?: () => void }> 
         [activeAdapter, activeAdapterStatus.kind],
     );
     const completionDataRef = useRef(completionData);
-    completionDataRef.current = completionData;
+    const editorFrameworkRef = useRef(editorFramework);
+    useEffect(() => {
+        completionDataRef.current = completionData;
+        editorFrameworkRef.current = editorFramework;
+    }, [completionData, editorFramework]);
     const completionSource = useMemo(
-        () => createDesignSystemCompletionSource(() => completionDataRef.current),
+        () =>
+            createDesignSystemCompletionSource(
+                () => completionDataRef.current,
+                () => editorFrameworkRef.current,
+            ),
         [],
     );
 
+    const [prevStateId, setPrevStateId] = useState(activeState?.id);
     const [localCode, setLocalCode] = useState(() => stripPids(activeState?.code || ''));
     const localCodeRef = useRef(localCode);
-    localCodeRef.current = localCode;
+
+    // When switching states, update localCode on the same render as the new
+    // docKey so CodeMirrorEditor initializes directly with the target state's
+    // document instead of diffing across two unrelated states.
+    if (activeState?.id !== prevStateId) {
+        const nextStripped = stripPids(activeState?.code || '');
+        setPrevStateId(activeState?.id);
+        setLocalCode(nextStripped);
+        localCodeRef.current = nextStripped;
+    } else {
+        localCodeRef.current = localCode;
+    }
 
     // Sync external changes (Canvas/Properties/agent edits). Compare in stripped
     // space so pid-only changes (backfills, inserts) don't fight the cursor.
@@ -75,6 +95,7 @@ export const CodePanel: React.FC<{ wordWrap?: boolean; onFormat?: () => void }> 
         const stripped = stripPids(activeState?.code || '');
         if (stripped !== localCodeRef.current) {
             setLocalCode(stripped);
+            localCodeRef.current = stripped;
         }
     }, [activeState?.code]);
 
@@ -100,23 +121,33 @@ export const CodePanel: React.FC<{ wordWrap?: boolean; onFormat?: () => void }> 
         setFlashRange({ from: info.start, to: info.end, key: Date.now() });
     }, [activeElementId, activeState?.id, editorFramework]);
 
-    // Ref tracking the latest full source so the debounced pid backfill reads fresh data.
+    // Refs tracking the latest full source and active state ID so the debounced
+    // pid backfill reads fresh data and never writes across a state switch.
     const latestFullRef = useRef<string>(activeState?.code || '');
+    const activeStateIdRef = useRef<string>(activeStateId);
     useEffect(() => {
         latestFullRef.current = activeState?.code || '';
     }, [activeState?.code]);
     const pidBackfillTimerRef = useRef<number | null>(null);
+    useEffect(() => {
+        activeStateIdRef.current = activeStateId;
+        if (pidBackfillTimerRef.current) {
+            window.clearTimeout(pidBackfillTimerRef.current);
+            pidBackfillTimerRef.current = null;
+        }
+    }, [activeStateId]);
     useEffect(() => () => {
         if (pidBackfillTimerRef.current) window.clearTimeout(pidBackfillTimerRef.current);
     }, []);
 
     const handleCodeChange = useCallback((newCode: string) => {
         if (isReadOnly) return;
+        const targetStateId = activeStateId;
         setLocalCode(newCode);
         localCodeRef.current = newCode;
         const merged = mergeStrippedEdit(latestFullRef.current, newCode);
         latestFullRef.current = merged;
-        updateStateCode(activeStateId, merged);
+        updateStateCode(targetStateId, merged);
 
         // Defer the pid backfill until the user pauses typing. Seed `seen` with
         // pids from every other state so raw pasted source carrying pids gets
@@ -127,12 +158,13 @@ export const CodePanel: React.FC<{ wordWrap?: boolean; onFormat?: () => void }> 
         const pidsFn = isVue ? vueGetPidsInCode : getPidsInCode;
         pidBackfillTimerRef.current = window.setTimeout(() => {
             pidBackfillTimerRef.current = null;
+            if (activeStateIdRef.current !== targetStateId) return;
             const current = latestFullRef.current;
             const seen = new Set<string>();
             const proj = projects.find((p) => p.id === activeProjectId);
             if (proj) {
                 for (const s of proj.states) {
-                    if (s.id === activeStateId) continue;
+                    if (s.id === targetStateId) continue;
                     if (!s.code) continue;
                     for (const pid of pidsFn(s.code)) seen.add(pid);
                 }
@@ -144,14 +176,14 @@ export const CodePanel: React.FC<{ wordWrap?: boolean; onFormat?: () => void }> 
             const normalized = isVue ? withPids : wrapMultiRootJsx(withPids);
             if (normalized !== current) {
                 latestFullRef.current = normalized;
-                updateStateCode(activeStateId, normalized);
+                updateStateCode(targetStateId, normalized);
             }
             // Security: run the banned-identifier walker after pid backfill so it
             // sees stable source. Writes `banned-identifier` to parseErrorStore;
             // the canvas IframeStateFrame independently gates render on it too.
-            if (activeStateId) {
-                if (isVue) validateVueTemplate(activeStateId, latestFullRef.current);
-                else validateStateJsx(activeStateId, latestFullRef.current);
+            if (targetStateId) {
+                if (isVue) validateVueTemplate(targetStateId, latestFullRef.current);
+                else validateStateJsx(targetStateId, latestFullRef.current);
             }
         }, 400);
     }, [isReadOnly, activeStateId, editorFramework, projects, activeProjectId, updateStateCode]);

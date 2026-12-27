@@ -72,15 +72,29 @@ export const CodePanelHost: React.FC<{ defaultRect: WindowRect }> = ({ defaultRe
     });
   };
 
+  const latestStateRef = useRef<{ id: string | undefined; code: string }>({
+    id: activeState?.id,
+    code: activeState?.code ?? '',
+  });
+  useEffect(() => {
+    latestStateRef.current = { id: activeState?.id, code: activeState?.code ?? '' };
+  }, [activeState?.id, activeState?.code]);
+
   const handleFormat = useCallback(async () => {
     if (isReadOnly || !activeState || formatting) return;
+    const targetId = activeState.id;
     const fullCode = activeState.code ?? '';
     if (!fullCode.trim()) return;
     setFormatting(true);
     try {
       const formatted = await formatStateCode(fullCode, editorFramework);
-      if (formatted && formatted !== fullCode) {
-        updateStateCode(activeState.id, formatted);
+      if (
+        formatted &&
+        formatted !== fullCode &&
+        latestStateRef.current.id === targetId &&
+        latestStateRef.current.code === fullCode
+      ) {
+        updateStateCode(targetId, formatted);
       }
     } finally {
       setFormatting(false);
@@ -95,7 +109,7 @@ export const CodePanelHost: React.FC<{ defaultRect: WindowRect }> = ({ defaultRe
       setCopied(true);
       if (copiedTimerRef.current) window.clearTimeout(copiedTimerRef.current);
       copiedTimerRef.current = window.setTimeout(() => setCopied(false), 1500);
-    });
+    }).catch(() => {});
   };
 
   const handleOpenInEditor = (editor: LocalEditorApp) => {
@@ -118,7 +132,7 @@ export const CodePanelHost: React.FC<{ defaultRect: WindowRect }> = ({ defaultRe
       if (copiedPathTimerRef.current) window.clearTimeout(copiedPathTimerRef.current);
       copiedPathTimerRef.current = window.setTimeout(() => setCopiedPath(false), 1500);
       setIdeMenuOpen(false);
-    });
+    }).catch(() => {});
   };
 
   const title = activeState?.name ? `Code — ${activeState.name}` : 'Code';

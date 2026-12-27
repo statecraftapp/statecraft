@@ -21,7 +21,12 @@ import { useParseError } from '../utils/parseErrorStore';
 import { setRuntimeError, clearRuntimeError } from '../utils/runtimeErrorStore';
 import { validateStateJsx } from '../utils/astUtils';
 import { validateVueTemplate } from '../utils/vueAstUtils';
-import { IFRAME_PASTE_EVENT, type IframePasteDetail } from '../utils/externalPaste';
+import {
+    IFRAME_COPY_EVENT,
+    IFRAME_PASTE_EVENT,
+    type IframeCopyDetail,
+    type IframePasteDetail,
+} from '../utils/externalPaste';
 
 const EMPTY_SCOPE: Record<string, unknown> = Object.freeze({});
 
@@ -280,6 +285,19 @@ export const IframeStateFrame: React.FC<Props> = ({
                 cancelable: true,
             }));
         };
+        const forwardCopy = (e: ClipboardEvent) => {
+            if (isEditable(iframeDoc.activeElement)) return;
+            if (iframeWindow.getSelection()?.toString()) return;
+            const dt = e.clipboardData;
+            if (!dt) return;
+            const detail: IframeCopyDetail = {
+                setText: (text: string) => {
+                    dt.setData('text/plain', text);
+                    e.preventDefault();
+                },
+            };
+            window.dispatchEvent(new CustomEvent<IframeCopyDetail>(IFRAME_COPY_EVENT, { detail }));
+        };
         const forwardPaste = (e: ClipboardEvent) => {
             if (isEditable(iframeDoc.activeElement)) return;
             const dt = e.clipboardData;
@@ -292,15 +310,18 @@ export const IframeStateFrame: React.FC<Props> = ({
                 }
             }
             const text = dt.getData('text/plain') || '';
-            if (files.length === 0 && !text) return;
-            e.preventDefault();
+            if (files.length > 0 || text) {
+                e.preventDefault();
+            }
             const detail: IframePasteDetail = { text, files };
             window.dispatchEvent(new CustomEvent<IframePasteDetail>(IFRAME_PASTE_EVENT, { detail }));
         };
         iframeWindow.addEventListener('keydown', forward);
+        iframeWindow.addEventListener('copy', forwardCopy);
         iframeWindow.addEventListener('paste', forwardPaste);
         return () => {
             iframeWindow.removeEventListener('keydown', forward);
+            iframeWindow.removeEventListener('copy', forwardCopy);
             iframeWindow.removeEventListener('paste', forwardPaste);
         };
     }, [handle]);

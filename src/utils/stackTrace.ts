@@ -28,7 +28,7 @@ export interface FilteredStack {
 
 // Strips `?query` parameters from URLs (including pre-signed `/api/ds-assets/`
 // tokens) while preserving `:line:col` suffixes and surrounding delimiters.
-const URL_QUERY_RE = /(\b(?:https?:\/\/|blob:https?:\/\/|\/)[^\s):?#]+)\?[^\s):]+/g;
+const URL_QUERY_RE = /((?:\b(?:https?:\/\/|blob:https?:\/\/)|(?<![\w])\/)[^\s):?#]+)\?[^\s):]+/g;
 const ABOUT_SRCDOC_RE = /\babout:srcdoc\b/g;
 
 // Internal component wrappers stripped from React/Vue component stacks so users

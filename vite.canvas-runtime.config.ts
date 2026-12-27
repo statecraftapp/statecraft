@@ -33,6 +33,16 @@ export const LiveContext = createContext({
   reportRenderError: () => {},
 });
 
+const EMPTY_SCOPE = Object.freeze({});
+const VALID_IDENT_RE = /^[$_a-zA-Z][$_a-zA-Z0-9]*$/;
+const RESERVED_WORDS = new Set([
+  'await','break','case','catch','class','const','continue','debugger','default',
+  'delete','do','else','enum','export','extends','false','finally','for','function',
+  'if','implements','import','in','instanceof','interface','let','new','null',
+  'package','private','protected','public','return','static','super','switch',
+  'this','throw','true','try','typeof','var','void','while','with','yield',
+]);
+
 function compileElement(code, scope) {
   const trimmed = String(code || '').trim().replace(/;\\s*$/, '');
   if (!trimmed) {
@@ -43,7 +53,9 @@ function compileElement(code, scope) {
       transforms: ['jsx', 'typescript'],
       production: true,
     }).code.trim().replace(/;\\s*$/, '');
-    const keys = Object.keys(scope || {}).filter((k) => k !== 'React');
+    const keys = Object.keys(scope || {}).filter(
+      (k) => k !== 'React' && VALID_IDENT_RE.test(k) && !RESERVED_WORDS.has(k),
+    );
     const values = keys.map((k) => scope[k]);
     const fn = new Function('React', ...keys, 'return (\\n' + compiled + '\\n);');
     const evaluated = fn(React, ...values);
@@ -81,11 +93,22 @@ class FrameErrorBoundary extends Component {
   }
 }
 
+const scopeIds = new WeakMap();
+let nextScopeId = 1;
+function getScopeId(scope) {
+  let id = scopeIds.get(scope);
+  if (!id) {
+    id = nextScopeId++;
+    scopeIds.set(scope, id);
+  }
+  return id;
+}
+
 export function LiveProvider({ code, scope, children }) {
-  const safeScope = scope || {};
+  const safeScope = scope || EMPTY_SCOPE;
   const compiled = useMemo(() => compileElement(code, safeScope), [code, safeScope]);
   const [renderErr, setRenderErr] = useState(null);
-  const renderKey = String(code || '') + '\\0' + Object.keys(safeScope).length;
+  const renderKey = String(code || '') + '\\0' + getScopeId(safeScope);
   const activeRenderErr = renderErr && renderErr.key === renderKey ? renderErr : null;
 
   const reportRenderError = useCallback((err, info) => {
@@ -99,12 +122,13 @@ export function LiveProvider({ code, scope, children }) {
 
   const value = useMemo(() => ({
     code: String(code || ''),
+    renderKey,
     element: compiled.element,
     error: compiled.error || (activeRenderErr ? activeRenderErr.error : null),
     errorStack: compiled.error ? compiled.errorStack : (activeRenderErr ? activeRenderErr.errorStack : null),
     componentStack: compiled.error ? null : (activeRenderErr ? activeRenderErr.componentStack : null),
     reportRenderError,
-  }), [code, compiled, activeRenderErr, reportRenderError]);
+  }), [code, renderKey, compiled, activeRenderErr, reportRenderError]);
 
   return React.createElement(LiveContext.Provider, { value }, children);
 }
@@ -118,7 +142,7 @@ export function LivePreview({ style, ...rest }) {
     { style, ...rest },
     React.createElement(
       FrameErrorBoundary,
-      { key: ctx.code, onError: ctx.reportRenderError },
+      { key: ctx.renderKey || ctx.code, onError: ctx.reportRenderError },
       React.createElement(Element, null),
     ),
   );

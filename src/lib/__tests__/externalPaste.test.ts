@@ -105,6 +105,12 @@ describe('externalPaste', () => {
         const bannedVue = validateJsxExpression('globalThis.eval("1")', 'vue');
         assert.equal(bannedVue.ok, false);
 
+        const invalidVue = validateJsxExpression('foo((', 'vue');
+        assert.equal(invalidVue.ok, false);
+
+        const invalidVueOp = validateJsxExpression('1 + +', 'vue');
+        assert.equal(invalidVueOp.ok, false);
+
         const emptyExpr = validateJsxExpression('   ', 'react');
         assert.equal(emptyExpr.ok, false);
     });

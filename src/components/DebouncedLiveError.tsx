@@ -35,12 +35,34 @@ export interface StateLiveError {
 
 interface StateLiveContextValue {
   code: string;
+  renderKey: string;
   Element: React.ComponentType | null;
   error: StateLiveError | null;
   reportRenderError: (err: Error, info: ErrorInfo) => void;
 }
 
 const StateLiveContext = createContext<StateLiveContextValue | null>(null);
+
+const EMPTY_SCOPE: Record<string, unknown> = Object.freeze({});
+const VALID_IDENT_RE = /^[$_a-zA-Z][$_a-zA-Z0-9]*$/;
+const RESERVED_WORDS = new Set([
+  'await', 'break', 'case', 'catch', 'class', 'const', 'continue', 'debugger', 'default',
+  'delete', 'do', 'else', 'enum', 'export', 'extends', 'false', 'finally', 'for', 'function',
+  'if', 'implements', 'import', 'in', 'instanceof', 'interface', 'let', 'new', 'null',
+  'package', 'private', 'protected', 'public', 'return', 'static', 'super', 'switch',
+  'this', 'throw', 'true', 'try', 'typeof', 'var', 'void', 'while', 'with', 'yield',
+]);
+
+const scopeIds = new WeakMap<Record<string, unknown>, number>();
+let nextScopeId = 1;
+function getScopeId(scope: Record<string, unknown>): number {
+  let id = scopeIds.get(scope);
+  if (!id) {
+    id = nextScopeId++;
+    scopeIds.set(scope, id);
+  }
+  return id;
+}
 
 function compileStateElement(
   code: string,
@@ -56,7 +78,9 @@ function compileStateElement(
       production: true,
     });
     const cleaned = compiled.trim().replace(/;\s*$/, '');
-    const scopeKeys = Object.keys(scope).filter((k) => k !== 'React');
+    const scopeKeys = Object.keys(scope).filter(
+      (k) => k !== 'React' && VALID_IDENT_RE.test(k) && !RESERVED_WORDS.has(k),
+    );
     const scopeValues = scopeKeys.map((k) => scope[k]);
     // eslint-disable-next-line no-new-func
     const fn = new Function('React', ...scopeKeys, `return (\n${cleaned}\n);`);
@@ -115,7 +139,7 @@ export function StateLiveProvider({
   scope?: Record<string, unknown>;
   children: ReactNode;
 }) {
-  const safeScope = scope ?? {};
+  const safeScope = scope ?? EMPTY_SCOPE;
   const compiled = useMemo(
     () => compileStateElement(code, safeScope),
     [code, safeScope],
@@ -125,7 +149,7 @@ export function StateLiveProvider({
     error: StateLiveError;
   } | null>(null);
 
-  const renderKey = `${code}\0${Object.keys(safeScope).length}`;
+  const renderKey = `${code}\0${getScopeId(safeScope)}`;
   const activeRenderError = renderError && renderError.key === renderKey ? renderError.error : null;
 
   const reportRenderError = useCallback(
@@ -145,11 +169,12 @@ export function StateLiveProvider({
   const value = useMemo<StateLiveContextValue>(
     () => ({
       code,
+      renderKey,
       Element: compiled.Element,
       error: compiled.error ?? activeRenderError,
       reportRenderError,
     }),
-    [code, compiled.Element, compiled.error, activeRenderError, reportRenderError],
+    [code, renderKey, compiled.Element, compiled.error, activeRenderError, reportRenderError],
   );
 
   return <StateLiveContext.Provider value={value}>{children}</StateLiveContext.Provider>;
@@ -320,7 +345,7 @@ export function PreviewOrError({
     const Element = stateCtx.Element;
     return (
       <div style={previewStyle}>
-        <FrameErrorBoundary key={stateCtx.code} onError={stateCtx.reportRenderError}>
+        <FrameErrorBoundary key={stateCtx.renderKey} onError={stateCtx.reportRenderError}>
           {Element ? <Element /> : null}
         </FrameErrorBoundary>
       </div>

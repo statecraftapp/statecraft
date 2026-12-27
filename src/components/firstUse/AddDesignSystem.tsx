@@ -117,18 +117,30 @@ export function AddDesignSystem({
   );
 
   const setLastRepo = (target: typeof repoArg) => {
-    if (target) localStorage.setItem(localRepoKey(workspaceId), JSON.stringify(target));
-    else localStorage.removeItem(localRepoKey(workspaceId));
+    try {
+      if (target) localStorage.setItem(localRepoKey(workspaceId), JSON.stringify(target));
+      else localStorage.removeItem(localRepoKey(workspaceId));
+    } catch {
+      // Ignore storage errors (private browsing / restricted storage).
+    }
     setLastRepoState(target);
   };
 
   const setActiveRun = (snap: LocalAgentRunSnapshot | null) => {
     if (snap) {
-      localStorage.setItem(localRunKey(workspaceId), snap.runId);
+      try {
+        localStorage.setItem(localRunKey(workspaceId), snap.runId);
+      } catch {
+        // Ignore storage errors.
+      }
       onLocalRunActiveChange?.(true);
     } else {
-      localStorage.removeItem(localRunKey(workspaceId));
-      localStorage.removeItem(localRepoKey(workspaceId));
+      try {
+        localStorage.removeItem(localRunKey(workspaceId));
+        localStorage.removeItem(localRepoKey(workspaceId));
+      } catch {
+        // Ignore storage errors.
+      }
       setLastRepoState(undefined);
       onLocalRunActiveChange?.(false);
     }
@@ -136,7 +148,14 @@ export function AddDesignSystem({
   };
 
   useEffect(() => {
-    const runId = localMachine ? localStorage.getItem(localRunKey(workspaceId)) : null;
+    let runId: string | null = null;
+    if (localMachine) {
+      try {
+        runId = localStorage.getItem(localRunKey(workspaceId));
+      } catch {
+        runId = null;
+      }
+    }
     if (!runId) {
       onLocalRunActiveChange?.(false);
       return;
@@ -157,14 +176,22 @@ export function AddDesignSystem({
           // completed the import via terminal MCP.
           onLocalRunActiveChange?.(false);
         } else {
-          localStorage.removeItem(localRunKey(workspaceId));
-          localStorage.removeItem(localRepoKey(workspaceId));
+          try {
+            localStorage.removeItem(localRunKey(workspaceId));
+            localStorage.removeItem(localRepoKey(workspaceId));
+          } catch {
+            // Ignore storage errors.
+          }
           onLocalRunActiveChange?.(false);
         }
       })
       .catch(() => {
-        localStorage.removeItem(localRunKey(workspaceId));
-        localStorage.removeItem(localRepoKey(workspaceId));
+        try {
+          localStorage.removeItem(localRunKey(workspaceId));
+          localStorage.removeItem(localRepoKey(workspaceId));
+        } catch {
+          // Ignore storage errors.
+        }
         if (!cancelled) onLocalRunActiveChange?.(false);
       })
       .finally(() => {

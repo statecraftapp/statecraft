@@ -35,11 +35,14 @@ const MAX_STACK_CHARS = 3072;
 const MAX_COMPONENT_STACK_LINES = 15;
 const MAX_COMPONENT_STACK_CHARS = 1536;
 
+const URL_QUERY_RE = /((?:\b(?:https?:\/\/|blob:https?:\/\/)|(?<![\w])\/)[^\s):?#]+)\?[^\s):]+/g;
+
 function truncateField(raw: string | undefined, maxLines: number, maxChars: number): string | undefined {
   if (typeof raw !== 'string') return undefined;
   const trimmed = raw.trim();
   if (!trimmed) return undefined;
-  const lines = trimmed.split(/\r?\n/).slice(0, maxLines);
+  const sanitized = trimmed.replace(URL_QUERY_RE, '$1');
+  const lines = sanitized.split(/\r?\n/).slice(0, maxLines);
   const joined = lines.join('\n');
   return joined.length <= maxChars ? joined : joined.slice(0, maxChars - 1) + '…';
 }

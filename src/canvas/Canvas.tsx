@@ -45,7 +45,13 @@ import { detectParentAxis, getStateFrame, subscribeCanvasDropPreview, CanvasDrop
 import { findFrameSource } from '../utils/frameSource';
 import { buildDivSnippet, buildTextSnippet, isDivToolSnippet, isTextToolSnippet } from '../utils/textRoles';
 import { showHint, useTransientHint } from '../utils/transientHintStore';
-import { IFRAME_PASTE_EVENT, prepareExternalPaste, type IframePasteEvent } from '../utils/externalPaste';
+import {
+    IFRAME_COPY_EVENT,
+    IFRAME_PASTE_EVENT,
+    prepareExternalPaste,
+    type IframeCopyEvent,
+    type IframePasteEvent,
+} from '../utils/externalPaste';
 import { FrameBody } from './FrameBody';
 import { usePaletteDrag } from './usePaletteDrag';
 import { useImageDrop } from './useImageDrop';
@@ -874,6 +880,15 @@ export const Canvas: React.FC<CanvasProps> = ({ showTransitions, onZoomChange, o
             }
         };
 
+        const handleIframeCopy = (e: Event) => {
+            if (editingElementId || isReadOnly) return;
+            const detail = (e as IframeCopyEvent).detail;
+            if (!detail) return;
+            const rawText = copySelectedElements();
+            if (rawText === null) return;
+            detail.setText(rawText);
+        };
+
         const handleIframePaste = (e: Event) => {
             if (editingElementId || isReadOnly) return;
             const detail = (e as IframePasteEvent).detail;
@@ -1067,11 +1082,13 @@ export const Canvas: React.FC<CanvasProps> = ({ showTransitions, onZoomChange, o
         window.addEventListener('keydown', handleKeyDown);
         window.addEventListener('copy', handleCopy);
         window.addEventListener('paste', handlePaste);
+        window.addEventListener(IFRAME_COPY_EVENT, handleIframeCopy);
         window.addEventListener(IFRAME_PASTE_EVENT, handleIframePaste);
         return () => {
             window.removeEventListener('keydown', handleKeyDown);
             window.removeEventListener('copy', handleCopy);
             window.removeEventListener('paste', handlePaste);
+            window.removeEventListener(IFRAME_COPY_EVENT, handleIframeCopy);
             window.removeEventListener(IFRAME_PASTE_EVENT, handleIframePaste);
         };
     }, [projects, activeProjectId, activeStateId, activeElementId, selectedElementIds, isReadOnly, editingElementId, updateStateCode, setActiveElementId, setSelectedElementIds, addFrame, addFrames, clientToCanvas, setActiveStateId, activeAdapter, groupDefaults, setPlacementSnippet, canvasTransform.scale, iframeFrames]);

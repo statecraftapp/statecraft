@@ -761,7 +761,7 @@ export function useProjectYDoc({ projectId, seedProject }: Options): Y.Doc | nul
       pushFullStateToCanvas()
     }
 
-    portUnsub = subscribeCanvasPorts((p) => {
+    const subUnsub = subscribeCanvasPorts((p) => {
       // Re-arm on every change. If `p` is null (canvas unmounting), we
       // tear down; if non-null, we attach. If a new handshake replaces
       // the prior ports, we tear down the previous wiring first.
@@ -770,6 +770,7 @@ export function useProjectYDoc({ projectId, seedProject }: Options): Y.Doc | nul
     })
 
     return () => {
+      subUnsub()
       teardown()
     }
   }, [ydoc])

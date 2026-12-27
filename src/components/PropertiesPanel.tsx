@@ -902,26 +902,29 @@ export const PropertiesPanel: React.FC<{
     }
 
     void (async () => {
-      const reading = await probeFrame({
-        stateId: targetStateId,
-        properties: PANEL_CSS_NAMES,
-        probeClasses: missing,
-      });
-      const merged = {
-        ...(probeCacheRef.current.get(cacheKey) ?? {}),
-        ...reading.probed,
-      };
-      probeCacheRef.current.set(cacheKey, merged);
-      if (!commitWithProbed(merged)) {
-        // Only fall back to inline styles if this edit is still the latest for the same element.
-        const latest = latestFrameRef.current;
-        if (
-          cssEditSeqRef.current === seq &&
-          latest.stateId === targetStateId &&
-          latest.elementId === targetElementId
-        ) {
-          writeInlineStylesMany(updates);
-        }
+      try {
+        const reading = await probeFrame({
+          stateId: targetStateId,
+          properties: PANEL_CSS_NAMES,
+          probeClasses: missing,
+        });
+        const merged = {
+          ...(probeCacheRef.current.get(cacheKey) ?? {}),
+          ...reading.probed,
+        };
+        probeCacheRef.current.set(cacheKey, merged);
+        if (commitWithProbed(merged)) return;
+      } catch {
+        // Fall back to inline styles if the frame detached or the probe timed out.
+      }
+      // Only fall back to inline styles if this edit is still the latest for the same element.
+      const latest = latestFrameRef.current;
+      if (
+        cssEditSeqRef.current === seq &&
+        latest.stateId === targetStateId &&
+        latest.elementId === targetElementId
+      ) {
+        writeInlineStylesMany(updates);
       }
     })();
   };
@@ -1291,6 +1294,7 @@ export const PropertiesPanel: React.FC<{
           })}
         {showProps && (
           <AddPropControl
+            key={activeElementId}
             framework={framework}
             isNativeElement={isNativeElement}
             existingPropNames={Object.keys(props)}
@@ -1448,6 +1452,7 @@ export const PropertiesPanel: React.FC<{
         {/* Interactive Classes & Variants editor (respecting dynamic class expressions). */}
         {isTailwindFrame && (
           <VariantClassesEditor
+            key={activeElementId}
             classValue={elementClassName}
             passthroughTokens={parsedClasses.passthrough}
             classListIsExpression={classListIsExpression}
@@ -1489,6 +1494,15 @@ const AddPropControl: React.FC<{
   >("string");
   const [propValue, setPropValue] = useState("");
   const [error, setError] = useState<string | null>(null);
+  const formRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    const raf = requestAnimationFrame(() => {
+      formRef.current?.scrollIntoView({ block: "nearest" });
+    });
+    return () => cancelAnimationFrame(raf);
+  }, [open]);
 
   const suggestions = useMemo(() => {
     const existing = new Set(existingPropNames);
@@ -1549,7 +1563,8 @@ const AddPropControl: React.FC<{
   }
 
   return (
-    <Stack gap={2} paddingY={1}>
+    <div ref={formRef}>
+      <Stack gap={2} paddingY={1}>
       <PropertyRow label={isNativeElement ? "Attribute name" : "Prop name"}>
         <InspectorInput
           autoFocus
@@ -1647,7 +1662,8 @@ const AddPropControl: React.FC<{
           Cancel
         </Button>
       </Row>
-    </Stack>
+      </Stack>
+    </div>
   );
 };
 

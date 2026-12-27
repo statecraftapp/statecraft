@@ -18,6 +18,7 @@ test('sanitizeStack strips query params from URLs while preserving line:col', ()
         'TypeError: Cannot read properties of undefined (reading \'label\')',
         '    at Button (https://canvas.statecraft.app/api/ds-assets/ds1/abc/bundle.js?token=secret123&sig=xyz:42:17)',
         '    at render (/api/ds-assets/ds1/abc/chunk.js?exp=99999:10:5)',
+        '    at root (/bundle.js?token=rootsecret:3:9)',
         '    at eval (about:srcdoc:12:4)',
     ].join('\n');
 
@@ -26,8 +27,10 @@ test('sanitizeStack strips query params from URLs while preserving line:col', ()
     assert.doesNotMatch(cleaned, /token=secret123/);
     assert.doesNotMatch(cleaned, /sig=xyz/);
     assert.doesNotMatch(cleaned, /exp=99999/);
+    assert.doesNotMatch(cleaned, /token=rootsecret/);
     assert.match(cleaned, /bundle\.js:42:17\)/);
     assert.match(cleaned, /chunk\.js:10:5\)/);
+    assert.match(cleaned, /\(\/bundle\.js:3:9\)/);
     assert.doesNotMatch(cleaned, /about:srcdoc/);
     assert.match(cleaned, /<frame>:12:4/);
 });

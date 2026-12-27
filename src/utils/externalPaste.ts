@@ -7,6 +7,7 @@
 //   updateStateCode / addFrame so malicious markup or Expr props never hit the
 //   600ms debounce window.
 
+import { parseExpression } from '@babel/parser';
 import { parse as vueParse } from '@vue/compiler-dom';
 import { parseJsxCached } from './jsxParser';
 import {
@@ -33,6 +34,19 @@ export interface IframePasteDetail {
 }
 
 export type IframePasteEvent = CustomEvent<IframePasteDetail>;
+
+/**
+ * Custom window event dispatched synchronously by `IframeStateFrame` when a
+ * native `copy` event fires inside a nested state iframe, allowing `Canvas.tsx`
+ * to write the selected element markup into the iframe's `ClipboardEvent`.
+ */
+export const IFRAME_COPY_EVENT = 'statecraft:iframe-copy';
+
+export interface IframeCopyDetail {
+    setText: (text: string) => void;
+}
+
+export type IframeCopyEvent = CustomEvent<IframeCopyDetail>;
 
 export type PrepareExternalPasteResult =
     | { ok: true; code: string }
@@ -143,6 +157,16 @@ export function validateJsxExpression(
     const trimmed = expr.trim();
     if (!trimmed) {
         return { ok: false, error: 'Expression cannot be empty.' };
+    }
+    if (framework === 'vue') {
+        try {
+            parseExpression(trimmed, { plugins: ['typescript'] });
+        } catch (err) {
+            return {
+                ok: false,
+                error: `Invalid expression: ${err instanceof Error ? err.message : String(err)}`,
+            };
+        }
     }
     const synthetic =
         framework === 'vue'

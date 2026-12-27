@@ -126,9 +126,45 @@ export const ChatPanel: React.FC<{
   // Snapshot the latest selectionContext via ref so attachSelectionToken
   // captures what was selected when clicked without re-firing on every selection change.
   const selectionContextRef = useRef(selectionContext);
-  selectionContextRef.current = selectionContext;
   const readyRef = useRef(false);
   const busyRef = useRef(false);
+
+  // --- Readiness / empty state ----------------------------------------------
+  const keyInfo = chatContext?.keyInfo;
+  const platformKeyConfigured = chatContext?.platformKeyConfigured ?? false;
+  const hasByoKey = keyInfo?.hasKey ?? false;
+  const hasApiKey = hasByoKey || platformKeyConfigured;
+  const localMachine = canManageLocalMachine();
+
+  const [localCliAgent, setLocalCliAgent] = useState<McpClientStatus | null>(null);
+  const [localMcpChecked, setLocalMcpChecked] = useState(!localMachine);
+
+  useEffect(() => {
+    if (!localMachine || hasApiKey) return;
+    let cancelled = false;
+    void getMcpStatus()
+      .then((status) => {
+        if (cancelled) return;
+        const found = status.clients.find((c) => c.canRunInApp) ?? null;
+        setLocalCliAgent(found);
+        setLocalMcpChecked(true);
+      })
+      .catch(() => {
+        if (!cancelled) setLocalMcpChecked(true);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [hasApiKey, localMachine]);
+
+  const ready = hasApiKey || localCliAgent !== null;
+  const busy = isRunning || otherThreadRunning;
+
+  useEffect(() => {
+    selectionContextRef.current = selectionContext;
+    readyRef.current = ready;
+    busyRef.current = busy;
+  }, [selectionContext, ready, busy]);
 
   // Pre-check the box when opened via the inspector's "Ask for changes". The
   // useState initializer covers a fresh mount (list → new chat); this covers a
@@ -162,38 +198,6 @@ export const ChatPanel: React.FC<{
     const el = scrollRef.current;
     if (el) el.scrollTop = el.scrollHeight;
   }, [displayMessages]);
-
-  // --- Readiness / empty state ----------------------------------------------
-  const keyInfo = chatContext?.keyInfo;
-  const platformKeyConfigured = chatContext?.platformKeyConfigured ?? false;
-  const hasByoKey = keyInfo?.hasKey ?? false;
-  const hasApiKey = hasByoKey || platformKeyConfigured;
-  const localMachine = canManageLocalMachine();
-
-  const [localCliAgent, setLocalCliAgent] = useState<McpClientStatus | null>(null);
-  const [localMcpChecked, setLocalMcpChecked] = useState(!localMachine);
-
-  useEffect(() => {
-    if (!localMachine || hasApiKey) return;
-    let cancelled = false;
-    void getMcpStatus()
-      .then((status) => {
-        if (cancelled) return;
-        const found = status.clients.find((c) => c.canRunInApp) ?? null;
-        setLocalCliAgent(found);
-        setLocalMcpChecked(true);
-      })
-      .catch(() => {
-        if (!cancelled) setLocalMcpChecked(true);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [hasApiKey, localMachine]);
-
-  const ready = hasApiKey || localCliAgent !== null;
-  readyRef.current = ready;
-  busyRef.current = isRunning || otherThreadRunning;
 
   // A reloaded thread whose last persisted turn is a user message means the
   // previous run never wrote its assistant reply, because the page was closed

@@ -185,7 +185,7 @@ function valueCompletionsForProp(
   return items;
 }
 
-function applyPropCompletion(prop: PropSchema) {
+function applyPropCompletion(prop: PropSchema, framework: 'react' | 'vue') {
   return (view: EditorView, _completion: Completion, from: number, to: number) => {
     if (prop.type === 'boolean') {
       view.dispatch({
@@ -195,6 +195,14 @@ function applyPropCompletion(prop: PropSchema) {
       return;
     }
     if (prop.type === 'number' || prop.type === 'expression') {
+      if (framework === 'vue') {
+        const insert = `:${prop.name}=""`;
+        view.dispatch({
+          changes: { from, to, insert },
+          selection: EditorSelection.cursor(from + prop.name.length + 3),
+        });
+        return;
+      }
       const insert = `${prop.name}={}`;
       view.dispatch({
         changes: { from, to, insert },
@@ -217,10 +225,12 @@ function applyPropCompletion(prop: PropSchema) {
  */
 export function createDesignSystemCompletionSource(
   getData: () => DesignSystemCompletionData | null,
+  getFramework?: () => 'react' | 'vue',
 ) {
   return (context: CompletionContext): CompletionResult | null => {
     const data = getData();
     if (!data) return null;
+    const framework = getFramework ? getFramework() : 'react';
 
     const pos = context.pos;
     // Slice at most 2000 chars before cursor to keep regexes fast on large files.
@@ -300,7 +310,7 @@ export function createDesignSystemCompletionSource(
         label: p.name,
         detail: p.type,
         type: 'property',
-        apply: applyPropCompletion(p),
+        apply: applyPropCompletion(p, framework),
       }));
     if (options.length === 0) return null;
     return {

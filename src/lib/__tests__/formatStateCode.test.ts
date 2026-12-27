@@ -1,6 +1,7 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { formatStateCode } from '../../utils/formatStateCode';
+import { stripPids } from '../../utils/strippedCode';
 
 describe('formatStateCode', () => {
   it('formats single-line React JSX and preserves every data-pid', async () => {
@@ -14,6 +15,16 @@ describe('formatStateCode', () => {
     assert.ok(out.includes('data-pid="p-head"'));
     assert.ok(out.includes('data-pid="p-btn"'));
     assert.ok(!out.endsWith(';'), 'must not leave trailing semicolon');
+  });
+
+  it('does not leave blank lines after stripPids on wrapped multi-attribute tags', async () => {
+    const input =
+      '<div data-pid="p-root" role="region"><button data-pid="p-btn" type="button" aria-label="Start onboarding workflow" title="Get Started With Statecraft Now">Get Started</button></div>';
+    const out = await formatStateCode(input, 'react');
+    assert.ok(out);
+    assert.ok(out.includes('data-pid="p-btn"'));
+    const stripped = stripPids(out);
+    assert.doesNotMatch(stripped, /\n[ \t]*\n/, 'must not leave blank lines after stripping data-pid');
   });
 
   it('formats React fragments cleanly without dropping data-pids', async () => {
