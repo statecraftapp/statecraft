@@ -76,9 +76,17 @@ const stripJsdomSyncWorker: Plugin = {
   name: 'statecraft:strip-jsdom-sync-worker',
   transform(code: string, id: string) {
     if (!id.includes('XMLHttpRequest-impl')) return null;
-    const needle = 'require.resolve ? require.resolve("./xhr-sync-worker.js") : null';
-    if (!code.includes(needle)) return null;
-    return { code: code.replace(needle, 'null'), map: null };
+    const pattern =
+      /require\.resolve\s*\?\s*require\.resolve\(["']\.\/xhr-sync-worker\.js["']\)\s*:\s*null|require\.resolve\(["']\.\/xhr-sync-worker\.js["']\)/g;
+    if (!pattern.test(code)) {
+      if (code.includes('xhr-sync-worker.js')) {
+        throw new Error(
+          `statecraft:strip-jsdom-sync-worker: unrecognized xhr-sync-worker.js reference in ${id}`,
+        );
+      }
+      return null;
+    }
+    return { code: code.replace(pattern, 'null'), map: null };
   },
 };
 
