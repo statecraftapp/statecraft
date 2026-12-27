@@ -4246,7 +4246,7 @@ name = "statecraft-sync-core"
 version = "3.3.0"
 dependencies = [
  "anyhow",
- "base64 0.22.1",
+ "base64 0.23.1",
  "command-group",
  "directories",
  "futures-util",
@@ -4280,7 +4280,7 @@ name = "statecraft-tray"
 version = "3.3.0"
 dependencies = [
  "anyhow",
- "base64 0.22.1",
+ "base64 0.23.1",
  "directories",
  "getrandom 0.2.17",
  "image",
