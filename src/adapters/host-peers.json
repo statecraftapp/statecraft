@@ -125,7 +125,7 @@
       },
       {
         "specifier": "@radix-ui/react-slot",
-        "importmapUrl": "/vendor/@radix-ui/react-slot@1.2.4/index.js",
+        "importmapUrl": "/vendor/@radix-ui/react-slot@1.5.4/index.js",
         "externalSpec": "@radix-ui/react-slot",
         "locked": false,
         "workerResolver": "worker-node"
@@ -174,7 +174,7 @@
       },
       {
         "specifier": "@tanstack/react-router",
-        "importmapUrl": "/vendor/@tanstack/react-router@1.168.21/index.js",
+        "importmapUrl": "/vendor/@tanstack/react-router@1.172.0/index.js",
         "externalSpec": "@tanstack/react-router",
         "locked": true,
         "workerResolver": "worker-node"
