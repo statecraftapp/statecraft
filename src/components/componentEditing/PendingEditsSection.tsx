@@ -345,7 +345,7 @@ export function PendingEditsSection({
                     </Text>
                     <Text as="p" size="sm" tone="secondary">
                       To apply {editRows.length === 1 ? 'this edit' : `all ${editRows.length} edits`} directly
-                      in a local checkout without an Anthropic API key, ask your coding agent over{' '}
+                      in a local checkout without an LLM API key, ask your coding agent over{' '}
                       <code>statecraft mcp</code>
                       {isMacPlatform() ? ' or open the desktop app' : ''}.
                     </Text>

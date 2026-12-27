@@ -3307,6 +3307,10 @@ pub struct StateRenderRuntimeError {
     pub hint_suggestion: Option<String>,
     #[serde(default)]
     pub offending_component: Option<String>,
+    #[serde(default)]
+    pub stack: Option<String>,
+    #[serde(default)]
+    pub component_stack: Option<String>,
 }
 
 /// Payload for [`BackendHttpClient::report_state_render_parse`]. Mirrors

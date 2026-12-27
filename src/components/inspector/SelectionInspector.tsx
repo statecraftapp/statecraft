@@ -1,9 +1,10 @@
 import React, { useEffect } from 'react';
 import { useProject } from '../../store/ProjectContext';
+import { useEditorChatRun } from '../../store/EditorChatRunContext';
 import { useDock } from '../dock/DockContext';
 import { useSelectionContext } from '../../hooks/useSelectionContext';
 import { PropertiesPanel } from '../PropertiesPanel';
-import { Button, Row } from '../../ui';
+import { Button, IconButton, Row } from '../../ui';
 import { InspectorWindow } from '../../ui/Inspector/Inspector';
 
 // Contextual Properties inspector (the "selection HUD" from issue #154).
@@ -29,7 +30,16 @@ export const SelectionInspector: React.FC<{
     selectedStickyNoteId,
     activeSnapshotId,
   } = useProject();
-  const { bringToFront, zIndexOf, open, requestAgentChat, requestReflow } = useDock();
+  const run = useEditorChatRun();
+  const {
+    bringToFront,
+    zIndexOf,
+    isOpen,
+    open,
+    requestAgentChat,
+    requestReflow,
+    activeAgentConversation,
+  } = useDock();
   const selectionContext = useSelectionContext();
 
   const hasSelection =
@@ -53,6 +63,11 @@ export const SelectionInspector: React.FC<{
 
   if (!visible) return null;
 
+  const hasActiveConversation =
+    isOpen('agents') && activeAgentConversation !== null;
+  const agentBusy = run.runningThreadId !== null;
+  const activeTitle = activeAgentConversation?.title || 'current chat';
+
   return (
     <InspectorWindow
       label="Properties"
@@ -65,20 +80,60 @@ export const SelectionInspector: React.FC<{
           selectionContext ? (
             // Auto-width (not full-bleed): the Row stops the header's column
             // flex from stretching it edge-to-edge.
-            <Row>
-              <Button
-                variant="secondary"
-                title={`Open a new AI chat to change ${selectionContext.label}`}
-                onClick={() => {
-                  // Set the intent token before opening the AI window so it's
-                  // present when AgentsPanel first mounts; `open` also brings it
-                  // to front.
-                  requestAgentChat();
-                  open('agents');
-                }}
-              >
-                ✦ Ask for changes
-              </Button>
+            <Row gap={1}>
+              {hasActiveConversation ? (
+                <>
+                  <Button
+                    variant="secondary"
+                    disabled={agentBusy}
+                    title={
+                      agentBusy
+                        ? 'Wait for the active AI run to finish before attaching'
+                        : `Attach ${selectionContext.label} to ${activeTitle}`
+                    }
+                    onClick={() => {
+                      requestAgentChat('attach');
+                      open('agents');
+                    }}
+                  >
+                    ✦ Attach to chat
+                  </Button>
+                  <IconButton
+                    size="sm"
+                    disabled={agentBusy}
+                    label={
+                      agentBusy
+                        ? 'Wait for the active AI run to finish before starting a new chat'
+                        : `Start a new AI chat for ${selectionContext.label}`
+                    }
+                    onClick={() => {
+                      requestAgentChat('new');
+                      open('agents');
+                    }}
+                  >
+                    ＋
+                  </IconButton>
+                </>
+              ) : (
+                <Button
+                  variant="secondary"
+                  disabled={agentBusy}
+                  title={
+                    agentBusy
+                      ? 'Wait for the active AI run to finish before starting a new chat'
+                      : `Open a new AI chat to change ${selectionContext.label}`
+                  }
+                  onClick={() => {
+                    // Set the intent token before opening the AI window so it's
+                    // present when AgentsPanel first mounts; `open` also brings it
+                    // to front.
+                    requestAgentChat('new');
+                    open('agents');
+                  }}
+                >
+                  ✦ Ask for changes
+                </Button>
+              )}
             </Row>
           ) : undefined
         }

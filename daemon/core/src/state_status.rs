@@ -312,8 +312,12 @@ fn build_runtime_status(
                     hint_suggestion: None,
                 })
             });
+            let stack = r.runtime_error.as_ref().and_then(|e| e.stack.clone());
+            let component_stack = r.runtime_error.as_ref().and_then(|e| e.component_stack.clone());
             Some(RuntimeStatus {
                 error: final_err,
+                stack,
+                component_stack,
                 age_seconds: (age_ms / 1000.0) as u64,
                 stale,
             })
@@ -322,6 +326,8 @@ fn build_runtime_status(
             // No row + fresh presence = canvas is open and reporting clean.
             Some(RuntimeStatus {
                 error: None,
+                stack: None,
+                component_stack: None,
                 age_seconds: 0,
                 stale: false,
             })
@@ -762,6 +768,8 @@ mod tests {
                     hint_title: Some("List items prop missing".into()),
                     hint_suggestion: None,
                     offending_component: None,
+                    stack: None,
+                    component_stack: None,
                 }),
                 reported_at: now_ms() - 4_000.0,
                 source: None,

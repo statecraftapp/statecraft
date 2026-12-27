@@ -1,16 +1,54 @@
 //! Public and shared types for local coding-agent runs.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 
 use crate::change_request_cli::ChangeRequestHost;
-use crate::handoff_copy::{BuildCheckRun, BuildCheckSkip, WriteBackDecision, WriteBackPlan};
+use crate::handoff_copy::{
+    BuildCheckRun, BuildCheckSkip, HandoffCopy, WriteBackDecision, WriteBackFileDiff, WriteBackPlan,
+};
 use crate::locks::lock_recover;
 
 use super::now_ms;
+
+type DiffSourceEntry = (Arc<HandoffCopy>, WriteBackPlan);
+
+fn diff_registry() -> &'static Mutex<HashMap<usize, DiffSourceEntry>> {
+    static REGISTRY: OnceLock<Mutex<HashMap<usize, DiffSourceEntry>>> = OnceLock::new();
+    REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn snapshot_key(snapshot: &Arc<Mutex<LocalAgentRunSnapshot>>) -> usize {
+    Arc::as_ptr(snapshot) as usize
+}
+
+/// RAII drop guard that unconditionally clears the diff source for a run when
+/// `wait_for_decision()` returns, is cancelled, or is dropped — preventing
+/// leaked `Arc<HandoffCopy>` handles from keeping `/tmp/statecraft-handoff-*`
+/// alive.
+pub(super) struct ClearDiffSourceOnDrop {
+    key: usize,
+}
+
+impl Drop for ClearDiffSourceOnDrop {
+    fn drop(&mut self) {
+        lock_recover(diff_registry()).remove(&self.key);
+    }
+}
+
+pub(super) fn register_diff_source(
+    snapshot: &Arc<Mutex<LocalAgentRunSnapshot>>,
+    copy: Arc<HandoffCopy>,
+    plan: WriteBackPlan,
+) -> ClearDiffSourceOnDrop {
+    let key = snapshot_key(snapshot);
+    lock_recover(diff_registry()).insert(key, (copy, plan));
+    ClearDiffSourceOnDrop { key }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -254,7 +292,19 @@ impl RunningAgentHandle {
         let _ = self.decision_tx.send(Some(decision));
     }
 
+    /// Read the before/after diff preview for `rel` while this run is paused
+    /// awaiting write-back approval.
+    pub fn read_writeback_diff(&self, rel: &str) -> anyhow::Result<WriteBackFileDiff> {
+        let entry = lock_recover(diff_registry())
+            .get(&snapshot_key(&self.snapshot))
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("This run is not waiting for write-back approval."))?;
+        let (copy, plan) = entry;
+        copy.read_file_diff(&plan, rel)
+    }
+
     pub fn cancel(&self) {
+        lock_recover(diff_registry()).remove(&snapshot_key(&self.snapshot));
         let _ = self.cancel_tx.send(true);
         let mut snap = lock_recover(&self.snapshot);
         if matches!(

@@ -51,7 +51,11 @@ export const AgentsPanel: React.FC = () => {
 
   const run = useEditorChatRun();
   const runningThreadId = run.runningThreadId;
-  const { pendingAgentSelectionIntent, consumeAgentChatIntent } = useDock();
+  const {
+    pendingAgentSelectionIntent,
+    consumeAgentChatIntent,
+    setActiveAgentConversation,
+  } = useDock();
 
   const threads: ThreadRow[] = useMemo(
     () => threadsQuery?.threads ?? [],
@@ -68,6 +72,33 @@ export const AgentsPanel: React.FC = () => {
   // "Ask for changes" button. Reset on any other navigation so it never leaks
   // into an existing thread.
   const [newChatShareSelection, setNewChatShareSelection] = useState(false);
+  // Monotonic token passed to ChatPanel to check "Share selection", snapshot
+  // the current selection, and focus the composer without discarding the thread.
+  const [attachSelectionToken, setAttachSelectionToken] = useState(0);
+
+  // Keep the freshest persisted title for the header and dock conversation state.
+  const headerTitle =
+    threads.find((t) => t.id === activeThreadId)?.title ?? openTitle;
+
+  // Publish active conversation state to DockContext so SelectionInspector can
+  // offer "Attach to chat" vs. "Ask for changes". Cleared on unmount so a
+  // closed/unmounted AgentsPanel never leaves stale state behind.
+  useEffect(() => {
+    if (!projectId || view !== 'conversation') {
+      setActiveAgentConversation(null);
+    } else {
+      setActiveAgentConversation({
+        threadId: activeThreadId,
+        title: headerTitle ?? null,
+      });
+    }
+  }, [projectId, view, activeThreadId, headerTitle, setActiveAgentConversation]);
+
+  useEffect(() => {
+    return () => {
+      setActiveAgentConversation(null);
+    };
+  }, [setActiveAgentConversation]);
 
   // Reset to the project's own list whenever the active project changes — but
   // NOT while a run is in flight. A run can switch the active project as it
@@ -84,17 +115,24 @@ export const AgentsPanel: React.FC = () => {
     setOpenTitle(null);
   }, [activeProjectId]);
 
-  // Consume the inspector's "Ask for changes" intent: open a fresh chat with the
-  // current selection pre-shared. The token is set before the AI window opens, so
-  // it's present when this panel first mounts; consuming clears it so a later
-  // window reopen can't stale-re-trigger. Placed after the project-reset effect
-  // above so it wins if React batches them.
+  // Consume the inspector's "Ask for changes" / "Attach to chat" intent.
+  // Placed after the project-reset effect above so it wins if React batches them.
+  const viewRef = useRef(view);
+  viewRef.current = view;
   useEffect(() => {
     if (pendingAgentSelectionIntent == null) return;
-    setView('conversation');
-    setActiveThreadId(null);
-    setOpenTitle(null);
-    setNewChatShareSelection(true);
+    if (
+      pendingAgentSelectionIntent.mode === 'attach' &&
+      viewRef.current === 'conversation'
+    ) {
+      setAttachSelectionToken((t) => t + 1);
+    } else {
+      setView('conversation');
+      setActiveThreadId(null);
+      setOpenTitle(null);
+      setNewChatShareSelection(true);
+      setAttachSelectionToken((t) => t + 1);
+    }
     consumeAgentChatIntent();
   }, [pendingAgentSelectionIntent, consumeAgentChatIntent]);
 
@@ -157,9 +195,6 @@ export const AgentsPanel: React.FC = () => {
   if (!projectId) return null;
 
   if (view === 'conversation') {
-    // Keep the freshest persisted title for the header (e.g. after a rename).
-    const headerTitle =
-      threads.find((t) => t.id === activeThreadId)?.title ?? openTitle;
     return (
       <ChatPanel
         threadId={activeThreadId}
@@ -168,6 +203,7 @@ export const AgentsPanel: React.FC = () => {
         onBack={backToList}
         onThreadCreated={onThreadCreated}
         initialShareSelection={activeThreadId === null ? newChatShareSelection : false}
+        attachSelectionToken={attachSelectionToken}
       />
     );
   }

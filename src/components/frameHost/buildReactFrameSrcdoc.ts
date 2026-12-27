@@ -125,20 +125,28 @@ try {
     LiveContext = RL.LiveContext;
 } catch (importErr) {
     const message = 'React runtime import failed: ' + (importErr && importErr.message || importErr);
-    try { window.parent.postMessage({ type: 'sc:react-error', message }, '*'); } catch (e) {}
+    const stack = importErr && typeof importErr.stack === 'string' ? importErr.stack : undefined;
+    try { window.parent.postMessage({ type: 'sc:react-error', message, stack }, '*'); } catch (e) {}
     throw importErr;
 }
 
 // Fatal boot-time error (e.g. bundle failed to load), included in every render report.
 let bootError = null;
+let bootStack = null;
 // Browser error message when bundle import fails; shown instead of missing-scope errors.
 let bundleLoadError = null;
 
 // severity: 'error' flags the state in the parent; 'warning' logs without blocking.
-function report(message, severity) {
+function report(message, severity, stack, componentStack) {
     const level = severity || 'error';
     try {
-        window.parent.postMessage({ type: 'sc:react-error', message: String(message), severity: level }, '*');
+        window.parent.postMessage({
+            type: 'sc:react-error',
+            message: String(message),
+            severity: level,
+            stack: typeof stack === 'string' ? stack : undefined,
+            componentStack: typeof componentStack === 'string' ? componentStack : undefined,
+        }, '*');
     } catch (e) {}
 }
 
@@ -149,6 +157,15 @@ const cfgEl = document.querySelector('script[data-sc-bundle="config"]');
 if (cfgEl) {
     try { cfg = JSON.parse(cfgEl.textContent || '{}'); }
     catch (parseErr) { warn('Bundle config parse failed: ' + (parseErr && parseErr.message || parseErr)); }
+}
+
+// Best-effort load of shared runtime error hints + stack sanitization helpers
+// from the canvas origin so in-iframe frames match host-rendered cards.
+let hintsMod = null;
+if (cfg.hostOrigin) {
+    try {
+        hintsMod = await import(cfg.hostOrigin + '/canvas-runtime/runtime-error-hints.mjs');
+    } catch (hintsErr) {}
 }
 
 const ALIAS_RE = /^([\\w$]+)\\s+as\\s+([A-Za-z_$][\\w$]*)$/;
@@ -272,8 +289,7 @@ function buildProvidersTree(resolved, children) {
     return node;
 }
 
-// Plain Levenshtein, mirroring src/adapters/runtimeErrorHints.ts. Small scopes
-// (a few hundred keys) so no need for an optimized variant.
+// Plain Levenshtein fallback when runtime-error-hints.mjs is unavailable.
 function editDistance(a, b) {
     if (a === b) return 0;
     const m = a.length, n = b.length;
@@ -292,32 +308,42 @@ function editDistance(a, b) {
     return prev[n];
 }
 
-// Diagnose bundle load failures, about:srcdoc base URL errors, and undefined components.
-function diagnose(message) {
+// Diagnose runtime errors using shared runtime-error-hints.mjs when available,
+// with an inline fallback for minimal/offline environments.
+function diagnose(message, componentStack) {
     if (bundleLoadError) {
         return {
             name: null,
-            title: 'The design system\u2019s bundle did not load.',
+            title: 'The design system\\u2019s bundle did not load.',
             suggestion: 'The browser said: ' + bundleLoadError + ' '
                 + 'No component from the bundle can render until the bundle loads.',
         };
     }
-    // about:srcdoc has origin "null", so a URL built against it throws.
-    // opaqueOriginGuard repairs the bases we own, but string concatenation like
-    // location.origin + path cannot be repaired. Match only "Invalid base URL"
-    // so ordinary bad URL strings are not misattributed. Mirrors runtimeErrorHints.ts.
+    if (hintsMod && typeof hintsMod.formatRuntimeErrorHint === 'function') {
+        const hint = hintsMod.formatRuntimeErrorHint(String(message), scope, componentStack);
+        const name = typeof hintsMod.extractOffendingComponent === 'function'
+            ? hintsMod.extractOffendingComponent(String(message), componentStack)
+            : null;
+        if (hint || name) {
+            return {
+                name: name,
+                title: hint ? hint.title : null,
+                suggestion: hint ? hint.suggestion : null,
+            };
+        }
+        return null;
+    }
     if (/Invalid base URL/i.test(String(message))) {
         return {
             name: null,
-            title: 'A URL was built against the frame\u2019s origin, which does not exist.',
+            title: 'A URL was built against the frame\\u2019s origin, which does not exist.',
             suggestion: 'A state frame is an about:srcdoc document, so window.location.origin is '
                 + 'the string "null" and cannot be a base URL. Statecraft repairs '
                 + 'new URL(href, location.origin) automatically, so this was assembled another '
-                + 'way \u2014 usually location.origin + path. Use a relative href, or '
+                + 'way \\u2014 usually location.origin + path. Use a relative href, or '
                 + 'document.baseURI as the base.',
         };
     }
-    // react-live stores error.toString(), so tolerate an Error: prefix.
     const undef = /^\\s*(?:[A-Za-z]*Error:\\s*)?([\\w$]+) is not defined\\s*$/.exec(String(message));
     if (!undef || !/^[A-Z]/.test(undef[1])) return null;
     const name = undef[1];
@@ -340,7 +366,55 @@ function diagnose(message) {
 
 // In-iframe error card. Uses hardcoded colors because the host index.css is not loaded in srcdoc.
 function ErrorCard(props) {
-    const d = diagnose(props.message);
+    const hasState = typeof React.useState === 'function';
+    const fullState = hasState ? React.useState(false) : [false, function () {}];
+    const showFull = fullState[0], setShowFull = fullState[1];
+    const copyState = hasState ? React.useState(false) : [false, function () {}];
+    const copied = copyState[0], setCopied = copyState[1];
+
+    const d = diagnose(props.message, props.componentStack);
+    const cleanStack = props.stack && hintsMod && hintsMod.sanitizeStack
+        ? hintsMod.sanitizeStack(props.stack)
+        : props.stack;
+    const cleanComponentStack = props.componentStack && hintsMod && hintsMod.sanitizeComponentStack
+        ? hintsMod.sanitizeComponentStack(props.componentStack)
+        : props.componentStack;
+    const filtered = cleanStack && hintsMod && hintsMod.filterStackFrames
+        ? hintsMod.filterStackFrames(cleanStack, 8)
+        : null;
+    const displayedStack = filtered && filtered.all.length
+        ? (showFull ? filtered.all : filtered.visible).map(function (f) { return f.display; }).join('\\n')
+        : cleanStack;
+
+    const preStyle = {
+        margin: '4px 0 0', padding: 8, borderRadius: 6, fontSize: 12,
+        whiteSpace: 'pre-wrap', wordBreak: 'break-word',
+        background: 'rgba(0, 0, 0, 0.05)', color: '#b42318',
+        fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace',
+    };
+    const btnStyle = {
+        background: 'transparent', border: '1px solid rgba(180, 35, 24, 0.35)',
+        borderRadius: 4, color: '#b42318', cursor: 'pointer', fontSize: 11, padding: '2px 8px',
+    };
+
+    function handleCopy() {
+        const text = hintsMod && hintsMod.formatErrorForCopy
+            ? hintsMod.formatErrorForCopy({
+                message: String(props.message),
+                hintTitle: d && d.title || undefined,
+                hintSuggestion: d && d.suggestion || undefined,
+                componentStack: cleanComponentStack,
+                stack: cleanStack,
+            })
+            : String(props.message);
+        if (typeof navigator !== 'undefined' && navigator.clipboard && navigator.clipboard.writeText) {
+            navigator.clipboard.writeText(text).then(function () {
+                setCopied(true);
+                setTimeout(function () { setCopied(false); }, 1800);
+            }).catch(function () {});
+        }
+    }
+
     return React.createElement(
         'div',
         {
@@ -355,36 +429,71 @@ function ErrorCard(props) {
         },
         React.createElement('div', { style: { fontWeight: 600 } },
             d && d.name ? '<' + d.name + '> cannot render' : 'This state cannot render'),
-        d ? React.createElement('div', { style: { opacity: 0.92 } },
-            React.createElement('div', { style: { fontWeight: 500, marginBottom: 4 } }, d.title),
-            React.createElement('div', { style: { opacity: 0.85 } }, d.suggestion),
+        d && (d.title || d.suggestion) ? React.createElement('div', { style: { opacity: 0.92 } },
+            d.title ? React.createElement('div', { style: { fontWeight: 500, marginBottom: 4 } }, d.title) : null,
+            d.suggestion ? React.createElement('div', { style: { opacity: 0.85 } }, d.suggestion) : null,
         ) : null,
         React.createElement('details', null,
             React.createElement('summary', { style: { cursor: 'pointer', opacity: 0.8, fontSize: 12 } }, 'Technical details'),
-            React.createElement('pre', {
-                style: {
-                    marginTop: 8, padding: 8, borderRadius: 6, fontSize: 12,
-                    whiteSpace: 'pre-wrap', wordBreak: 'break-word',
-                    background: 'rgba(0, 0, 0, 0.05)', color: '#b42318',
-                },
-            }, String(props.message)),
+            React.createElement('div', { style: { display: 'flex', flexDirection: 'column', gap: 8, marginTop: 8 } },
+                React.createElement('pre', { style: preStyle }, String(props.message)),
+                cleanComponentStack ? React.createElement('div', null,
+                    React.createElement('div', { style: { fontSize: 11, fontWeight: 600, opacity: 0.8 } }, 'Component tree'),
+                    React.createElement('pre', { style: preStyle }, cleanComponentStack),
+                ) : null,
+                displayedStack ? React.createElement('div', null,
+                    React.createElement('div', { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center' } },
+                        React.createElement('span', { style: { fontSize: 11, fontWeight: 600, opacity: 0.8 } }, 'Call stack'),
+                        filtered && filtered.hiddenCount > 0 ? React.createElement('button', {
+                            type: 'button',
+                            style: btnStyle,
+                            onClick: function () { setShowFull(!showFull); },
+                        }, showFull ? 'Show fewer frames' : 'Show full stack (' + filtered.all.length + ' frames)') : null,
+                    ),
+                    React.createElement('pre', { style: preStyle }, displayedStack),
+                ) : null,
+                React.createElement('div', { style: { display: 'flex', justifyContent: 'flex-end' } },
+                    React.createElement('button', { type: 'button', style: btnStyle, onClick: handleCopy }, copied ? 'Copied' : 'Copy details'),
+                ),
+            ),
         ),
     );
 }
 
 // Renders either LivePreview or ErrorCard and posts sc:react-render status.
 // No debounce is needed because the bundle is loaded before window.__sc is exposed.
-let lastRenderError = null;
+let lastRenderStatus = { error: null, stack: undefined, componentStack: undefined };
 function PreviewOrError() {
     const ctx = React.useContext(LiveContext);
     const err = (ctx && ctx.error) || null;
+    const rawStack = (ctx && ctx.errorStack) || (bootError ? bootStack : null);
+    const rawComponentStack = (ctx && ctx.componentStack) || null;
     // Prioritize bundle boot errors over downstream missing-identifier render errors.
     const reported = bootError ? (err ? bootError + '\\n\\n' + err : bootError) : (err || null);
+    const stack = reported && rawStack
+        ? (hintsMod && hintsMod.sanitizeStack ? hintsMod.sanitizeStack(rawStack) : rawStack)
+        : undefined;
+    const componentStack = reported && rawComponentStack
+        ? (hintsMod && hintsMod.sanitizeComponentStack ? hintsMod.sanitizeComponentStack(rawComponentStack) : rawComponentStack)
+        : undefined;
     React.useEffect(function () {
-        lastRenderError = reported;
-        try { window.parent.postMessage({ type: 'sc:react-render', error: reported }, '*'); } catch (e) {}
-    }, [reported]);
-    if (reported) return React.createElement(ErrorCard, { message: reported });
+        lastRenderStatus = { error: reported, stack: stack, componentStack: componentStack };
+        try {
+            window.parent.postMessage({
+                type: 'sc:react-render',
+                error: reported,
+                stack: stack,
+                componentStack: componentStack,
+            }, '*');
+        } catch (e) {}
+    }, [reported, stack, componentStack]);
+    if (reported) {
+        return React.createElement(ErrorCard, {
+            message: reported,
+            stack: stack,
+            componentStack: componentStack,
+        });
+    }
     return React.createElement(LivePreview, { style: { width: '100%', height: '100%' } });
 }
 
@@ -413,7 +522,8 @@ if (cfg.bundleJsUrl) {
     } catch (bundleErr) {
         bundleLoadError = String(bundleErr && bundleErr.message || bundleErr);
         bootError = 'Failed to load design-system bundle: ' + bundleLoadError;
-        report(bootError);
+        bootStack = bundleErr && typeof bundleErr.stack === 'string' ? bundleErr.stack : null;
+        report(bootError, 'error', bootStack);
     }
 }
 for (const am of (cfg.additionalModules || [])) {
@@ -530,7 +640,14 @@ window.__sc = {
         // Skip re-rendering if code, theme, and scope are unchanged to avoid a blank flash.
         if (root && lastMount && lastMount.code === code && lastMount.mode === mode && lastMount.scope === liveScope) {
             window.parent.postMessage({ type: 'sc:react-mounted' }, '*');
-            try { window.parent.postMessage({ type: 'sc:react-render', error: lastRenderError }, '*'); } catch (e) {}
+            try {
+                window.parent.postMessage({
+                    type: 'sc:react-render',
+                    error: lastRenderStatus.error,
+                    stack: lastRenderStatus.stack,
+                    componentStack: lastRenderStatus.componentStack,
+                }, '*');
+            } catch (e) {}
             return;
         }
         lastMount = { code: code, opts: opts, mode: mode, scope: liveScope };
@@ -540,7 +657,13 @@ window.__sc = {
             if (cfg.providers && cfg.providers.length) {
                 const providerSource = bundleMod ? Object.assign({}, scope, bundleMod) : scope;
                 try { providersTree = resolveProviders(providerSource, cfg.providers, mode); }
-                catch (provErr) { report('Provider resolution failed: ' + (provErr && provErr.message || provErr)); }
+                catch (provErr) {
+                    report(
+                        'Provider resolution failed: ' + (provErr && provErr.message || provErr),
+                        'error',
+                        provErr && typeof provErr.stack === 'string' ? provErr.stack : undefined,
+                    );
+                }
             }
             const live = React.createElement(
                 LiveProvider,
@@ -554,7 +677,11 @@ window.__sc = {
             root.render(tree);
             window.parent.postMessage({ type: 'sc:react-mounted' }, '*');
         } catch (mountErr) {
-            report(mountErr && mountErr.message || mountErr);
+            report(
+                mountErr && mountErr.message || mountErr,
+                'error',
+                mountErr && typeof mountErr.stack === 'string' ? mountErr.stack : undefined,
+            );
         }
     },
     unmount() {

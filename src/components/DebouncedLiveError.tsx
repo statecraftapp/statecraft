@@ -1,22 +1,196 @@
-import { CSSProperties, useContext, useEffect, useRef, useState } from 'react';
+import React, {
+  Component,
+  createContext,
+  CSSProperties,
+  ErrorInfo,
+  ReactNode,
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
 import { LiveContext, LivePreview } from 'react-live';
+import { transform } from 'sucrase';
 import { RuntimeErrorCard } from './RuntimeErrorCard';
 import { FrameErrorCard } from './frameHost/FrameErrorCard';
 import { formatRuntimeErrorHint, extractOffendingComponent } from '../adapters/runtimeErrorHints';
 import { setRuntimeError, clearRuntimeError } from '../utils/runtimeErrorStore';
+import { sanitizeComponentStack, sanitizeStack } from '../utils/stackTrace';
 
-type LiveContextShape = { error?: string | null; element?: unknown; code?: string };
+type LegacyLiveContextShape = {
+  error?: string | null;
+  errorStack?: string | null;
+  componentStack?: string | null;
+  element?: unknown;
+  code?: string;
+};
+
+export interface StateLiveError {
+  message: string;
+  stack?: string;
+  componentStack?: string;
+}
+
+interface StateLiveContextValue {
+  code: string;
+  Element: React.ComponentType | null;
+  error: StateLiveError | null;
+  reportRenderError: (err: Error, info: ErrorInfo) => void;
+}
+
+const StateLiveContext = createContext<StateLiveContextValue | null>(null);
+
+function compileStateElement(
+  code: string,
+  scope: Record<string, unknown>,
+): { Element: React.ComponentType | null; error: StateLiveError | null } {
+  const trimmed = code.trim().replace(/;\s*$/, '');
+  if (!trimmed) {
+    return { Element: () => null, error: null };
+  }
+  try {
+    const { code: compiled } = transform(trimmed, {
+      transforms: ['jsx', 'typescript'],
+      production: true,
+    });
+    const cleaned = compiled.trim().replace(/;\s*$/, '');
+    const scopeKeys = Object.keys(scope).filter((k) => k !== 'React');
+    const scopeValues = scopeKeys.map((k) => scope[k]);
+    // eslint-disable-next-line no-new-func
+    const fn = new Function('React', ...scopeKeys, `return (\n${cleaned}\n);`);
+    const evaluated = fn(React, ...scopeValues);
+    if (typeof evaluated === 'function') {
+      const Comp = evaluated as React.ComponentType;
+      return { Element: Comp, error: null };
+    }
+    const StatePreview: React.FC = () => <>{evaluated}</>;
+    StatePreview.displayName = 'StatePreview';
+    return { Element: StatePreview, error: null };
+  } catch (err) {
+    const message = err instanceof Error ? err.toString() : String(err);
+    const stack = err instanceof Error ? sanitizeStack(err.stack) : undefined;
+    return { Element: null, error: { message, stack } };
+  }
+}
+
+interface FrameErrorBoundaryProps {
+  onError: (err: Error, info: ErrorInfo) => void;
+  children: ReactNode;
+}
+
+interface FrameErrorBoundaryState {
+  hasError: boolean;
+}
+
+class FrameErrorBoundary extends Component<FrameErrorBoundaryProps, FrameErrorBoundaryState> {
+  state: FrameErrorBoundaryState = { hasError: false };
+
+  static getDerivedStateFromError(): FrameErrorBoundaryState {
+    return { hasError: true };
+  }
+
+  componentDidCatch(err: Error, info: ErrorInfo): void {
+    this.props.onError(err, info);
+  }
+
+  render(): ReactNode {
+    if (this.state.hasError) return null;
+    return this.props.children;
+  }
+}
 
 /**
- * Publishes the enclosing `<LiveProvider>`'s current `error` to the per-state
- * runtime error store for cross-surface indicators. Renders nothing.
+ * Sucrase-based live JSX provider that preserves full `Error.stack` and
+ * `ErrorInfo.componentStack` on both compile/eval and render errors (unlike
+ * `react-live@4.1.8`, whose internal ErrorBoundary stringifies errors).
+ */
+export function StateLiveProvider({
+  code,
+  scope,
+  children,
+}: {
+  code: string;
+  scope?: Record<string, unknown>;
+  children: ReactNode;
+}) {
+  const safeScope = scope ?? {};
+  const compiled = useMemo(
+    () => compileStateElement(code, safeScope),
+    [code, safeScope],
+  );
+  const [renderError, setRenderError] = useState<{
+    key: string;
+    error: StateLiveError;
+  } | null>(null);
+
+  const renderKey = `${code}\0${Object.keys(safeScope).length}`;
+  const activeRenderError = renderError && renderError.key === renderKey ? renderError.error : null;
+
+  const reportRenderError = useCallback(
+    (err: Error, info: ErrorInfo) => {
+      setRenderError({
+        key: renderKey,
+        error: {
+          message: err instanceof Error ? err.toString() : String(err),
+          stack: err instanceof Error ? sanitizeStack(err.stack) : undefined,
+          componentStack: sanitizeComponentStack(info.componentStack),
+        },
+      });
+    },
+    [renderKey],
+  );
+
+  const value = useMemo<StateLiveContextValue>(
+    () => ({
+      code,
+      Element: compiled.Element,
+      error: compiled.error ?? activeRenderError,
+      reportRenderError,
+    }),
+    [code, compiled.Element, compiled.error, activeRenderError, reportRenderError],
+  );
+
+  return <StateLiveContext.Provider value={value}>{children}</StateLiveContext.Provider>;
+}
+
+function useActiveLiveError(): StateLiveError | null {
+  const stateCtx = useContext(StateLiveContext);
+  const legacyCtx = useContext(LiveContext) as LegacyLiveContextShape | undefined;
+  if (stateCtx) return stateCtx.error;
+  if (legacyCtx?.error) {
+    return {
+      message: legacyCtx.error,
+      stack: legacyCtx.errorStack ?? undefined,
+      componentStack: legacyCtx.componentStack ?? undefined,
+    };
+  }
+  return null;
+}
+
+/**
+ * Publishes the enclosing `<StateLiveProvider>` / `<LiveProvider>`'s current
+ * `error` (with stack and componentStack) to the per-state runtime error store
+ * for cross-surface indicators. Renders nothing.
  */
 export function ReportLiveError({ stateId }: { stateId: string }) {
-  const { error } = useContext(LiveContext) as LiveContextShape;
+  const activeError = useActiveLiveError();
+  const message = activeError?.message ?? null;
+  const stack = activeError?.stack;
+  const componentStack = activeError?.componentStack;
+
   useEffect(() => {
-    if (error) setRuntimeError(stateId, error);
-    else clearRuntimeError(stateId);
-  }, [stateId, error]);
+    if (message) {
+      setRuntimeError(stateId, message, {
+        source: 'react',
+        stack,
+        componentStack,
+      });
+    } else {
+      clearRuntimeError(stateId);
+    }
+  }, [stateId, message, stack, componentStack]);
   useEffect(() => () => clearRuntimeError(stateId), [stateId]);
   return null;
 }
@@ -47,7 +221,8 @@ export function DebouncedLiveError({
   scope,
   realm = 'host',
 }: DebouncedLiveErrorProps) {
-  const { error } = useContext(LiveContext) as LiveContextShape;
+  const activeError = useActiveLiveError();
+  const error = activeError?.message ?? null;
   const [showError, setShowError] = useState(false);
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -76,10 +251,18 @@ export function DebouncedLiveError({
 
   if (!error) return null;
   if (showError) {
-    const hint = formatRuntimeErrorHint(error, scope);
-    const offendingComponent = extractOffendingComponent(error);
+    const hint = formatRuntimeErrorHint(error, scope, activeError?.componentStack);
+    const offendingComponent = extractOffendingComponent(error, activeError?.componentStack);
     const Card = realm === 'frame' ? FrameErrorCard : RuntimeErrorCard;
-    return <Card message={error} hint={hint} offendingComponent={offendingComponent} />;
+    return (
+      <Card
+        message={error}
+        hint={hint}
+        offendingComponent={offendingComponent}
+        stack={activeError?.stack}
+        componentStack={activeError?.componentStack}
+      />
+    );
   }
   return (
     <div
@@ -104,7 +287,7 @@ export function DebouncedLiveError({
 }
 
 interface PreviewOrErrorProps {
-  /** Style forwarded to react-live's LivePreview (for the happy path). */
+  /** Style forwarded to the preview container (for the happy path). */
   previewStyle?: CSSProperties;
   /** Debounce window before the error banner appears. Default 2000 ms. */
   delay?: number;
@@ -115,7 +298,9 @@ interface PreviewOrErrorProps {
 }
 
 /**
- * Renders either `<LivePreview>` or `<DebouncedLiveError>` from `LiveContext`.
+ * Renders either the live preview or `<DebouncedLiveError>` from
+ * `StateLiveContext` (or `react-live`'s `LiveContext` when mounted inside a
+ * legacy `<LiveProvider>`).
  * Rendering them as siblings pushes the error below a `height: 100%` preview,
  * clipping it inside `overflow: hidden` iframes.
  */
@@ -125,8 +310,24 @@ export function PreviewOrError({
   scope,
   realm,
 }: PreviewOrErrorProps) {
-  const { error } = useContext(LiveContext) as LiveContextShape;
-  if (error) {
+  const stateCtx = useContext(StateLiveContext);
+  const legacyCtx = useContext(LiveContext) as LegacyLiveContextShape | undefined;
+
+  if (stateCtx) {
+    if (stateCtx.error) {
+      return <DebouncedLiveError delay={delay} scope={scope} realm={realm} />;
+    }
+    const Element = stateCtx.Element;
+    return (
+      <div style={previewStyle}>
+        <FrameErrorBoundary key={stateCtx.code} onError={stateCtx.reportRenderError}>
+          {Element ? <Element /> : null}
+        </FrameErrorBoundary>
+      </div>
+    );
+  }
+
+  if (legacyCtx?.error) {
     return <DebouncedLiveError delay={delay} scope={scope} realm={realm} />;
   }
   return <LivePreview style={previewStyle} />;

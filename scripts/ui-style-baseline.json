@@ -1,10 +1,4 @@
 {
-  "src/App.tsx": {
-    "cssImports": 1,
-    "className": 8,
-    "style": 2,
-    "colour": 0
-  },
   "src/adapters/tokenCssPrefixes.ts": {
     "cssImports": 0,
     "className": 0,
@@ -15,12 +9,6 @@
     "cssImports": 0,
     "className": 0,
     "style": 2,
-    "colour": 0
-  },
-  "src/canvas/CanvasApp.tsx": {
-    "cssImports": 1,
-    "className": 0,
-    "style": 0,
     "colour": 0
   },
   "src/canvas/FrameBody.tsx": {
@@ -34,12 +22,6 @@
     "className": 0,
     "style": 0,
     "colour": 1
-  },
-  "src/canvas/main.tsx": {
-    "cssImports": 1,
-    "className": 0,
-    "style": 0,
-    "colour": 0
   },
   "src/collab/SyncIndicator.tsx": {
     "cssImports": 0,
@@ -57,15 +39,9 @@
     "cssImports": 0,
     "className": 0,
     "style": 1,
-    "colour": 3
-  },
-  "src/components/CanvasLoadingOverlay.tsx": {
-    "cssImports": 0,
-    "className": 0,
-    "style": 1,
     "colour": 0
   },
-  "src/components/CodePanel.tsx": {
+  "src/components/CanvasLoadingOverlay.tsx": {
     "cssImports": 0,
     "className": 0,
     "style": 1,
@@ -91,8 +67,8 @@
   },
   "src/components/ModalShell.tsx": {
     "cssImports": 0,
-    "className": 1,
-    "style": 5,
+    "className": 0,
+    "style": 4,
     "colour": 0
   },
   "src/components/PropertiesPanel.tsx": {
@@ -141,12 +117,6 @@
     "cssImports": 0,
     "className": 0,
     "style": 1,
-    "colour": 0
-  },
-  "src/main.tsx": {
-    "cssImports": 1,
-    "className": 0,
-    "style": 0,
     "colour": 0
   },
   "src/play/PublicPlayRoute.tsx": {

@@ -50,6 +50,29 @@ pub struct WriteBackFile {
     pub sha256_after: String,
 }
 
+/// Maximum UTF-8 bytes returned for each side (`before` / `after`) of a
+/// write-back diff preview. Full files up to `ApplyLimits::HANDOFF.max_file_bytes`
+/// are still read to verify `sha256_after` before truncating at a UTF-8 char
+/// boundary.
+pub const MAX_DIFF_BYTES: usize = 256 * 1024;
+
+/// On-demand before/after text preview for a single file in a [`WriteBackPlan`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WriteBackFileDiff {
+    pub rel: String,
+    pub new_file: bool,
+    pub conflict: bool,
+    pub binary: bool,
+    pub truncated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after: Option<String>,
+    pub before_bytes: usize,
+    pub after_bytes: usize,
+}
+
 /// What the agent changed in the copy, vetted, for the approval screen.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1107,9 +1130,109 @@ impl HandoffCopy {
         Ok(outcome)
     }
 
+    /// Read the before/after text preview for a single file listed in `plan`.
+    ///
+    /// Security & correctness invariants:
+    /// - Strictly allow-lists `rel` against `plan.files`.
+    /// - Reads the agent's copy up to `ApplyLimits::HANDOFF.max_file_bytes` (10 MiB)
+    ///   via `confined_fs::read_regular_file` and re-verifies `sha256_after` before
+    ///   truncating the preview to `MAX_DIFF_BYTES` (256 KiB) on a UTF-8 char boundary.
+    /// - On conflicts (or missing/symlink/dir `before` files in the user's folder),
+    ///   reads `before` gracefully from `self.source` and treats unreadable/non-regular
+    ///   `before` entries as `None` rather than failing the diff.
+    pub fn read_file_diff(&self, plan: &WriteBackPlan, rel: &str) -> Result<WriteBackFileDiff> {
+        let entry = plan
+            .files
+            .iter()
+            .find(|f| f.rel == rel)
+            .ok_or_else(|| anyhow!("`{rel}` is not in the write-back plan"))?;
+
+        let after_raw = crate::confined_fs::read_regular_file(
+            &self.root,
+            &entry.rel,
+            ApplyLimits::HANDOFF.max_file_bytes,
+        )
+        .with_context(|| format!("reading `{}` from the agent copy", entry.rel))?;
+        if sha256_hex(&after_raw) != entry.sha256_after {
+            anyhow::bail!("the file changed in the copy after it was listed");
+        }
+        let after_bytes = after_raw.len();
+
+        let before_raw = if entry.new_file && !entry.conflict {
+            None
+        } else {
+            // Gracefully handle missing, symlink, directory, or oversized `before`
+            // files (e.g., user deleted or replaced the file on disk while the
+            // agent ran).
+            crate::confined_fs::read_regular_file(
+                &self.source,
+                &entry.rel,
+                ApplyLimits::HANDOFF.max_file_bytes,
+            )
+            .ok()
+        };
+        let before_bytes = before_raw.as_ref().map_or(0, Vec::len);
+
+        let (after_text, after_bin, after_trunc) = decode_text_preview(&after_raw, MAX_DIFF_BYTES);
+        let (before_text, before_bin, before_trunc) = match before_raw.as_deref() {
+            Some(bytes) => decode_text_preview(bytes, MAX_DIFF_BYTES),
+            None => (None, false, false),
+        };
+
+        if after_bin || before_bin {
+            return Ok(WriteBackFileDiff {
+                rel: entry.rel.clone(),
+                new_file: entry.new_file,
+                conflict: entry.conflict,
+                binary: true,
+                truncated: false,
+                before: None,
+                after: None,
+                before_bytes,
+                after_bytes,
+            });
+        }
+
+        Ok(WriteBackFileDiff {
+            rel: entry.rel.clone(),
+            new_file: entry.new_file,
+            conflict: entry.conflict,
+            binary: false,
+            truncated: before_trunc || after_trunc,
+            before: before_text,
+            after: after_text,
+            before_bytes,
+            after_bytes,
+        })
+    }
+
     /// Delete the copy now. Dropping it does the same.
     pub fn remove(self) {
         drop(self);
+    }
+}
+
+/// Decode `bytes` as a UTF-8 preview capped at `max_bytes` on a UTF-8 char
+/// boundary. Returns `(text, is_binary, truncated)`.
+fn decode_text_preview(bytes: &[u8], max_bytes: usize) -> (Option<String>, bool, bool) {
+    if bytes.contains(&0) {
+        return (None, true, false);
+    }
+    if bytes.len() <= max_bytes {
+        return match std::str::from_utf8(bytes) {
+            Ok(s) => (Some(s.to_string()), false, false),
+            Err(_) => (None, true, false),
+        };
+    }
+    let slice = &bytes[..max_bytes];
+    match std::str::from_utf8(slice) {
+        Ok(s) => (Some(s.to_string()), false, true),
+        Err(err) if err.error_len().is_none() => {
+            // Incomplete multi-byte UTF-8 sequence split right at `max_bytes`.
+            let valid = std::str::from_utf8(&slice[..err.valid_up_to()]).unwrap_or("");
+            (Some(valid.to_string()), false, true)
+        }
+        Err(_) => (None, true, false),
     }
 }
 
@@ -2023,6 +2146,78 @@ mod tests {
         assert_eq!(WriteBackDecision::parse_line("approve-overwrite"), Some(WriteBackDecision::Approve { overwrite_conflicts: true }));
         assert_eq!(WriteBackDecision::parse_line("decline"), Some(WriteBackDecision::Decline));
         assert_eq!(WriteBackDecision::parse_line("yes"), None);
+    }
+
+    #[test]
+    fn read_file_diff_returns_before_and_after_and_enforces_allow_list() {
+        let fx = fixture();
+        let copy = HandoffCopy::create_in(&fx.base, &fx.repo, "diff-1").unwrap();
+        fs::write(copy.root().join("src/App.tsx"), b"app v2").unwrap();
+        fs::write(copy.root().join("src/New.tsx"), b"brand new").unwrap();
+        let plan = copy.plan().unwrap();
+
+        let modified = copy.read_file_diff(&plan, "src/App.tsx").unwrap();
+        assert!(!modified.new_file);
+        assert!(!modified.conflict);
+        assert!(!modified.binary);
+        assert!(!modified.truncated);
+        assert_eq!(modified.before.as_deref(), Some("app v1"));
+        assert_eq!(modified.after.as_deref(), Some("app v2"));
+
+        let added = copy.read_file_diff(&plan, "src/New.tsx").unwrap();
+        assert!(added.new_file);
+        assert_eq!(added.before, None);
+        assert_eq!(added.after.as_deref(), Some("brand new"));
+
+        // Non-planned file and path traversal are rejected.
+        assert!(copy.read_file_diff(&plan, "src/Other.tsx").is_err());
+        assert!(copy.read_file_diff(&plan, ".env").is_err());
+        assert!(copy.read_file_diff(&plan, "../repo/.env").is_err());
+    }
+
+    #[test]
+    fn read_file_diff_rejects_tampered_copy_and_handles_missing_before_on_conflict() {
+        let fx = fixture();
+        let copy = HandoffCopy::create_in(&fx.base, &fx.repo, "diff-2").unwrap();
+        fs::write(copy.root().join("src/App.tsx"), b"app v2").unwrap();
+        // User deletes src/App.tsx on disk before plan() -> conflict with missing before.
+        fs::remove_file(fx.repo.join("src/App.tsx")).unwrap();
+        let plan = copy.plan().unwrap();
+
+        let diff = copy.read_file_diff(&plan, "src/App.tsx").unwrap();
+        assert!(diff.conflict);
+        assert_eq!(diff.before, None);
+        assert_eq!(diff.after.as_deref(), Some("app v2"));
+
+        // Tampering with the copy after plan() fails sha256_after verification.
+        fs::write(copy.root().join("src/App.tsx"), b"tampered").unwrap();
+        assert!(copy.read_file_diff(&plan, "src/App.tsx").is_err());
+    }
+
+    #[test]
+    fn read_file_diff_handles_binary_and_utf8_boundary_truncation() {
+        let fx = fixture();
+        let copy = HandoffCopy::create_in(&fx.base, &fx.repo, "diff-3").unwrap();
+        fs::write(copy.root().join("src/bin.tsx"), b"hello\0world").unwrap();
+        // Build a >256 KiB UTF-8 file where a 3-byte char ('€') crosses MAX_DIFF_BYTES.
+        let mut big = "a".repeat(MAX_DIFF_BYTES - 1);
+        big.push('€');
+        big.push_str("tail");
+        fs::write(copy.root().join("src/Big.tsx"), big.as_bytes()).unwrap();
+        let plan = copy.plan().unwrap();
+
+        let bin = copy.read_file_diff(&plan, "src/bin.tsx").unwrap();
+        assert!(bin.binary);
+        assert_eq!(bin.before, None);
+        assert_eq!(bin.after, None);
+
+        let trunc = copy.read_file_diff(&plan, "src/Big.tsx").unwrap();
+        assert!(!trunc.binary);
+        assert!(trunc.truncated);
+        assert_eq!(trunc.after_bytes, big.len());
+        let preview = trunc.after.unwrap();
+        assert_eq!(preview.len(), MAX_DIFF_BYTES - 1);
+        assert!(preview.chars().all(|c| c == 'a'));
     }
 
     fn cleanup_state(run_id: &str) {

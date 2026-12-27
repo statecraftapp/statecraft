@@ -23,6 +23,7 @@ import {
     type CommitTarget,
 } from '../utils/canvasDragRegistry';
 import { showHint } from '../utils/transientHintStore';
+import { IFRAME_PASTE_EVENT, type IframePasteEvent } from '../utils/externalPaste';
 
 // Target captured at drop/paste time. Holds `frameId` rather than the live
 // frame object so it re-resolves after the async upload, falling back to
@@ -172,21 +173,11 @@ export function useImageDrop(): void {
             dispatchAll(files, base);
         };
 
-        const onPaste = (e: ClipboardEvent) => {
-            if (depsRef.current.isReadOnly) return;
-            const items = e.clipboardData?.items;
-            if (!items) return;
-            const files: File[] = [];
-            for (const item of Array.from(items)) {
-                if (item.kind === 'file' && item.type.startsWith('image/')) {
-                    const f = item.getAsFile();
-                    if (f) files.push(f);
-                }
-            }
-            // Non-image paste: let the canvas keydown paste handler run.
-            if (files.length === 0) return;
-            e.preventDefault();
-            // Suppress the deferred keydown element-paste handler so a stale copied element isn't also pasted.
+        const handleImageFiles = (files: File[]): boolean => {
+            if (depsRef.current.isReadOnly) return false;
+            const imageFiles = files.filter((f) => f.type.startsWith('image/'));
+            if (imageFiles.length === 0) return false;
+            // Suppress element/external-text paste handlers so a stale copied element isn't also pasted.
             markImagePasteHandled();
 
             // Target the entered/active frame, or spawn a new frame at viewport center.
@@ -206,7 +197,30 @@ export function useImageDrop(): void {
             } else {
                 base = { frameId: null, target: null, canvasTarget };
             }
-            dispatchAll(files, base);
+            dispatchAll(imageFiles, base);
+            return true;
+        };
+
+        const onPaste = (e: ClipboardEvent) => {
+            if (depsRef.current.isReadOnly) return;
+            const items = e.clipboardData?.items;
+            if (!items) return;
+            const files: File[] = [];
+            for (const item of Array.from(items)) {
+                if (item.kind === 'file' && item.type.startsWith('image/')) {
+                    const f = item.getAsFile();
+                    if (f) files.push(f);
+                }
+            }
+            if (handleImageFiles(files)) {
+                e.preventDefault();
+            }
+        };
+
+        const onIframePaste = (e: Event) => {
+            const detail = (e as IframePasteEvent).detail;
+            if (!detail?.files?.length) return;
+            handleImageFiles(detail.files);
         };
 
         const onResult = (cmd: ImageUploadResultCommand) => {
@@ -234,6 +248,7 @@ export function useImageDrop(): void {
         window.addEventListener('dragleave', onDragLeave);
         window.addEventListener('drop', onDrop);
         window.addEventListener('paste', onPaste);
+        window.addEventListener(IFRAME_PASTE_EVENT, onIframePaste);
 
         let stopPort: (() => void) | null = null;
         const unsub = subscribeCanvasPortsCanvasSide((ports) => {
@@ -251,6 +266,7 @@ export function useImageDrop(): void {
             window.removeEventListener('dragleave', onDragLeave);
             window.removeEventListener('drop', onDrop);
             window.removeEventListener('paste', onPaste);
+            window.removeEventListener(IFRAME_PASTE_EVENT, onIframePaste);
             stopPort?.();
             unsub();
             clearIndicator();

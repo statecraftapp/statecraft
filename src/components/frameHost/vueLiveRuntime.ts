@@ -18,6 +18,11 @@ export interface VueIframeApi {
     unmount(): void;
 }
 
+export interface VueRuntimeErrorDetails {
+    stack?: string;
+    componentStack?: string;
+}
+
 export interface VueRuntimeHandle {
     /**
      * Push a new source string into the iframe. Calls the iframe's
@@ -31,7 +36,7 @@ export interface VueRuntimeHandle {
      * unsubscribe function. Errors are deduped per render — only the most
      * recent error per `setSource` call is delivered.
      */
-    onError(cb: (message: string) => void): () => void;
+    onError(cb: (message: string, details?: VueRuntimeErrorDetails) => void): () => void;
     /**
      * Resolves once the iframe's bootstrap module has run and `__sc` is
      * callable. Useful for tests; production callers can just call
@@ -48,7 +53,7 @@ export interface VueRuntimeHandle {
 export function createVueRuntimeHandle(
     iframeWindow: Window,
 ): VueRuntimeHandle {
-    const errorListeners = new Set<(message: string) => void>();
+    const errorListeners = new Set<(message: string, details?: VueRuntimeErrorDetails) => void>();
     const readyResolvers: Array<() => void> = [];
     let pending: { source: string; scope: Record<string, unknown> } | null = null;
 
@@ -79,7 +84,11 @@ export function createVueRuntimeHandle(
             }
         } else if (data.type === 'sc:vue-error') {
             const message = typeof data.message === 'string' ? data.message : 'Vue runtime error';
-            for (const cb of errorListeners) cb(message);
+            const details: VueRuntimeErrorDetails = {
+                stack: typeof data.stack === 'string' ? data.stack : undefined,
+                componentStack: typeof data.componentStack === 'string' ? data.componentStack : undefined,
+            };
+            for (const cb of errorListeners) cb(message, details);
         }
     };
     window.addEventListener('message', onMessage);

@@ -95,8 +95,9 @@ export function InlineAnthropicKeyGate({
                   {offerManifestPaths && workspaceId && localMachineAvailable ? (
                     <Button size="sm" asChild>
                       <Link
-                        to="/w/$workspaceId/design-systems"
+                        to="/w/$workspaceId/start"
                         params={{ workspaceId }}
+                        search={{ view: 'manifest' }}
                       >
                         Connect existing statecraft.yaml
                       </Link>

@@ -16,7 +16,6 @@ import { PanelDock } from './components/dock/PanelDock'
 import { DockWindows } from './components/dock/DockWindows'
 import { CanvasLoadingOverlay } from './components/CanvasLoadingOverlay'
 import { ShortcutsOverlay } from './components/ShortcutsOverlay'
-import { OnboardingDesignSystemWindow } from './components/onboarding/OnboardingDesignSystemWindow'
 import { isProjectHydrated } from './services/projectPersistence'
 import { useStateRenderStatusReporter } from './services/stateRenderStatusReporter'
 import { useStateSourceValidation } from './services/useStateSourceValidation'
@@ -24,13 +23,14 @@ import { useProject } from './store/ProjectContext'
 import { useDesignSystem } from './store/DesignSystemContext'
 import { adapterScopeNames } from './adapters/resolver'
 import { setRuntimeError, clearRuntimeError } from './utils/runtimeErrorStore'
-import './App.css'
+import { isEditableTarget } from './lib/isEditableTarget'
+import { EditorLoadingSkeleton, EditorViewport } from './ui/Editor/Editor'
 
 // The canvas is rendered in a cross-origin sandboxed iframe (`<CanvasIframe />`)
 // and communicates with editor chrome over MessageChannel ports.
 
 function App() {
-  const { projects, activeProjectId, activeSnapshotId, activeSnapshotBody, activeWorkspaceId, pendingOnboardingProjectId, dismissOnboarding, selectOnboardingDesignSystem, addComment, addStickyNote } = useProject();
+  const { projects, activeProjectId, activeSnapshotId, activeSnapshotBody, activeWorkspaceId, addComment, addStickyNote } = useProject();
   const { setActiveAdapterId, activeAdapter, activeAdapterStatus, effectiveAdapterId, themeMode, setPreviewAdapterId } = useDesignSystem();
   const [canvasBridgePorts, setCanvasBridgePorts] = useState<CanvasBridgePorts | null>(null);
   // Tracks CanvasIframe watchdog state so the overlay distinguishes "Reconnecting..." from "Connecting...".
@@ -101,6 +101,7 @@ function App() {
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key === '/' && (e.metaKey || e.ctrlKey)) {
+        if (e.defaultPrevented || isEditableTarget(e.target)) return;
         e.preventDefault();
         setShowShortcuts(v => !v);
       }
@@ -112,17 +113,10 @@ function App() {
   useEffect(() => {
     const ports = canvasBridgePorts;
     if (!ports) return;
-    return onPortMessage<CommandPortMessage>(ports.commandPort, (msg) => {
-      if (msg.kind === 'show-shortcuts') setShowShortcuts(v => !v);
-    });
-  }, [canvasBridgePorts]);
-
-  const activeProject = projects.find(b => b.id === activeProjectId);
-
-  const handleCanvasBridgeReady = useCallback((ports: CanvasBridgePorts) => {
-    setCanvasBridgePorts(ports);
-    onPortMessage<CommandPortMessage>(ports.commandPort, (msg) => {
-      if (msg.kind === 'zoom-changed') {
+    const stopCommand = onPortMessage<CommandPortMessage>(ports.commandPort, (msg) => {
+      if (msg.kind === 'show-shortcuts') {
+        setShowShortcuts(v => !v);
+      } else if (msg.kind === 'zoom-changed') {
         setZoomPercent(Math.round(msg.scale * 100));
       } else if (msg.kind === 'canvas-ready') {
         setCanvasReady(true);
@@ -134,13 +128,27 @@ function App() {
     });
     // Mirror canvas runtime errors into the local store for `useStateRenderStatusReporter`
     // and sidebar error indicators.
-    onPortMessage<ErrorPortMessage>(ports.errorPort, (msg) => {
+    const stopError = onPortMessage<ErrorPortMessage>(ports.errorPort, (msg) => {
       if (msg.kind === 'runtime-error') {
-        setRuntimeError(msg.stateId, msg.message);
+        setRuntimeError(msg.stateId, msg.message, {
+          source: msg.source,
+          stack: msg.stack,
+          componentStack: msg.componentStack,
+        });
       } else if (msg.kind === 'runtime-error-cleared') {
         clearRuntimeError(msg.stateId);
       }
     });
+    return () => {
+      stopCommand();
+      stopError();
+    };
+  }, [canvasBridgePorts]);
+
+  const activeProject = projects.find(b => b.id === activeProjectId);
+
+  const handleCanvasBridgeReady = useCallback((ports: CanvasBridgePorts) => {
+    setCanvasBridgePorts(ports);
   }, []);
 
   // Push the active design system spec (YAML + signed bundle URLs) to the canvas
@@ -219,27 +227,11 @@ function App() {
   // No active project; render skeleton without mounting the canvas iframe.
   if (!activeProjectId || !activeProject) {
     return (
-      <div className="app-container">
-        <div className="sidebar" aria-hidden />
-        <main className="main-content">
-          <div className="toolbar" aria-hidden />
-          <div className="canvas-area" style={{ position: 'relative' }}>
-            <CanvasLoadingOverlay />
-          </div>
-        </main>
-      </div>
+      <EditorLoadingSkeleton>
+        <CanvasLoadingOverlay />
+      </EditorLoadingSkeleton>
     );
   }
-
-  // One-shot onboarding window for newly created projects.
-  const onboardingWindow =
-    pendingOnboardingProjectId === activeProjectId && activeWorkspaceId ? (
-      <OnboardingDesignSystemWindow
-        workspaceId={activeWorkspaceId}
-        onClose={dismissOnboarding}
-        onSelect={selectOnboardingDesignSystem}
-      />
-    ) : null
 
   // Keep loading overlay up until hydration and initial frame paint complete
   // (or until the bridge connects when the project has no frames).
@@ -271,22 +263,22 @@ function App() {
 
   return (
     <DockProvider>
-      <div className="app-container app-canvas-first">
-        <main className="main-content">
-          <div className="canvas-area" style={{ position: 'relative' }}>
+      <EditorViewport
+        canvas={
+          <>
             <CanvasIframe projectId={activeProjectId} onReady={handleCanvasBridgeReady} onStatusChange={setCanvasConnStatus} mode="full" />
             <SelectionInspector centerOnElement={centerOnElementFn ?? undefined} />
             <InspectorHint />
             {showOverlay && <CanvasLoadingOverlay label={overlayLabel} />}
-          </div>
-        </main>
+          </>
+        }
+      >
         <DetailsCard centerOnFrame={centerOnFrameFn ?? undefined} viewerWidthOverride={viewerWidthOverride} onViewerWidthChange={setViewerWidthOverride} />
         <StatusToolbar zoomPercent={zoomPercent} onResetZoom={resetZoomFn ?? undefined} onZoomIn={zoomInFn ?? undefined} onZoomOut={zoomOutFn ?? undefined} onShowShortcuts={() => setShowShortcuts(true)} />
         {showShortcuts && <ShortcutsOverlay onClose={() => setShowShortcuts(false)} />}
         <PanelDock centerOnFrame={centerOnFrameFn ?? undefined} />
         <DockWindows centerOnFrame={centerOnFrameFn ?? undefined} showTransitions={showTransitions} onToggleTransitions={() => setShowTransitions(v => !v)} />
-        {onboardingWindow}
-      </div>
+      </EditorViewport>
     </DockProvider>
   )
 }

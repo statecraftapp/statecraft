@@ -47,6 +47,9 @@
     "allow-suggest-tailwind-paths",
     "allow-suggest-panda-config-paths",
     "allow-reveal-in-finder",
+    "allow-resolve-synced-state-file",
+    "allow-detect-installed-editors",
+    "allow-open-in-editor",
     "allow-open-external-url",
     "allow-restart-tray",
     "allow-cli-install-status",
@@ -58,6 +61,9 @@
     "allow-start-local-agent-import",
     "allow-get-local-agent-import",
     "allow-cancel-local-agent-import",
+    "allow-get-local-agent-writeback-diff",
+    "allow-request-write-back-confirm",
+    "allow-decline-local-agent-writeback",
     "allow-show-join-team-server"
   ]
 }

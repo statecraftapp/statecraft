@@ -255,46 +255,42 @@
 /* ---- Code panel ---- */
 .codeScroll {
   flex: 1;
-  overflow: auto;
+  min-height: 0;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
   position: relative;
 }
 .codeError {
-  position: sticky;
-  top: 0;
+  flex-shrink: 0;
   z-index: 2;
   display: flex;
   align-items: baseline;
   gap: var(--space-2);
+  width: 100%;
+  text-align: left;
   padding: var(--space-1-5) var(--space-3);
-  font-family: "Fira Code", monospace, "JetBrains Mono", Consolas;
+  font-family: var(--font-mono);
   font-size: var(--fs-xs);
   color: var(--warning);
   background: color-mix(in srgb, var(--warning) 12%, transparent);
   border-bottom: 1px solid color-mix(in srgb, var(--warning) 35%, transparent);
 }
+.codeErrorInteractive {
+  cursor: pointer;
+}
+.codeErrorInteractive:hover {
+  background: color-mix(in srgb, var(--warning) 18%, transparent);
+}
 .codeErrorWhere {
   font-weight: var(--fw-semibold);
+  flex-shrink: 0;
 }
 .codeErrorMessage {
   opacity: 0.85;
   overflow: hidden;
   white-space: nowrap;
   text-overflow: ellipsis;
-}
-@keyframes codeFlash {
-  0% { opacity: 0.3; }
-  60% { opacity: 0.22; }
-  100% { opacity: 0; }
-}
-.codeFlash {
-  position: absolute;
-  left: 0;
-  right: 0;
-  background-color: var(--accent);
-  pointer-events: none;
-  z-index: 2;
-  animation: codeFlash 600ms ease-out forwards;
-  border-radius: 2px;
 }
 
 /* ---- Keyboard shortcut sheet ---- */

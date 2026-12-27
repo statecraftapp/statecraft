@@ -3,7 +3,7 @@ import { useDock, type PanelId, type WindowRect } from './DockContext';
 import { FloatingWindow } from './FloatingWindow';
 import { ComponentsPanel } from '../ComponentsPanel';
 import { CommentsPanel } from '../comments/CommentsPanel';
-import { CodePanel } from '../CodePanel';
+import { CodePanelHost } from './CodePanelHost';
 import { LayersPanelHost } from './LayersPanelHost';
 import { AgentsPanel } from '../AgentsPanel';
 import { StatesPanel } from '../StatesPanel';
@@ -65,11 +65,7 @@ export const DockWindows: React.FC<{
           <ComponentsPanel />
         </FloatingWindow>
       )}
-      {isOpen('code') && (
-        <FloatingWindow panelId="code" title="Code" defaultRect={defaultRect('code')} minSize={{ w: 360, h: 200 }}>
-          <CodePanel />
-        </FloatingWindow>
-      )}
+      {isOpen('code') && <CodePanelHost defaultRect={defaultRect('code')} />}
       {isOpen('agents') && (
         <FloatingWindow panelId="agents" title="AI" defaultRect={defaultRect('agents')} minSize={{ w: 300, h: 320 }}>
           <AgentsPanel />

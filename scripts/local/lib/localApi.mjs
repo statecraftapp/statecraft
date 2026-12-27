@@ -13,6 +13,7 @@ import { randomBytes, timingSafeEqual } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { StringDecoder } from 'node:string_decoder';
 import { gitHostOptions, parseRepoAddress } from './gitAddress.mjs';
 import { stopProcessGroup } from './processGroup.mjs';
 
@@ -739,6 +740,108 @@ export function createLocalApi({
       }
       return { ok: true };
     },
+    '/local/machine/resolve-state-file': async (body) => {
+      const projectId = typeof body.projectId === 'string' ? body.projectId.trim() : '';
+      const stateId = typeof body.stateId === 'string' ? body.stateId.trim() : '';
+      if (!projectId || !stateId) return { path: null };
+      try {
+        const folders = JSON.parse(await runShort(['local', 'project-folders']));
+        const match = Array.isArray(folders)
+          ? folders.find((f) => f && f.linkedProjectId === projectId && typeof f.path === 'string')
+          : null;
+        if (!match) return { path: null };
+        const projectRoot = fs.realpathSync(match.path);
+        const syncStatePath = path.join(projectRoot, '.sync-state.json');
+        const parsed = JSON.parse(fs.readFileSync(syncStatePath, 'utf8'));
+        const frame = parsed?.frames?.[stateId];
+        if (!frame || frame.removed || frame.removing || typeof frame.file !== 'string' || !frame.file) {
+          return { path: null };
+        }
+        if (frame.file.includes('/') || frame.file.includes('\\') || frame.file === '.' || frame.file === '..') {
+          return { path: null };
+        }
+        const candidate = fs.realpathSync(path.join(projectRoot, 'states', frame.file));
+        const rel = path.relative(projectRoot, candidate);
+        if (!rel || rel.startsWith('..') || path.isAbsolute(rel) || !fs.statSync(candidate).isFile()) {
+          return { path: null };
+        }
+        return { path: candidate };
+      } catch {
+        return { path: null };
+      }
+    },
+    '/local/machine/detect-editors': async () => {
+      const specs = [
+        { id: 'cursor', label: 'Cursor', bin: 'cursor', macApp: 'Cursor.app' },
+        { id: 'vscode', label: 'VS Code', bin: 'code', macApp: 'Visual Studio Code.app' },
+        { id: 'zed', label: 'Zed', bin: 'zed', macApp: 'Zed.app' },
+        { id: 'windsurf', label: 'Windsurf', bin: 'windsurf', macApp: 'Windsurf.app' },
+      ];
+      const pathDirs = (process.env.PATH ?? '').split(path.delimiter).filter(Boolean);
+      const hasBin = (bin) =>
+        pathDirs.some((dir) => {
+          try {
+            return fs.statSync(path.join(dir, bin)).isFile();
+          } catch {
+            return false;
+          }
+        });
+      const hasMacApp = (app) =>
+        process.platform === 'darwin' &&
+        (fs.existsSync(path.join('/Applications', app)) ||
+          fs.existsSync(path.join(os.homedir(), 'Applications', app)));
+      const editors = specs
+        .filter((s) => hasBin(s.bin) || hasMacApp(s.macApp))
+        .map(({ id, label }) => ({ id, label }));
+      return { editors };
+    },
+    '/local/machine/open-in-editor': async (body) => {
+      if (typeof body.path !== 'string' || !body.path.trim()) {
+        throw new ApiError(400, 'Expected a path to open');
+      }
+      const editor = typeof body.editor === 'string' ? body.editor.trim() : 'default';
+      const allowed = {
+        cursor: { bin: 'cursor', macApp: 'Cursor' },
+        vscode: { bin: 'code', macApp: 'Visual Studio Code' },
+        zed: { bin: 'zed', macApp: 'Zed' },
+        windsurf: { bin: 'windsurf', macApp: 'Windsurf' },
+        default: { bin: null, macApp: null },
+      };
+      const spec = allowed[editor];
+      if (!spec) {
+        throw new ApiError(400, `Unsupported editor: ${editor}`);
+      }
+      const checkedRaw = await runShort(['local', 'check-open-path', '--path', expandHome(body.path)]);
+      const checked = JSON.parse(checkedRaw);
+      const pathDirs = (process.env.PATH ?? '').split(path.delimiter).filter(Boolean);
+      const findBin = (bin) => {
+        if (!bin) return null;
+        for (const dir of pathDirs) {
+          const full = path.join(dir, bin);
+          try {
+            if (fs.statSync(full).isFile()) return full;
+          } catch {
+            // continue
+          }
+        }
+        return null;
+      };
+      const exe = findBin(spec.bin);
+      if (exe) {
+        spawn(exe, ['--', checked.path], { stdio: 'ignore', detached: true }).unref();
+        return { ok: true };
+      }
+      if (process.platform === 'darwin') {
+        const args = spec.macApp ? ['-a', spec.macApp, '--', checked.path] : ['--', checked.path];
+        spawn('/usr/bin/open', args, { stdio: 'ignore', detached: true }).unref();
+        return { ok: true };
+      }
+      if (editor === 'default') {
+        spawn('xdg-open', [checked.path], { stdio: 'ignore', detached: true }).unref();
+        return { ok: true };
+      }
+      throw new ApiError(400, `${editor} is not installed on PATH`);
+    },
     '/local/machine/live-list': async () => {
       const out = await runShort(['local', 'live-list']);
       return { rows: out ? JSON.parse(out) : [] };
@@ -990,10 +1093,17 @@ export function createLocalApi({
         });
         // `child` is cleared when `run-agent` exits. `proc` is kept, since the
         // agent it started may still be running in the group.
-        const record = { snapshot: null, child, proc: child, stopping: null };
+        const record = {
+          snapshot: null,
+          child,
+          proc: child,
+          stopping: null,
+          pendingDiffs: new Map(),
+        };
         agentRuns.set(runId, record);
 
         let settled = false;
+        const stdoutDecoder = new StringDecoder('utf8');
         let stdoutBuf = '';
         let stderr = '';
         const settle = (fn) => {
@@ -1007,28 +1117,56 @@ export function createLocalApi({
           settle(() => reject(new ApiError(504, 'Coding agent did not start in time')));
         }, 15000);
 
+        const handleStdoutLine = (line) => {
+          if (line.startsWith('diff ')) {
+            // Never log `diff ` lines to `agent-import.log` (prevents source leakage).
+            const rest = line.slice('diff '.length);
+            const sp = rest.indexOf(' ');
+            if (sp > 0) {
+              const reqId = rest.slice(0, sp);
+              const pending = record.pendingDiffs.get(reqId);
+              if (pending) {
+                record.pendingDiffs.delete(reqId);
+                clearTimeout(pending.timer);
+                try {
+                  const payload = JSON.parse(rest.slice(sp + 1));
+                  if (payload?.ok && payload.diff) {
+                    pending.resolve(payload.diff);
+                  } else {
+                    pending.reject(new ApiError(400, payload?.error || 'Could not load diff'));
+                  }
+                } catch {
+                  pending.reject(new ApiError(500, 'Malformed diff response'));
+                }
+              }
+            }
+            return;
+          }
+          fs.writeSync(logFd, `${line}\n`);
+          if (line.startsWith('snapshot ')) {
+            try {
+              const snap = JSON.parse(line.slice('snapshot '.length));
+              // While stopping, keep final activities ("Did not finish: …",
+              // discarded copy notes) emitted during shutdown without
+              // reporting `cancelled` before the process group has exited.
+              if (record.stopping && settled) {
+                record.snapshot = snap.state === 'cancelled' ? { ...snap, state: 'running' } : snap;
+                return;
+              }
+              record.snapshot = snap;
+              settle(() => resolve(snap));
+            } catch {
+              // Ignore malformed partial frame
+            }
+          }
+        };
+
         child.stdout.on('data', (c) => {
-          fs.writeSync(logFd, c);
-          stdoutBuf += String(c);
+          stdoutBuf += stdoutDecoder.write(c);
           const lines = stdoutBuf.split('\n');
           stdoutBuf = lines.pop() ?? '';
           for (const line of lines) {
-            if (line.startsWith('snapshot ')) {
-              try {
-                const snap = JSON.parse(line.slice('snapshot '.length));
-                // While stopping, keep final activities ("Did not finish: …",
-                // discarded copy notes) emitted during shutdown without
-                // reporting `cancelled` before the process group has exited.
-                if (record.stopping && settled) {
-                  record.snapshot = snap.state === 'cancelled' ? { ...snap, state: 'running' } : snap;
-                  continue;
-                }
-                record.snapshot = snap;
-                settle(() => resolve(snap));
-              } catch {
-                // Ignore malformed partial frame
-              }
-            }
+            handleStdoutLine(line);
           }
         });
         child.stderr.on('data', (c) => {
@@ -1039,8 +1177,15 @@ export function createLocalApi({
           settle(() => reject(new ApiError(500, `Could not run ${bin}: ${e.message}`)));
         });
         child.on('exit', (code, signal) => {
+          const tail = stdoutBuf + stdoutDecoder.end();
+          if (tail.trim()) handleStdoutLine(tail);
           fs.closeSync(logFd);
           record.child = null;
+          for (const pending of record.pendingDiffs.values()) {
+            clearTimeout(pending.timer);
+            pending.reject(new ApiError(409, 'This run has ended'));
+          }
+          record.pendingDiffs.clear();
           if (!settled) {
             agentRuns.delete(runId);
             settle(() =>
@@ -1063,6 +1208,33 @@ export function createLocalApi({
     '/local/machine/agent-import/status': async (body) => {
       const runId = validId(body.runId, 'run');
       return { run: agentRuns.get(runId)?.snapshot ?? null };
+    },
+    '/local/machine/agent-import/diff': async (body) => {
+      const runId = validId(body.runId, 'run');
+      const rel = typeof body.rel === 'string' ? body.rel : '';
+      if (!rel || rel.length > 1024) {
+        throw new ApiError(400, 'Expected a relative file path');
+      }
+      const record = agentRuns.get(runId);
+      if (!record?.child || !record.snapshot?.writeBack) {
+        throw new ApiError(409, 'This run is not waiting for approval');
+      }
+      const reqId = randomBytes(8).toString('hex');
+      const diff = await new Promise((resolve, reject) => {
+        const timer = setTimeout(() => {
+          record.pendingDiffs.delete(reqId);
+          reject(new ApiError(504, 'Diff request timed out'));
+        }, 5000);
+        record.pendingDiffs.set(reqId, { resolve, reject, timer });
+        try {
+          record.child.stdin.write(`diff ${reqId} ${JSON.stringify(rel)}\n`);
+        } catch {
+          clearTimeout(timer);
+          record.pendingDiffs.delete(reqId);
+          reject(new ApiError(409, 'This run has ended'));
+        }
+      });
+      return { diff };
     },
     '/local/machine/agent-import/respond': async (body) => {
       const runId = validId(body.runId, 'run');

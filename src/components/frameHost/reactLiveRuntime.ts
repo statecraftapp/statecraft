@@ -26,6 +26,11 @@ export interface ReactIframeApi {
  */
 export type ReactRuntimeSeverity = 'error' | 'warning';
 
+export interface ReactRuntimeErrorDetails {
+    stack?: string;
+    componentStack?: string;
+}
+
 export interface ReactRuntimeHandle {
     /**
      * Pushes transpiled code and active theme mode to `__sc.mount`. Calls before
@@ -36,12 +41,16 @@ export interface ReactRuntimeHandle {
      * Subscribes to one-shot boot/mount diagnostics outside `LiveProvider` (never
      * clears). Use `onRenderStatus` for per-render status.
      */
-    onError(cb: (message: string, severity: ReactRuntimeSeverity) => void): () => void;
+    onError(
+        cb: (message: string, severity: ReactRuntimeSeverity, details?: ReactRuntimeErrorDetails) => void,
+    ): () => void;
     /**
      * Subscribes to per-render status from the iframe's `LiveProvider`. Fires on
      * every render with the error string, or `null` when clean.
      */
-    onRenderStatus(cb: (error: string | null) => void): () => void;
+    onRenderStatus(
+        cb: (error: string | null, details?: ReactRuntimeErrorDetails) => void,
+    ): () => void;
     /** Resolves once the iframe bootstrap has run and `__sc` is callable. */
     whenReady(): Promise<void>;
     /** Tear down parent-side bookkeeping. The caller owns the iframe element. */
@@ -49,8 +58,12 @@ export interface ReactRuntimeHandle {
 }
 
 export function createReactRuntimeHandle(iframeWindow: Window): ReactRuntimeHandle {
-    const errorListeners = new Set<(message: string, severity: ReactRuntimeSeverity) => void>();
-    const renderStatusListeners = new Set<(error: string | null) => void>();
+    const errorListeners = new Set<
+        (message: string, severity: ReactRuntimeSeverity, details?: ReactRuntimeErrorDetails) => void
+    >();
+    const renderStatusListeners = new Set<
+        (error: string | null, details?: ReactRuntimeErrorDetails) => void
+    >();
     const readyResolvers: Array<() => void> = [];
     let pending: { compiledCode: string; options: ReactMountOptions } | null = null;
     // The code last mounted. A frame on a webpack or Rspack dev server reloads
@@ -85,10 +98,20 @@ export function createReactRuntimeHandle(iframeWindow: Window): ReactRuntimeHand
         } else if (data.type === 'sc:react-error') {
             const message = typeof data.message === 'string' ? data.message : 'React runtime error';
             const severity: ReactRuntimeSeverity = data.severity === 'warning' ? 'warning' : 'error';
-            for (const cb of errorListeners) cb(message, severity);
+            const details: ReactRuntimeErrorDetails = {
+                stack: typeof data.stack === 'string' ? data.stack : undefined,
+                componentStack: typeof data.componentStack === 'string' ? data.componentStack : undefined,
+            };
+            for (const cb of errorListeners) cb(message, severity, details);
         } else if (data.type === 'sc:react-render') {
             const error = typeof data.error === 'string' && data.error ? data.error : null;
-            for (const cb of renderStatusListeners) cb(error);
+            const details: ReactRuntimeErrorDetails | undefined = error
+                ? {
+                      stack: typeof data.stack === 'string' ? data.stack : undefined,
+                      componentStack: typeof data.componentStack === 'string' ? data.componentStack : undefined,
+                  }
+                : undefined;
+            for (const cb of renderStatusListeners) cb(error, details);
         }
     };
     window.addEventListener('message', onMessage);

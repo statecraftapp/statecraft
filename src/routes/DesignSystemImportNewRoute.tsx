@@ -5,6 +5,7 @@ import { ImportFromRepoForm } from '../components/dsImport/ImportFromRepoForm';
 import { LocalAgentDsImportForm } from '../components/dsImport/LocalAgentDsImportForm';
 import type { ImportSource } from '../components/git/importSources';
 import { TeamServerImportStart } from '../components/imports/TeamServerImportStart';
+import { canImportFolder } from '../lib/folderImport';
 import { canManageLocalMachine } from '../lib/localMachine';
 import { Page, Stack } from '../ui';
 
@@ -35,13 +36,16 @@ export function DesignSystemImportNewRoute() {
   ];
 
   // Which form. A repository source on this machine goes to the user's own
-  // coding agent too, unless `?server` asks for the import that runs on the
-  // server. A browser on a team server cannot run the agent itself, so it gets
-  // the steps to start one; picking a repository there runs on the server.
+  // coding agent too, unless `?server` asks for the import that runs with an
+  // LLM API key / Ollama. A browser on a team server cannot run the agent
+  // itself, so it gets the steps to start one; picking a repository there runs
+  // on the server.
   const localMachine = canManageLocalMachine();
   const remoteSource = source && source !== 'folder' ? source : undefined;
+  const serverSource: ImportSource | undefined =
+    source === 'folder' ? (canImportFolder() ? 'folder' : undefined) : remoteSource;
   const view: 'localAgent' | 'server' | 'teamServer' = localMachine
-    ? server && remoteSource
+    ? server && serverSource
       ? 'server'
       : 'localAgent'
     : remoteSource
@@ -66,10 +70,10 @@ export function DesignSystemImportNewRoute() {
               onPickServerSource={(next) => setSource(next, true)}
               onCancel={handleCancel}
             />
-          ) : view === 'server' && remoteSource ? (
+          ) : view === 'server' && serverSource ? (
             <ImportFromRepoForm
               workspaceId={wsId}
-              source={remoteSource}
+              source={serverSource}
               onSourceChange={(next) => setSource(next, localMachine)}
               onCancel={handleCancel}
             />

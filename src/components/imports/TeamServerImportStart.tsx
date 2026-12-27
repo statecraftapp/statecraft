@@ -51,7 +51,7 @@ export function TeamServerImportStart({
             <Stack gap={3} paddingTop={2}>
               <Text as="p" size="sm" tone="secondary" lineHeight="relaxed">
                 {!loading && !ready
-                  ? 'Statecraft reads the repository and does the import on this server. This needs an Anthropic API key.'
+                  ? 'Statecraft reads the repository and does the import on this server. This needs an LLM API key.'
                   : 'Statecraft reads the repository and does the import on this server.'}
               </Text>
               <GroupedList>

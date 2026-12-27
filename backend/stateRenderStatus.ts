@@ -26,7 +26,47 @@ const RUNTIME_ERROR_SHAPE = v.object({
   hintTitle: v.optional(v.string()),
   hintSuggestion: v.optional(v.string()),
   offendingComponent: v.optional(v.string()),
+  stack: v.optional(v.string()),
+  componentStack: v.optional(v.string()),
 });
+
+const MAX_STACK_LINES = 20;
+const MAX_STACK_CHARS = 3072;
+const MAX_COMPONENT_STACK_LINES = 15;
+const MAX_COMPONENT_STACK_CHARS = 1536;
+
+function truncateField(raw: string | undefined, maxLines: number, maxChars: number): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  const lines = trimmed.split(/\r?\n/).slice(0, maxLines);
+  const joined = lines.join('\n');
+  return joined.length <= maxChars ? joined : joined.slice(0, maxChars - 1) + '…';
+}
+
+function normalizeRuntimeError<
+  T extends {
+    message: string;
+    hintTitle?: string;
+    hintSuggestion?: string;
+    offendingComponent?: string;
+    stack?: string;
+    componentStack?: string;
+  },
+>(err: T | null): T | undefined {
+  if (!err) return undefined;
+  const stack = truncateField(err.stack, MAX_STACK_LINES, MAX_STACK_CHARS);
+  const componentStack = truncateField(
+    err.componentStack,
+    MAX_COMPONENT_STACK_LINES,
+    MAX_COMPONENT_STACK_CHARS,
+  );
+  return {
+    ...err,
+    stack,
+    componentStack,
+  };
+}
 
 /**
  * Upsert the render status for a single (project, state). Pass `null` for
@@ -68,7 +108,7 @@ export const report = mutation({
 
     const patch = {
       parseError: parseError ?? undefined,
-      runtimeError: runtimeError ?? undefined,
+      runtimeError: normalizeRuntimeError(runtimeError),
       reportedAt: Date.now(),
       reportedBy: member.userId,
       clientVersion,
@@ -195,7 +235,7 @@ export const reportFromAgent = mutation({
 
     const patch = {
       parseError: parseError ?? undefined,
-      runtimeError: runtimeError ?? undefined,
+      runtimeError: normalizeRuntimeError(runtimeError),
       reportedAt: Date.now(),
       reportedBy: run.userId,
       clientVersion,

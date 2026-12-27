@@ -85,6 +85,7 @@ function sortClients(clients: McpClientStatus[], launchMode: boolean): McpClient
 
 export function McpCodingAgentsCard({
   footer,
+  noAgentsFallback,
   onStatusChange,
   onPickAndRun,
   busyClientId = null,
@@ -93,6 +94,8 @@ export function McpCodingAgentsCard({
   disabled = false,
 }: {
   footer?: ReactNode;
+  /** Optional fallback action shown inside the no-agents Callout (e.g. BYO LLM key / Ollama). */
+  noAgentsFallback?: ReactNode;
   onStatusChange?: (status: McpSetupStatus) => void;
   /** When set, offers 1-click folder pick (or direct launch) + in-app agent execution. */
   onPickAndRun?: (client: McpClientStatus) => void;
@@ -182,7 +185,16 @@ export function McpCodingAgentsCard({
         <Callout
           tone="warning"
           title="No coding agent found on this computer"
-          actions={checkAgainButton}
+          actions={
+            noAgentsFallback ? (
+              <Row gap={2} wrap align="center">
+                {checkAgainButton}
+                {noAgentsFallback}
+              </Row>
+            ) : (
+              checkAgainButton
+            )
+          }
           note={
             <Text as="p" size="sm">
               Install one of these, sign in to it, then check again:{' '}

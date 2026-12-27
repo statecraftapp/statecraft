@@ -149,6 +149,8 @@
                 hint_title: None,
                 hint_suggestion: None,
                 offending_component: None,
+                stack: None,
+                component_stack: None,
             }),
             reported_at: 1_000.0,
             source: Some("browser".into()),

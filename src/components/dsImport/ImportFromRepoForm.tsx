@@ -12,6 +12,7 @@ import { ErrorBanner } from '../ErrorBanner';
 import { InlineAnthropicKeyGate } from '../account/InlineAnthropicKeyGate';
 import { useAnthropicKeyReady } from '../account/useAnthropicKeyReady';
 import { pickImportFolder, startFolderImportServe } from '../../lib/folderImport';
+import { runtimeConfig } from '../../lib/runtimeConfig';
 import { Button, Card, FieldLabel, PageHeader, Row, SegmentedControl, Stack, Text } from '../../ui';
 import { FolderPath } from '../../ui/FirstUse/FirstUse';
 import { ReadOnlyNote } from '../imports/ReadOnlyNote';
@@ -176,12 +177,14 @@ export function ImportFromRepoForm({ workspaceId, source, onSourceChange, onCanc
                   </Button>
                   {folderPath && <FolderPath>{folderPath}</FolderPath>}
                 </Row>
-                <Text as="div" size="xs" tone="secondary" lineHeight="normal">
-                  The folder path stays on this computer. Only the folder name is saved
-                  with the import. Statecraft does not read secrets (<code>.env</code>,
-                  keys, <code>.git/</code>) or gitignored files. It reads files when the
-                  import needs them, so keep Statecraft running until the import finishes.
-                </Text>
+                {runtimeConfig().localMode ? null : (
+                  <Text as="div" size="xs" tone="secondary" lineHeight="normal">
+                    The folder path stays on this computer. Only the folder name is saved
+                    with the import. Statecraft does not read secrets (<code>.env</code>,
+                    keys, <code>.git/</code>) or gitignored files. It reads files when the
+                    import needs them, so keep Statecraft running until the import finishes.
+                  </Text>
+                )}
               </Stack>
             )}
 

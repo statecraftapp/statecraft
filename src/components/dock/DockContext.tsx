@@ -39,6 +39,18 @@ interface DockLayout {
   rects: Partial<Record<PanelId, WindowRect>>;
 }
 
+export type AgentChatIntentMode = 'new' | 'attach';
+
+export interface AgentChatIntent {
+  token: number;
+  mode: AgentChatIntentMode;
+}
+
+export interface ActiveAgentConversation {
+  threadId: string | null;
+  title: string | null;
+}
+
 interface DockState {
   openPanels: PanelId[];
   rects: Partial<Record<PanelId, WindowRect>>;
@@ -56,13 +68,21 @@ interface DockState {
   reflowToken: number;
   requestReflow: () => void;
   /**
-   * Monotonic token for the inspector's "Ask for changes" action, signaling
-   * AgentsPanel to start a chat with the current selection. Cleared to null
-   * once consumed so close/reopen cannot re-trigger it.
+   * Typed intent for the inspector's AI actions, signaling AgentsPanel to
+   * either start a fresh chat ('new') or attach the current selection to the
+   * open conversation ('attach'). Cleared to null once consumed so
+   * close/reopen cannot re-trigger it.
    */
-  pendingAgentSelectionIntent: number | null;
-  requestAgentChat: () => void;
+  pendingAgentSelectionIntent: AgentChatIntent | null;
+  requestAgentChat: (mode?: AgentChatIntentMode) => void;
   consumeAgentChatIntent: () => void;
+  /**
+   * Currently open conversation in AgentsPanel, or null when on the list view
+   * or unmounted. Used by SelectionInspector (gated on `isOpen('agents')`) to
+   * offer "Attach to chat" vs. "Ask for changes".
+   */
+  activeAgentConversation: ActiveAgentConversation | null;
+  setActiveAgentConversation: (conv: ActiveAgentConversation | null) => void;
 }
 
 const DOCK_Z_BASE = 40;
@@ -99,12 +119,15 @@ export const DockProvider: React.FC<{ children: React.ReactNode }> = ({
   const requestReflow = useCallback(() => setReflowToken((t) => t + 1), []);
 
   const [pendingAgentSelectionIntent, setPendingAgentSelectionIntent] = useState<
-    number | null
+    AgentChatIntent | null
+  >(null);
+  const [activeAgentConversation, setActiveAgentConversation] = useState<
+    ActiveAgentConversation | null
   >(null);
   const agentIntentCounterRef = useRef(0);
-  const requestAgentChat = useCallback(() => {
+  const requestAgentChat = useCallback((mode: AgentChatIntentMode = 'new') => {
     agentIntentCounterRef.current += 1;
-    setPendingAgentSelectionIntent(agentIntentCounterRef.current);
+    setPendingAgentSelectionIntent({ token: agentIntentCounterRef.current, mode });
   }, []);
   const consumeAgentChatIntent = useCallback(() => {
     setPendingAgentSelectionIntent(null);
@@ -197,6 +220,8 @@ export const DockProvider: React.FC<{ children: React.ReactNode }> = ({
       pendingAgentSelectionIntent,
       requestAgentChat,
       consumeAgentChatIntent,
+      activeAgentConversation,
+      setActiveAgentConversation,
     }),
     [
       layout,
@@ -211,6 +236,7 @@ export const DockProvider: React.FC<{ children: React.ReactNode }> = ({
       pendingAgentSelectionIntent,
       requestAgentChat,
       consumeAgentChatIntent,
+      activeAgentConversation,
     ],
   );
 

@@ -356,8 +356,29 @@ export interface LocalAgentWriteBack {
   rejected: { rel: string; reason: string }[]
 }
 
+/** On-demand before/after text preview for a single file in a write-back plan. */
+export interface LocalAgentWriteBackFileDiff {
+  rel: string
+  newFile: boolean
+  conflict: boolean
+  binary: boolean
+  truncated: boolean
+  before?: string | null
+  after?: string | null
+  beforeBytes: number
+  afterBytes: number
+}
+
 /** The answer to a code handoff's approval screen. */
 export type LocalAgentWriteBackDecision = 'approve' | 'approve-overwrite' | 'decline'
+
+/** Allow-listed local IDE/editor identifiers matching `daemon/core/src/open_path.rs`. */
+export type LocalEditorApp = 'cursor' | 'vscode' | 'zed' | 'windsurf' | 'default'
+
+export interface DetectedEditor {
+  id: LocalEditorApp
+  label: string
+}
 
 /** A project folder on this computer. Mirror of `FoundFolder` in
  * `daemon/core/src/project_import.rs`. */

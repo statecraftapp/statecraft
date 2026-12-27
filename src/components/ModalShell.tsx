@@ -1,4 +1,5 @@
 import React from "react";
+import { IconButton } from "../ui/Button/Button";
 
 /**
  * Centered modal dialog with a header, close button, Escape-to-close, and
@@ -69,14 +70,9 @@ export const ModalShell: React.FC<{
             {title}
           </h3>
           {dismissable && (
-            <button
-              className="btn-icon"
-              onClick={onClose}
-              style={{ fontSize: "var(--fs-xl)" }}
-              aria-label="Close"
-            >
+            <IconButton label="Close" onClick={onClose}>
               ×
-            </button>
+            </IconButton>
           )}
         </div>
         {children}

@@ -1,0 +1,193 @@
+/* Chalk / Iron native styling for the CodeMirror 6 editor inside CodePanel.
+   All visual tokens inherit from src/ui/Root/global.css and chalk-chrome.css
+   so the code surface reads as editorial typography on the same material as
+   the rest of the app. */
+
+.host {
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  position: relative;
+}
+
+.host :global(.cm-editor) {
+  height: 100%;
+  width: 100%;
+  overflow: hidden;
+  background: transparent;
+  color: var(--text-0);
+  font-family: var(--font-mono);
+  font-size: var(--fs-base);
+}
+
+.host :global(.cm-editor.cm-focused) {
+  outline: none;
+}
+
+.host :global(.cm-scroller) {
+  overflow: auto;
+  font-family: inherit;
+  line-height: 1.55;
+  padding: var(--space-3) 0;
+}
+
+.host :global(.cm-content) {
+  caret-color: var(--accent);
+  padding: 0 var(--space-4) 0 var(--space-2);
+}
+
+.host :global(.cm-line) {
+  padding: 0;
+}
+
+/* Whisper-quiet, legible line-number gutter: --text-3 is already 34–35% alpha
+   in Chalk/Iron, so opacity stays at 1. No vertical border divider. */
+.host :global(.cm-gutters) {
+  background: var(--ink-0);
+  border-right: none;
+  color: var(--text-3);
+  padding-left: var(--space-3);
+  padding-right: var(--space-2);
+  user-select: none;
+}
+
+.host :global(.cm-lineNumbers .cm-gutterElement) {
+  min-width: 24px;
+  padding: 0 var(--space-1) 0 0;
+  text-align: right;
+  font-size: var(--fs-xs);
+  font-variant-numeric: tabular-nums;
+  color: var(--text-3);
+}
+
+.host :global(.cm-activeLineGutter) {
+  background: transparent;
+  color: var(--text-2) !important;
+}
+
+.host :global(.cm-activeLine) {
+  background: color-mix(in srgb, var(--text-0) 3.5%, transparent);
+}
+
+.host :global(.cm-selectionBackground),
+.host :global(.cm-editor.cm-focused .cm-selectionBackground),
+.host :global(.cm-content ::selection) {
+  background: color-mix(in srgb, var(--accent) 22%, transparent);
+}
+
+.host :global(.cm-cursor),
+.host :global(.cm-dropCursor) {
+  border-left-color: var(--accent);
+}
+
+.host :global(.cm-matchingBracket) {
+  background: color-mix(in srgb, var(--accent) 18%, transparent);
+  outline: 1px solid color-mix(in srgb, var(--accent) 35%, transparent);
+  border-radius: 2px;
+}
+
+/* Canvas → Code selection flash highlight (native line decoration). */
+@keyframes cmSelectionFlash {
+  0% { background: color-mix(in srgb, var(--accent) 28%, transparent); }
+  60% { background: color-mix(in srgb, var(--accent) 20%, transparent); }
+  100% { background: transparent; }
+}
+
+.host :global(.cm-sc-flash) {
+  animation: cmSelectionFlash 650ms ease-out forwards;
+  border-radius: 2px;
+}
+
+/* Subtle gutter/line cue when a parse or security error has a known line. */
+.host :global(.cm-sc-error-line) {
+  background: color-mix(in srgb, var(--warning) 10%, transparent);
+}
+
+/* On-demand Cmd+F search bar — slim Chalk surface pinned inside the editor. */
+.host :global(.cm-panels) {
+  background: var(--ink-1);
+  color: var(--text-0);
+  border-color: var(--border-muted);
+  z-index: 4;
+}
+
+.host :global(.cm-panels-top) {
+  border-bottom: 1px solid var(--border-muted);
+}
+
+.host :global(.cm-panels-bottom) {
+  border-top: 1px solid var(--border-muted);
+}
+
+.host :global(.cm-search) {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-1-5);
+  padding: var(--space-1-5) var(--space-2-5);
+  font-family: var(--font-sans);
+  font-size: var(--fs-xs);
+}
+
+.host :global(.cm-search input),
+.host :global(.cm-search button) {
+  font-family: inherit;
+  font-size: var(--fs-xs);
+  border-radius: var(--r-chip);
+}
+
+.host :global(.cm-search input[type="text"]),
+.host :global(.cm-search input:not([type="checkbox"])) {
+  background: var(--ink-0);
+  color: var(--text-0);
+  border: 1px solid var(--border-muted);
+  padding: 2px var(--space-2);
+  outline: none;
+}
+
+.host :global(.cm-search input:focus) {
+  border-color: var(--accent);
+}
+
+.host :global(.cm-search button) {
+  background: transparent;
+  color: var(--text-2);
+  border: 1px solid var(--border-muted);
+  padding: 2px var(--space-2);
+  cursor: pointer;
+}
+
+.host :global(.cm-search button:hover) {
+  color: var(--text-0);
+  background: color-mix(in srgb, var(--text-0) 6%, transparent);
+}
+
+.host :global(.cm-search button[name="close"]) {
+  border: none;
+  margin-left: auto;
+  font-size: var(--fs-md);
+  line-height: 1;
+  padding: 0 var(--space-1);
+}
+
+.host :global(.cm-search label) {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  color: var(--text-2);
+  cursor: pointer;
+}
+
+.host :global(.cm-searchMatch) {
+  background: color-mix(in srgb, var(--warning) 28%, transparent);
+  border-radius: 2px;
+}
+
+.host :global(.cm-searchMatch-selected) {
+  background: color-mix(in srgb, var(--accent) 32%, transparent);
+  outline: 1px solid var(--accent);
+  border-radius: 2px;
+}

@@ -493,16 +493,174 @@ function extractTemplate(source) {
     return source.slice(startIdx, closeIdx);
 }
 
-function reportError(err) {
+let hintsMod = null;
+{
+    const cfgEl = document.querySelector('script[data-sc-bundle="config"]');
+    let hostOrigin = null;
+    if (cfgEl) {
+        try { hostOrigin = JSON.parse(cfgEl.textContent || '{}').hostOrigin || null; } catch {}
+    }
+    if (hostOrigin) {
+        try {
+            hintsMod = await import(hostOrigin + '/canvas-runtime/runtime-error-hints.mjs');
+        } catch {}
+    }
+}
+
+function buildVueComponentStack(instance, info) {
+    const lines = [];
+    let cur = instance ? (instance.$ || instance) : null;
+    let depth = 0;
+    while (cur && depth < 10) {
+        const type = cur.type || {};
+        const name = type.name || type.__name || type.displayName || null;
+        if (name && name !== 'Shell') {
+            const suffix = depth === 0 && info ? ' (' + info + ')' : '';
+            lines.push('at <' + name + '>' + suffix);
+        }
+        cur = cur.parent || null;
+        depth++;
+    }
+    if (lines.length === 0 && info) {
+        lines.push('at <StateTemplate> (' + info + ')');
+    }
+    return lines.length > 0 ? lines.join('\\n') : undefined;
+}
+
+function reportError(err, instance, info) {
     const message = (err && err.message) ? err.message : String(err);
+    const rawStack = err && typeof err.stack === 'string' ? err.stack : undefined;
+    const rawComponentStack = buildVueComponentStack(instance, info);
+    const stack = rawStack && hintsMod && hintsMod.sanitizeStack
+        ? hintsMod.sanitizeStack(rawStack)
+        : rawStack;
+    const componentStack = rawComponentStack && hintsMod && hintsMod.sanitizeComponentStack
+        ? hintsMod.sanitizeComponentStack(rawComponentStack)
+        : rawComponentStack;
     try {
         window.parent.postMessage(
-            { type: 'sc:vue-error', message },
+            { type: 'sc:vue-error', message, stack, componentStack },
             '*',
         );
     } catch {
         // Parent gone or cross-origin.
     }
+    return { message, stack, componentStack };
+}
+
+function renderVueErrorCard(payload, scope) {
+    const hint = hintsMod && hintsMod.formatRuntimeErrorHint
+        ? hintsMod.formatRuntimeErrorHint(payload.message, scope, payload.componentStack)
+        : null;
+    const offending = hintsMod && hintsMod.extractOffendingComponent
+        ? hintsMod.extractOffendingComponent(payload.message, payload.componentStack)
+        : null;
+    const filtered = payload.stack && hintsMod && hintsMod.filterStackFrames
+        ? hintsMod.filterStackFrames(payload.stack, 8)
+        : null;
+    const stackText = filtered && filtered.visible.length
+        ? filtered.visible.map((f) => f.display).join('\\n')
+        : payload.stack;
+    const preStyle = {
+        margin: '4px 0 0',
+        padding: '8px',
+        borderRadius: '6px',
+        fontSize: '12px',
+        whiteSpace: 'pre-wrap',
+        wordBreak: 'break-word',
+        background: 'rgba(0, 0, 0, 0.05)',
+        color: '#b42318',
+        fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace',
+    };
+    const detailChildren = [h('pre', { style: preStyle }, String(payload.message))];
+    if (payload.componentStack) {
+        detailChildren.push(h('div', null, [
+            h('div', { style: { fontSize: '11px', fontWeight: 600, opacity: 0.8 } }, 'Component tree'),
+            h('pre', { style: preStyle }, payload.componentStack),
+        ]));
+    }
+    if (stackText) {
+        detailChildren.push(h('div', null, [
+            h('div', { style: { fontSize: '11px', fontWeight: 600, opacity: 0.8 } }, 'Call stack'),
+            h('pre', { style: preStyle }, stackText),
+        ]));
+    }
+    return h(
+        'div',
+        {
+            'data-sc-runtime-error': 'true',
+            style: {
+                padding: '16px',
+                boxSizing: 'border-box',
+                minHeight: '100%',
+                display: 'flex',
+                flexDirection: 'column',
+                justifyContent: 'center',
+                gap: '8px',
+                fontFamily: 'ui-sans-serif, system-ui, sans-serif',
+                fontSize: '13px',
+                lineHeight: 1.45,
+                color: '#b42318',
+                background: 'rgba(180, 35, 24, 0.06)',
+                border: '1px solid rgba(180, 35, 24, 0.35)',
+                borderRadius: '6px',
+            },
+        },
+        [
+            h('div', { style: { fontWeight: 600 } }, offending ? '<' + offending + '> cannot render' : 'This state cannot render'),
+            hint ? h('div', { style: { opacity: 0.92 } }, [
+                h('div', { style: { fontWeight: 500, marginBottom: '4px' } }, hint.title),
+                h('div', { style: { opacity: 0.85 } }, hint.suggestion),
+            ]) : null,
+            h('details', null, [
+                h('summary', { style: { cursor: 'pointer', opacity: 0.8, fontSize: '12px' } }, 'Technical details'),
+                h('div', { style: { display: 'flex', flexDirection: 'column', gap: '8px', marginTop: '8px' } }, detailChildren),
+            ]),
+        ],
+    );
+}
+
+// Used only when createApp/mount itself failed (after app = null; resetMountedState()).
+function renderImperativeFallbackError(payload, scope) {
+    const rootEl = document.getElementById('frame-root');
+    if (!rootEl) return;
+    rootEl.textContent = '';
+    const card = document.createElement('div');
+    card.setAttribute('data-sc-runtime-error', 'true');
+    card.style.cssText = 'padding:16px;box-sizing:border-box;min-height:100%;display:flex;flex-direction:column;justify-content:center;gap:8px;font-family:ui-sans-serif,system-ui,sans-serif;font-size:13px;line-height:1.45;color:#b42318;background:rgba(180,35,24,0.06);border:1px solid rgba(180,35,24,0.35);border-radius:6px;';
+    const heading = document.createElement('div');
+    heading.style.fontWeight = '600';
+    const offending = hintsMod && hintsMod.extractOffendingComponent
+        ? hintsMod.extractOffendingComponent(payload.message, payload.componentStack)
+        : null;
+    heading.textContent = offending ? '<' + offending + '> cannot render' : 'This state cannot render';
+    card.appendChild(heading);
+    const hint = hintsMod && hintsMod.formatRuntimeErrorHint
+        ? hintsMod.formatRuntimeErrorHint(payload.message, scope, payload.componentStack)
+        : null;
+    if (hint) {
+        const hintWrap = document.createElement('div');
+        const t = document.createElement('div');
+        t.style.cssText = 'font-weight:500;margin-bottom:4px;';
+        t.textContent = hint.title;
+        const s = document.createElement('div');
+        s.style.opacity = '0.85';
+        s.textContent = hint.suggestion;
+        hintWrap.appendChild(t);
+        hintWrap.appendChild(s);
+        card.appendChild(hintWrap);
+    }
+    const details = document.createElement('details');
+    const summary = document.createElement('summary');
+    summary.style.cssText = 'cursor:pointer;opacity:0.8;font-size:12px;';
+    summary.textContent = 'Technical details';
+    details.appendChild(summary);
+    const pre = document.createElement('pre');
+    pre.style.cssText = 'margin:8px 0 0;padding:8px;border-radius:6px;font-size:12px;white-space:pre-wrap;word-break:break-word;background:rgba(0,0,0,0.05);color:#b42318;';
+    pre.textContent = String(payload.message);
+    details.appendChild(pre);
+    card.appendChild(details);
+    rootEl.appendChild(card);
 }
 
 const EMPTY_RAW_SCOPE = Object.freeze({});
@@ -550,6 +708,7 @@ function resolveScope(normalizedRaw) {
 // changed, we swap activeView.value inside the existing shell instead of
 // tearing down and recreating the entire Vue app and its plugins.
 let activeView = null;
+let activeError = null;
 let mountedBundleGen = -1;
 let mountedRawScope = null;
 let mountedHasFrame = false;
@@ -563,6 +722,7 @@ let mountGeneration = 0;
 
 function resetMountedState() {
     activeView = null;
+    activeError = null;
     mountedBundleGen = -1;
     mountedRawScope = null;
     mountedHasFrame = false;
@@ -603,6 +763,7 @@ window.__sc = {
                 && shallowEqualObjects(normalizedRaw, mountedRawScope);
 
             if (canFastSwap) {
+                if (activeError) activeError.value = null;
                 activeView.value = defineComponent({
                     template: userTemplate,
                     setup() {
@@ -632,15 +793,21 @@ window.__sc = {
                     },
                 }),
             );
+            const errorRef = shallowRef(null);
             const Shell = defineComponent({
+                name: 'Shell',
                 setup() {
-                    onErrorCaptured((err) => {
-                        reportError(err);
+                    onErrorCaptured((err, instance, info) => {
+                        errorRef.value = reportError(err, instance, info);
                         viewRef.value = null;
                         lastFinalTemplate = null;
                         return false;
                     });
                     return () => {
+                        const captured = errorRef.value;
+                        if (captured) {
+                            return renderVueErrorCard(captured, scope);
+                        }
                         const view = viewRef.value;
                         const child = view ? h(view) : null;
                         if (hasFrame) {
@@ -657,6 +824,7 @@ window.__sc = {
             const next = createApp(Shell);
             const mountMeta = {
                 viewRef,
+                errorRef,
                 bundleGen: bundleGeneration,
                 rawScope: normalizedRaw,
                 hasFrame,
@@ -689,7 +857,13 @@ window.__sc = {
             }
             finishMount(next, scope, hasFrame, generation, mountMeta);
         } catch (err) {
-            reportError(err);
+            const payload = reportError(err);
+            if (app) {
+                try { app.unmount(); } catch {}
+                app = null;
+            }
+            resetMountedState();
+            renderImperativeFallbackError(payload, iframeScope);
         }
     },
     unmount() {
@@ -723,10 +897,14 @@ function finishMount(next, scope, hasFrame, generation, mountMeta) {
             if (hasFrame) {
                 try { next.component('FrameComponent', scope.frameComponent); } catch (_e) { /* already registered */ }
             }
-            next.config.errorHandler = (err) => reportError(err);
+            next.config.errorHandler = (err, instance, info) => {
+                const payload = reportError(err, instance, info);
+                mountMeta.errorRef.value = payload;
+            };
             next.mount('#frame-root');
             app = next;
             activeView = mountMeta.viewRef;
+            activeError = mountMeta.errorRef;
             mountedBundleGen = mountMeta.bundleGen;
             mountedRawScope = mountMeta.rawScope;
             mountedHasFrame = mountMeta.hasFrame;
@@ -735,7 +913,10 @@ function finishMount(next, scope, hasFrame, generation, mountMeta) {
             lastScopeVersion = mountMeta.scopeVersion;
             window.parent.postMessage({ type: 'sc:vue-mounted' }, '*');
         } catch (err) {
-            reportError(err);
+            const payload = reportError(err);
+            app = null;
+            resetMountedState();
+            renderImperativeFallbackError(payload, scope);
         }
 }
 

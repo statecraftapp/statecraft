@@ -829,39 +829,10 @@ pub(crate) fn cmd_local_manifest_slug(manifest: &Path) -> Result<()> {
 }
 
 pub(crate) fn cmd_local_check_open_path(raw: &Path) -> Result<()> {
-    let canon = raw
-        .canonicalize()
-        .with_context(|| format!("path does not exist: {}", raw.display()))?;
-
-    let mut allowed_roots: Vec<PathBuf> = Vec::new();
-    if let Some(sync) = statecraft_sync_core::settings::load_sync_folder() {
-        if let Ok(c) = sync.canonicalize() {
-            allowed_roots.push(c);
-        }
-    }
-    if let Ok(live_entries) = statecraft_sync_core::live_source::registry::read() {
-        for e in live_entries {
-            if let Ok(c) = e.repo_root.canonicalize() {
-                allowed_roots.push(c);
-            }
-        }
-    }
-    if let Ok(folder_entries) = statecraft_sync_core::folder_sources::read() {
-        for e in folder_entries {
-            if let Ok(c) = e.root.canonicalize() {
-                allowed_roots.push(c);
-            }
-        }
-    }
-
-    let permitted = allowed_roots.iter().any(|root| canon.starts_with(root));
-    if !permitted {
-        bail!("Path is outside Statecraft's configured sync folder and registered repositories.");
-    }
-
+    let checked = statecraft_sync_core::open_path::check_open_path(raw)?;
     let out = serde_json::json!({
-        "path": canon.display().to_string(),
-        "isDir": canon.is_dir(),
+        "path": checked.path.display().to_string(),
+        "isDir": checked.is_dir,
     });
     println!("{}", serde_json::to_string(&out)?);
     Ok(())
@@ -912,9 +883,10 @@ pub(crate) async fn cmd_local_run_agent(
     let handle = std::sync::Arc::new(handle);
 
     // The answer to a code handoff's approval screen arrives on standard
-    // input, one word per line. The editor's server relays it. When standard
-    // input closes, the changes are declined, so a run with nobody to answer
-    // never writes to the folder.
+    // input, one command per line (`approve`, `approve-overwrite`, `decline`,
+    // or `diff <reqId> <json-rel>`). The editor's server relays it. When
+    // standard input closes, the changes are declined, so a run with nobody to
+    // answer never writes to the folder.
     {
         let handle = std::sync::Arc::clone(&handle);
         std::thread::spawn(move || {
@@ -929,7 +901,33 @@ pub(crate) async fn cmd_local_run_agent(
                         return;
                     }
                     Ok(_) => {
-                        if let Some(decision) = WriteBackDecision::parse_line(&line) {
+                        let trimmed = line.trim();
+                        if let Some(rest) = trimmed.strip_prefix("diff ") {
+                            if let Some((req_id, rel_json)) = rest.split_once(' ') {
+                                let valid_req = !req_id.is_empty()
+                                    && req_id.len() <= 64
+                                    && req_id
+                                        .chars()
+                                        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+                                if valid_req {
+                                    let payload = match serde_json::from_str::<String>(rel_json) {
+                                        Ok(rel) => match handle.read_writeback_diff(&rel) {
+                                            Ok(diff) => serde_json::json!({ "ok": true, "diff": diff }),
+                                            Err(err) => serde_json::json!({ "ok": false, "error": format!("{err:#}") }),
+                                        },
+                                        Err(err) => serde_json::json!({ "ok": false, "error": format!("Invalid diff path: {err}") }),
+                                    };
+                                    if let Ok(encoded) = serde_json::to_string(&payload) {
+                                        // Lock stdout per complete line so `diff` and `snapshot` frames never interleave.
+                                        let mut out = std::io::stdout().lock();
+                                        let _ = writeln!(out, "diff {req_id} {encoded}");
+                                        let _ = out.flush();
+                                    }
+                                }
+                            }
+                            continue;
+                        }
+                        if let Some(decision) = WriteBackDecision::parse_line(trimmed) {
                             handle.respond(decision);
                         }
                     }

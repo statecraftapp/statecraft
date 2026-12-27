@@ -23,7 +23,7 @@ export const TransitionsManager: React.FC<{ showTransitions: boolean; onToggleTr
         if (!fromState || !toState || !label) return;
 
         addTransition({
-            id: `t - ${Date.now()} `,
+            id: `t-${Date.now()}`,
             fromStateId: fromState,
             toStateId: toState,
             label

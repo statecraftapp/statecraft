@@ -23,7 +23,7 @@ const ACTION_LABELS: Record<AppErrorAction, string> = {
   // #207, and renaming it would ripple through every `throwAppError` call site
   // for no user-visible gain, so only the label generalizes.
   'reconnect-github': 'Open Integrations',
-  'add-byo-key': 'Add Anthropic key',
+  'add-byo-key': 'Add LLM API key',
   reload: 'Reload',
 };
 

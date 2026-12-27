@@ -19,10 +19,12 @@ import s from './Editor.module.css'
 
 /** A draggable, resizable window over the canvas: grip, title, close, body, resize corner. */
 export function FloatingWindowFrame({
-  title, closeLabel, onClose, x, y, width, height, zIndex, animating,
+  title, actions, closeLabel, onClose, x, y, width, height, zIndex, animating,
   onPointerDown, onTitlebarPointerDown, onResizePointerDown, children,
 }: {
   title: ReactNode
+  /** Optional compact controls rendered in the titlebar to the left of Close. */
+  actions?: ReactNode
   /** Accessible name for the close button ("Close States"). Its tooltip is "Close". */
   closeLabel: string
   onClose: () => void
@@ -47,6 +49,7 @@ export function FloatingWindowFrame({
       <div className={s.titlebar} onPointerDown={onTitlebarPointerDown}>
         <span className={s.grip}><DragHandleDots2Icon /></span>
         <span className={s.windowTitle}>{title}</span>
+        {actions ? <span className={s.windowActions}>{actions}</span> : null}
         <IconButton label={closeLabel} title="Close" onClick={onClose}>
           <Cross2Icon />
         </IconButton>
@@ -272,5 +275,30 @@ export function ZoomControl({
 /** Draws its icon mirrored left to right (Redo from the Undo glyph). */
 export function Mirror({ children }: { children: ReactNode }) {
   return <span className={s.mirror}>{children}</span>
+}
+
+/** Full-viewport canvas-first shell: mounts the canvas stage and floating chrome. */
+export function EditorViewport({ canvas, children }: { canvas: ReactNode; children?: ReactNode }) {
+  return (
+    <div className={s.viewport}>
+      <main className={s.mainContent}>
+        <div className={s.canvasArea}>{canvas}</div>
+      </main>
+      {children}
+    </div>
+  )
+}
+
+/** Skeleton shell shown while waiting for an active project to hydrate. */
+export function EditorLoadingSkeleton({ children }: { children: ReactNode }) {
+  return (
+    <div className={s.viewport}>
+      <div className={s.skeletonSidebar} aria-hidden />
+      <main className={s.mainContent}>
+        <div className={s.skeletonToolbar} aria-hidden />
+        <div className={s.canvasArea}>{children}</div>
+      </main>
+    </div>
+  )
 }
 
