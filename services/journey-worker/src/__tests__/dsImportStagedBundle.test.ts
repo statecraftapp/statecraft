@@ -141,7 +141,6 @@ test('uploadStagedBundleForRun uploads single-file bundle and excludes any .map 
   };
 
   const uploadedUrls: string[] = [];
-  let seq = 0;
   const result = await uploadStagedBundleForRun({
     client: {
       async generateStagedBundleUploadUrls(_token, _runId, count) {
@@ -164,9 +163,10 @@ test('uploadStagedBundleForRun uploads single-file bundle and excludes any .map 
     dsYaml,
     staged,
     fetchImpl: (async (url: string | URL | Request) => {
-      uploadedUrls.push(String(url));
-      seq += 1;
-      return new Response(JSON.stringify({ storageId: `st_${seq}` }), { status: 200 });
+      const urlStr = String(url);
+      uploadedUrls.push(urlStr);
+      const slot = Number(urlStr.split('/').pop()) + 1;
+      return new Response(JSON.stringify({ storageId: `st_${slot}` }), { status: 200 });
     }) as typeof fetch,
   });
 
