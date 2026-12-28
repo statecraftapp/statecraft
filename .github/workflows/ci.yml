@@ -177,6 +177,7 @@ jobs:
           npm run build:embedded
 
       - name: Test Windows daemon workspace (core, CLI, tray)
+        working-directory: daemon
         env:
           TAURI_CONFIG: '{"bundle":{"resources":[]}}'
-        run: cargo test --manifest-path daemon/Cargo.toml --workspace
+        run: cargo test --workspace --no-fail-fast
