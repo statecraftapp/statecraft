@@ -35,10 +35,32 @@ export const LOCAL_USER_ENV = [
   'STATECRAFT_CLAUDE_BIN',
 ];
 
+const WINDOWS_INHERITED_ENV = [
+  'SystemRoot', 'WINDIR', 'USERPROFILE', 'HOMEDRIVE', 'HOMEPATH',
+  'APPDATA', 'LOCALAPPDATA', 'TEMP', 'TMP', 'PATHEXT', 'COMSPEC',
+  'ProgramFiles', 'ProgramFiles(x86)', 'ProgramData', 'SystemDrive',
+  'PROCESSOR_ARCHITECTURE', 'NUMBER_OF_PROCESSORS', 'OS',
+];
+
+function lookupEnv(source, key, caseInsensitive) {
+  if (source[key] !== undefined) return source[key];
+  if (!caseInsensitive) return undefined;
+  const lower = key.toLowerCase();
+  for (const [k, v] of Object.entries(source)) {
+    if (k.toLowerCase() === lower && v !== undefined) return v;
+  }
+  return undefined;
+}
+
 /** The variables every child inherits, on a team server and in Local mode. */
-export function baseEnv(source = process.env) {
+export function baseEnv(source = process.env, { platform = process.platform } = {}) {
+  const isWin = platform === 'win32';
+  const keys = isWin ? [...INHERITED_ENV, ...WINDOWS_INHERITED_ENV] : INHERITED_ENV;
   const env = {};
-  for (const k of INHERITED_ENV) if (source[k] !== undefined) env[k] = source[k];
+  for (const k of keys) {
+    const val = lookupEnv(source, k, isWin);
+    if (val !== undefined) env[k] = val;
+  }
   return env;
 }
 
@@ -46,9 +68,13 @@ export function baseEnv(source = process.env) {
  * The user's sign-ins and tools for a child that runs agents or handoffs.
  * Empty on a team server.
  */
-export function localUserEnv({ server }, source = process.env) {
+export function localUserEnv({ server }, source = process.env, { platform = process.platform } = {}) {
   if (server) return {};
+  const isWin = platform === 'win32';
   const env = {};
-  for (const k of LOCAL_USER_ENV) if (source[k]) env[k] = source[k];
+  for (const k of LOCAL_USER_ENV) {
+    const val = lookupEnv(source, k, isWin);
+    if (val) env[k] = val;
+  }
   return env;
 }

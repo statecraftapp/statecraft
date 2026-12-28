@@ -228,7 +228,7 @@ function serverUrls(env) {
 function writeSecrets(file, secrets) {
   fs.mkdirSync(path.dirname(file), { recursive: true });
   fs.writeFileSync(file, JSON.stringify(secrets, null, 2), { mode: 0o600 });
-  fs.chmodSync(file, 0o600);
+  if (process.platform !== 'win32') fs.chmodSync(file, 0o600);
 }
 
 // ---------------------------------------------------------------------------
@@ -435,6 +435,7 @@ function startChild(name, command, args, { cwd, env, logsDir, restart, identity 
     const out = openLog(logsDir, name);
     const child = spawn(command, args, {
       cwd,
+      windowsHide: true,
       env: { ...baseEnv(), ...(identity.home ? { HOME: identity.home } : {}), ...env },
       ...(identity.uid !== undefined ? { uid: identity.uid, gid: identity.gid } : {}),
       stdio: [
@@ -504,12 +505,36 @@ async function shutdown(code) {
     .map(
       (c) =>
         new Promise((resolve) => {
-          const kill = setTimeout(() => c.kill('SIGKILL'), 10_000);
+          const kill = setTimeout(() => {
+            if (process.platform === 'win32' && c.pid) {
+              try {
+                execFileSync('taskkill', ['/PID', String(c.pid), '/T', '/F'], {
+                  stdio: 'ignore',
+                  windowsHide: true,
+                });
+              } catch {
+                c.kill('SIGKILL');
+              }
+            } else {
+              c.kill('SIGKILL');
+            }
+          }, 10_000);
           c.once('exit', () => {
             clearTimeout(kill);
             resolve();
           });
-          c.kill('SIGTERM');
+          if (process.platform === 'win32' && c.pid) {
+            try {
+              execFileSync('taskkill', ['/PID', String(c.pid), '/T', '/F'], {
+                stdio: 'ignore',
+                windowsHide: true,
+              });
+            } catch {
+              c.kill('SIGTERM');
+            }
+          } else {
+            c.kill('SIGTERM');
+          }
         }),
     );
   await Promise.all(exits);
@@ -522,6 +547,19 @@ function commandLine(pid) {
   try {
     if (process.platform === 'linux') {
       return fs.readFileSync(`/proc/${pid}/cmdline`, 'utf8').split('\0').join(' ').trim() || null;
+    }
+    if (process.platform === 'win32') {
+      const ps = execFileSync(
+        'powershell.exe',
+        [
+          '-NoProfile',
+          '-NonInteractive',
+          '-Command',
+          `(Get-CimInstance Win32_Process -Filter "ProcessId=${pid}").CommandLine`,
+        ],
+        { encoding: 'utf8', windowsHide: true },
+      ).trim();
+      return ps || null;
     }
     return execFileSync('ps', ['-ww', '-o', 'command=', '-p', String(pid)], { encoding: 'utf8' }).trim() || null;
   } catch {
@@ -599,8 +637,18 @@ async function main() {
 
   if (opts.exitWithParent) {
     const parent = process.ppid;
+    const parentExited = () => {
+      if (process.platform !== 'win32') return process.ppid !== parent;
+      if (!parent) return false;
+      try {
+        process.kill(parent, 0);
+        return false;
+      } catch (err) {
+        return err?.code === 'ESRCH';
+      }
+    };
     setInterval(() => {
-      if (process.ppid !== parent) {
+      if (parentExited()) {
         log('The app that started Statecraft has closed. Stopping.');
         shutdown(0);
       }
@@ -611,7 +659,7 @@ async function main() {
   const manifest = JSON.parse(fs.readFileSync(path.join(bundle, 'manifest.json'), 'utf8'));
   const p = layout(opts.dataDir);
   fs.mkdirSync(p.backendDir, { recursive: true });
-  fs.chmodSync(p.dataDir, 0o700);
+  if (process.platform !== 'win32') fs.chmodSync(p.dataDir, 0o700);
   for (const dir of workerDirs(p)) fs.mkdirSync(dir, { recursive: true });
   const build = opts.server && checkAccounts();
   if (opts.server) shareWorkerDirsWithWorker(p);
@@ -750,9 +798,10 @@ async function main() {
       log(`Running up to ${parallelRuns} agent runs at once, based on this server's memory. Set MAX_PARALLEL_RUNS to change it.`);
     }
     const exitWithParent = path.join(bundle, 'exit-with-parent.mjs');
+    const exitWithParentImport = pathToFileURL(exitWithParent).href;
     const relayScript = path.join(bundle, 'relay', 'relay.mjs');
     if (server) {
-      startChild('relay', process.execPath, ['--import', exitWithParent, relayScript], {
+      startChild('relay', process.execPath, ['--import', exitWithParentImport, relayScript], {
         cwd: path.join(bundle, 'relay'),
         env: {
           PORT: String(relayPort),
@@ -784,7 +833,7 @@ async function main() {
       ]) {
         if (process.env[k]?.trim()) buildLimitEnv[k] = process.env[k].trim();
       }
-      startChild('build', process.execPath, ['--import', exitWithParent, '--import', 'tsx', 'src/buildHost/main.ts'], {
+      startChild('build', process.execPath, ['--import', exitWithParentImport, '--import', 'tsx', 'src/buildHost/main.ts'], {
         cwd: workerDir,
         env: {
           STATECRAFT_BUILD_SOCKET: buildSocket,
@@ -797,11 +846,11 @@ async function main() {
         logsDir: p.logs,
         restart: true,
         // Root, because only root can start a build as another account.
-        match: `${exitWithParent} --import tsx src/buildHost/main.ts`,
+        match: `${exitWithParentImport} --import tsx src/buildHost/main.ts`,
       });
       watchBuildRunner(buildSocket);
     }
-    startChild('worker', process.execPath, ['--import', exitWithParent, '--import', 'tsx', 'src/boot.ts'], {
+    startChild('worker', process.execPath, ['--import', exitWithParentImport, '--import', 'tsx', 'src/boot.ts'], {
       cwd: workerDir,
       env: {
         BACKEND_URL: internalBackendUrl,

@@ -48,7 +48,8 @@ function step(msg) {
 }
 
 function run(cmd, cmdArgs, opts = {}) {
-  execFileSync(cmd, cmdArgs, { cwd: repo, stdio: 'inherit', ...opts });
+  const isWinShim = process.platform === 'win32' && (cmd === 'npm' || cmd === 'npx');
+  execFileSync(cmd, cmdArgs, { cwd: repo, stdio: 'inherit', ...(isWinShim ? { shell: true } : {}), ...opts });
 }
 
 function copyDir(from, to) {

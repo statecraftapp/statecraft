@@ -143,8 +143,8 @@ jobs:
           TAURI_CONFIG: '{"bundle":{"resources":[]}}'
         run: cargo test --manifest-path daemon/tray/src-tauri/Cargo.toml
 
-  core-cli-windows:
-    name: Core & CLI tests (Windows)
+  windows:
+    name: Workspace tests (Windows)
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -158,7 +158,7 @@ jobs:
         uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: daemon -> target
-          key: windows-core-cli-ci
+          key: windows-workspace-ci
 
       - name: Setup Node.js
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
@@ -176,5 +176,7 @@ jobs:
           npm --prefix services/journey-worker ci --no-audit --no-fund
           npm run build:embedded
 
-      - name: Test Windows daemon core and CLI crates
-        run: cargo test --manifest-path daemon/Cargo.toml -p statecraft-sync-core -p statecraft
+      - name: Test Windows daemon workspace (core, CLI, tray)
+        env:
+          TAURI_CONFIG: '{"bundle":{"resources":[]}}'
+        run: cargo test --manifest-path daemon/Cargo.toml --workspace

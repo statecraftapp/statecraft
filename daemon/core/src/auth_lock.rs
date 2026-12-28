@@ -86,7 +86,7 @@ mod tests {
         };
 
         let first = open();
-        first.lock().unwrap();
+        first.lock().expect("first lock");
 
         let (tx, rx) = mpsc::channel();
         let path2 = path.clone();
@@ -98,7 +98,7 @@ mod tests {
                 .truncate(false)
                 .open(&path2)
                 .unwrap();
-            file.lock().unwrap();
+            file.lock().expect("waiter lock");
             tx.send(()).unwrap();
             drop(file);
         });

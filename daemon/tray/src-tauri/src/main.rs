@@ -37,6 +37,27 @@ fn resolve_log_dir() -> Option<std::path::PathBuf> {
 fn main() {
     use tracing_subscriber::prelude::*;
 
+    // On Windows, `restart_tray` spawns the new instance with
+    // `--relaunch-after-pid <pid>` so we wait for the previous instance to
+    // release the `tauri-plugin-single-instance` mutex before initializing it.
+    #[cfg(windows)]
+    {
+        let mut args = std::env::args().skip(1);
+        while let Some(arg) = args.next() {
+            if arg == "--relaunch-after-pid" {
+                if let Some(pid) = args.next().and_then(|s| s.parse::<u32>().ok()) {
+                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+                    while statecraft_sync_core::daemon_status::pid_alive(pid)
+                        && std::time::Instant::now() < deadline
+                    {
+                        std::thread::sleep(std::time::Duration::from_millis(100));
+                    }
+                }
+                break;
+            }
+        }
+    }
+
     // The tray owns `auth.json`; the CLI owns `cli-auth.json`. `Store::Tray` is
     // already the default, so this line is a declaration rather than a switch.
     // Stating it keeps the pairing visible from both binaries' entry points
@@ -224,6 +245,12 @@ fn main() {
                     tracing::debug!("deep-link: register_all failed: {err}");
                 }
             }
+            // On Windows, NSIS registers the URL scheme on install; register
+            // dynamically in debug builds so `cargo tauri dev` receives links.
+            #[cfg(all(target_os = "windows", debug_assertions))]
+            if let Err(err) = app.deep_link().register_all() {
+                tracing::debug!("deep-link: register_all failed: {err}");
+            }
             // Cold-start case on Linux/Windows (macOS goes through the
             // RunEvent::Opened path above). Harmless to call on macOS too:
             // `get_current` will be None there if the app started without
@@ -249,7 +276,23 @@ fn main() {
             let mut tray_builder = TrayIconBuilder::with_id("main")
                 .icon(tray::default_tray_icon())
                 .menu(&menu)
-                .show_menu_on_left_click(true)
+                .show_menu_on_left_click(!cfg!(target_os = "windows"))
+                .on_tray_icon_event(|tray, event| {
+                    #[cfg(target_os = "windows")]
+                    {
+                        use tauri::tray::{MouseButton, MouseButtonState, TrayIconEvent};
+                        if let TrayIconEvent::Click {
+                            button: MouseButton::Left,
+                            button_state: MouseButtonState::Up,
+                            ..
+                        } = event
+                        {
+                            let _ = commands::show_main_window_inner(tray.app_handle().clone());
+                        }
+                    }
+                    #[cfg(not(target_os = "windows"))]
+                    let _ = (tray, event);
+                })
                 .on_menu_event(|app, event| match event.id().as_ref() {
                     "quit" => app.exit(0),
                     "show_main" => {

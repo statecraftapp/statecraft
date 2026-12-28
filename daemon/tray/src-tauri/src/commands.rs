@@ -1476,11 +1476,16 @@ fn resolve_cli_source(app: &AppHandle) -> Option<PathBuf> {
     if is_running_from_appimage() {
         return None;
     }
+    #[cfg(windows)]
+    const BIN_NAME: &str = "statecraft.exe";
+    #[cfg(not(windows))]
+    const BIN_NAME: &str = "statecraft";
     let resource_dir = app.path().resource_dir().ok()?;
-    let candidate = resource_dir.join("statecraft");
+    let candidate = resource_dir.join(BIN_NAME);
     candidate.is_file().then_some(candidate)
 }
 
+#[cfg(not(windows))]
 fn paths_match_canonical(a: &std::path::Path, b: &std::path::Path) -> bool {
     if a == b {
         return true;
@@ -1488,36 +1493,119 @@ fn paths_match_canonical(a: &std::path::Path, b: &std::path::Path) -> bool {
     matches!((a.canonicalize(), b.canonicalize()), (Ok(ca), Ok(cb)) if ca == cb)
 }
 
+#[cfg(windows)]
+fn normalize_win_path_entry(p: &str) -> String {
+    p.trim()
+        .trim_matches('"')
+        .trim_end_matches(['\\', '/'])
+        .to_ascii_lowercase()
+}
+
+#[cfg(windows)]
+fn read_windows_user_path() -> Result<String, String> {
+    use std::os::windows::process::CommandExt;
+    let out = std::process::Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "[Environment]::GetEnvironmentVariable('Path', 'User')",
+        ])
+        .creation_flags(statecraft_sync_core::process_registry::CREATE_NO_WINDOW)
+        .output()
+        .map_err(|e| format!("Couldn't read User PATH: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "Couldn't read User PATH: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+#[cfg(windows)]
+fn write_windows_user_path(new_path: &str) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    // Pass the new PATH via an environment variable so arbitrary directory
+    // characters cannot break PowerShell quoting.
+    let out = std::process::Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "[Environment]::SetEnvironmentVariable('Path', $env:STATECRAFT_NEW_USER_PATH, 'User')",
+        ])
+        .env("STATECRAFT_NEW_USER_PATH", new_path)
+        .creation_flags(statecraft_sync_core::process_registry::CREATE_NO_WINDOW)
+        .output()
+        .map_err(|e| format!("Couldn't update User PATH: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "Couldn't update User PATH: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    Ok(())
+}
+
 #[tauri::command]
 pub fn cli_install_status(app: AppHandle) -> Result<CliInstallStatus, String> {
     let source = resolve_cli_source(&app);
     let target = statecraft_sync_core::build_info::cli_install_path();
     let mut installed = false;
+    #[allow(unused_mut)]
     let mut other_target: Option<String> = None;
-    if let Ok(link) = std::fs::read_link(&target) {
-        let resolved_link = if link.is_relative() {
-            target.parent().map(|p| p.join(&link)).unwrap_or(link.clone())
-        } else {
-            link.clone()
-        };
-        match source.as_ref() {
-            Some(src) if paths_match_canonical(&resolved_link, src) => installed = true,
-            _ => other_target = Some(link.display().to_string()),
+
+    #[cfg(windows)]
+    {
+        if let Some(src) = source.as_ref() {
+            if let Some(dir) = src.parent() {
+                let want = normalize_win_path_entry(&dir.display().to_string());
+                if let Ok(user_path) = read_windows_user_path() {
+                    installed = user_path
+                        .split(';')
+                        .any(|entry| normalize_win_path_entry(entry) == want);
+                }
+            }
         }
+        return Ok(CliInstallStatus {
+            target_path: source
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| target.display().to_string()),
+            source_path: source.map(|p| p.display().to_string()),
+            installed,
+            other_target,
+        });
     }
-    Ok(CliInstallStatus {
-        target_path: target.display().to_string(),
-        source_path: source.map(|p| p.display().to_string()),
-        installed,
-        other_target,
-    })
+
+    #[cfg(not(windows))]
+    {
+        if let Ok(link) = std::fs::read_link(&target) {
+            let resolved_link = if link.is_relative() {
+                target.parent().map(|p| p.join(&link)).unwrap_or(link.clone())
+            } else {
+                link.clone()
+            };
+            match source.as_ref() {
+                Some(src) if paths_match_canonical(&resolved_link, src) => installed = true,
+                _ => other_target = Some(link.display().to_string()),
+            }
+        }
+        Ok(CliInstallStatus {
+            target_path: target.display().to_string(),
+            source_path: source.map(|p| p.display().to_string()),
+            installed,
+            other_target,
+        })
+    }
 }
 
-/// Install or update the CLI symlink at `build_info::cli_install_path()`.
-/// On macOS, uses `osascript` admin elevation for `/usr/local/bin`.
-/// On Linux, atomically creates a user-owned symlink in `$XDG_BIN_HOME` /
-/// `~/.local/bin` (requiring no root privileges) and refuses to overwrite
-/// regular files.
+/// Install or update the CLI on PATH.
+/// - macOS: symlink at `/usr/local/bin/statecraft` via `osascript` elevation.
+/// - Linux: user-owned symlink in `$XDG_BIN_HOME` / `~/.local/bin`.
+/// - Windows: adds the bundled `statecraft.exe` directory to User `PATH`
+///   (`HKCU\Environment\Path`), which broadcasts `WM_SETTINGCHANGE`.
 #[tauri::command]
 pub async fn install_cli(app: AppHandle) -> Result<CliInstallStatus, String> {
     if is_running_from_appimage() {
@@ -1531,6 +1619,7 @@ pub async fn install_cli(app: AppHandle) -> Result<CliInstallStatus, String> {
         "Bundled CLI not found — run `cargo tauri build` to produce a bundle that includes it."
             .to_string()
     })?;
+    #[cfg(not(windows))]
     let target = statecraft_sync_core::build_info::cli_install_path();
 
     #[cfg(target_os = "macos")]
@@ -1571,9 +1660,30 @@ pub async fn install_cli(app: AppHandle) -> Result<CliInstallStatus, String> {
         }
     }
 
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(all(unix, not(target_os = "macos")))]
     {
         install_cli_symlink_direct(&source, &target)?;
+    }
+
+    #[cfg(windows)]
+    {
+        let dir = source
+            .parent()
+            .ok_or_else(|| format!("Invalid bundled CLI path: {}", source.display()))?
+            .display()
+            .to_string();
+        let want = normalize_win_path_entry(&dir);
+        let existing = read_windows_user_path()?;
+        let mut entries: Vec<String> = existing
+            .split(';')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .collect();
+        if !entries.iter().any(|e| normalize_win_path_entry(e) == want) {
+            entries.push(dir);
+            write_windows_user_path(&entries.join(";"))?;
+        }
     }
 
     cli_install_status(app)
@@ -2692,7 +2802,21 @@ pub async fn restart_tray(
         app.exit(1);
         Ok(())
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "windows")]
+    {
+        state.stop_local_stack(std::time::Duration::from_secs(10)).await;
+        state.stop_team_sync().await;
+        if let Ok(exe) = std::env::current_exe() {
+            let pid = std::process::id().to_string();
+            let _ = std::process::Command::new(&exe)
+                .args(["--relaunch-after-pid", &pid])
+                .env_remove(statecraft_sync_core::macos_env::PATH_ENRICHED_ENV)
+                .spawn();
+        }
+        app.exit(0);
+        Ok(())
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     {
         let _ = state;
         app.restart();
@@ -2701,55 +2825,75 @@ pub async fn restart_tray(
 
 #[tauri::command]
 pub async fn uninstall_cli(app: AppHandle) -> Result<CliInstallStatus, String> {
-    let target = statecraft_sync_core::build_info::cli_install_path();
-    // Only remove our own symlink, never a regular file or another link.
-    let Ok(link) = std::fs::read_link(&target) else {
-        return cli_install_status(app);
-    };
-    let Some(source) = resolve_cli_source(&app) else {
-        return cli_install_status(app);
-    };
-    let resolved_link = if link.is_relative() {
-        target.parent().map(|p| p.join(&link)).unwrap_or(link.clone())
-    } else {
-        link.clone()
-    };
-    if !paths_match_canonical(&resolved_link, &source) {
-        return Err(format!(
-            "Refusing to remove — {} points somewhere else: {}",
-            target.display(),
-            link.display()
-        ));
-    }
-
-    #[cfg(target_os = "macos")]
+    #[cfg(windows)]
     {
-        let target_str = target.to_string_lossy();
-        let shell = format!("rm -f '{target_str}'");
-        let osa = format!(
-            "do shell script \"{}\" with administrator privileges",
-            shell.replace('\\', "\\\\").replace('"', "\\\"")
-        );
-        let output = tokio::process::Command::new("osascript")
-            .arg("-e")
-            .arg(&osa)
-            .output()
-            .await
-            .map_err(|e| format!("Couldn't run osascript: {e}"))?;
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            if stderr.contains("-128") {
-                return Err("Uninstall cancelled.".to_string());
+        if let Some(source) = resolve_cli_source(&app) {
+            if let Some(dir) = source.parent() {
+                let want = normalize_win_path_entry(&dir.display().to_string());
+                let existing = read_windows_user_path()?;
+                let filtered: Vec<&str> = existing
+                    .split(';')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && normalize_win_path_entry(s) != want)
+                    .collect();
+                write_windows_user_path(&filtered.join(";"))?;
             }
-            return Err(format!("Uninstall failed: {}", stderr.trim()));
         }
+        return cli_install_status(app);
     }
 
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(windows))]
     {
-        std::fs::remove_file(&target)
-            .map_err(|e| format!("Couldn't remove {}: {e}", target.display()))?;
-    }
+        let target = statecraft_sync_core::build_info::cli_install_path();
+        // Only remove our own symlink, never a regular file or another link.
+        let Ok(link) = std::fs::read_link(&target) else {
+            return cli_install_status(app);
+        };
+        let Some(source) = resolve_cli_source(&app) else {
+            return cli_install_status(app);
+        };
+        let resolved_link = if link.is_relative() {
+            target.parent().map(|p| p.join(&link)).unwrap_or(link.clone())
+        } else {
+            link.clone()
+        };
+        if !paths_match_canonical(&resolved_link, &source) {
+            return Err(format!(
+                "Refusing to remove — {} points somewhere else: {}",
+                target.display(),
+                link.display()
+            ));
+        }
 
-    cli_install_status(app)
+        #[cfg(target_os = "macos")]
+        {
+            let target_str = target.to_string_lossy();
+            let shell = format!("rm -f '{target_str}'");
+            let osa = format!(
+                "do shell script \"{}\" with administrator privileges",
+                shell.replace('\\', "\\\\").replace('"', "\\\"")
+            );
+            let output = tokio::process::Command::new("osascript")
+                .arg("-e")
+                .arg(&osa)
+                .output()
+                .await
+                .map_err(|e| format!("Couldn't run osascript: {e}"))?;
+            if !output.status.success() {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                if stderr.contains("-128") {
+                    return Err("Uninstall cancelled.".to_string());
+                }
+                return Err(format!("Uninstall failed: {}", stderr.trim()));
+            }
+        }
+
+        #[cfg(not(target_os = "macos"))]
+        {
+            std::fs::remove_file(&target)
+                .map_err(|e| format!("Couldn't remove {}: {e}", target.display()))?;
+        }
+
+        cli_install_status(app)
+    }
 }

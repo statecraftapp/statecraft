@@ -19,9 +19,12 @@ export function validateManifestSlug(slug: string): string | null {
   return null
 }
 
-// --- path helpers (macOS/Unix `/` separators) -------------------------------
+// --- path helpers (POSIX `/` and Windows `\` separators) --------------------
 export function manifestDirname(p: string): string {
-  return p.replace(/\/+$/, '').replace(/\/[^/]*$/, '') || '/'
+  const trimmed = p.replace(/[/\\]+$/, '')
+  const idx = Math.max(trimmed.lastIndexOf('/'), trimmed.lastIndexOf('\\'))
+  if (idx < 0) return '/'
+  return trimmed.slice(0, idx) || '/'
 }
 
 export interface SelectedManifest {
