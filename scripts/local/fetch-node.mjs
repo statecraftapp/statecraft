@@ -47,7 +47,17 @@ fs.writeFileSync(archive, bytes);
 const isZip = asset.file.endsWith('.zip');
 if (isZip) {
   if (process.platform === 'win32') {
-    execFileSync('tar', ['-xf', archive, '-C', tmp]);
+    const winTar = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'tar.exe');
+    if (fs.existsSync(winTar)) {
+      execFileSync(winTar, ['-xf', archive, '-C', tmp]);
+    } else {
+      execFileSync('powershell.exe', [
+        '-NoProfile',
+        '-NonInteractive',
+        '-Command',
+        'Expand-Archive -LiteralPath $env:SC_ZIP -DestinationPath $env:SC_DEST -Force',
+      ], { env: { ...process.env, SC_ZIP: archive, SC_DEST: tmp } });
+    }
   } else {
     execFileSync('unzip', ['-q', archive, '-d', tmp]);
   }
