@@ -141,15 +141,23 @@ async function run() {
       throw new Error(`Incomplete ready payload: ${JSON.stringify(ready)}`);
     }
 
-    const res = await fetch(ready.editorUrl);
+    // Chromium/WebView2 resolves `*.localhost` internally per RFC 6761, whereas
+    // Windows's OS DNS resolver (used by Node's fetch) does not. Connect via
+    // 127.0.0.1 while preserving the original Host header.
+    const editorParsed = new URL(ready.editorUrl);
+    const probeUrl = new URL(ready.editorUrl);
+    if (probeUrl.hostname.endsWith('.localhost')) {
+      probeUrl.hostname = '127.0.0.1';
+    }
+    const res = await fetch(probeUrl, { headers: { Host: editorParsed.host } });
     if (!res.ok) {
-      throw new Error(`GET ${ready.editorUrl} failed with HTTP ${res.status}`);
+      throw new Error(`GET ${probeUrl} (Host: ${editorParsed.host}) failed with HTTP ${res.status}`);
     }
     const html = await res.text();
     if (!html.toLowerCase().includes('<html') && !html.toLowerCase().includes('<!doctype html')) {
-      throw new Error(`GET ${ready.editorUrl} did not return HTML`);
+      throw new Error(`GET ${probeUrl} did not return HTML`);
     }
-    console.log(`  GET ${ready.editorUrl} -> HTTP ${res.status} (${html.length} bytes)`);
+    console.log(`  GET ${probeUrl} (Host: ${editorParsed.host}) -> HTTP ${res.status} (${html.length} bytes)`);
   } finally {
     if (stackChild && stackChild.pid) {
       killTree(stackChild.pid);
