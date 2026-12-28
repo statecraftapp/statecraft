@@ -295,7 +295,7 @@ fn main() {
             {
                 tray_builder = tray_builder.icon_as_template(true);
             }
-            let tray_available = match tray_builder.build(app) {
+            let tray_created = match tray_builder.build(app) {
                 Ok(_) => true,
                 Err(err) => {
                     tracing::warn!(
@@ -307,11 +307,14 @@ fn main() {
 
             // Intercept close to hide instead of quitting when a system tray is
             // present so sync keeps running. If no tray exists (e.g. a trayless
-            // Linux WM), let close quit normally so the app isn't stranded.
+            // Linux WM or GNOME without AppIndicator), let close quit normally
+            // so the app isn't stranded.
             if let Some(window) = app.get_webview_window("main") {
                 let app_handle = app.handle().clone();
                 window.on_window_event(move |event| match event {
-                    WindowEvent::CloseRequested { api, .. } if tray_available => {
+                    WindowEvent::CloseRequested { api, .. }
+                        if tray_created && has_system_tray_host() =>
+                    {
                         api.prevent_close();
                         if let Some(w) = app_handle.get_webview_window("main") {
                             let _ = w.hide();
@@ -492,4 +495,41 @@ fn handle_deep_link_url(app: &tauri::AppHandle, url: &url::Url) {
 struct OauthTicketRelay {
     ticket: String,
     state: String,
+}
+
+/// Returns true when the desktop environment can actually display the tray icon.
+///
+/// On Linux, `libayatana-appindicator3` returns `Ok` from `TrayIconBuilder::build`
+/// even when no StatusNotifierWatcher host is running (e.g. GNOME without the
+/// AppIndicator extension, minimal WMs, or headless Xvfb). Checking the session
+/// D-Bus for an active `StatusNotifierWatcher` prevents hiding the last window
+/// with no way to bring it back.
+fn has_system_tray_host() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        let Ok(conn) = zbus::blocking::Connection::session() else {
+            return false;
+        };
+        let Ok(dbus) = zbus::blocking::fdo::DBusProxy::new(&conn) else {
+            return false;
+        };
+        for name in [
+            "org.kde.StatusNotifierWatcher",
+            "org.freedesktop.StatusNotifierWatcher",
+        ] {
+            if let Ok(bus_name) = name.try_into() {
+                if dbus.name_has_owner(bus_name).unwrap_or(false) {
+                    return true;
+                }
+            }
+        }
+        tracing::info!(
+            "no StatusNotifierWatcher registered on session D-Bus; closing the main window will quit"
+        );
+        false
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        true
+    }
 }

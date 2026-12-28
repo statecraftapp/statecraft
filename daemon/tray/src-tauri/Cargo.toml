@@ -40,6 +40,9 @@ tracing-appender.workspace = true
 # floats to the broken 0.3.48 and the tray build fails.
 time.workspace = true
 
+[target.'cfg(target_os = "linux")'.dependencies]
+zbus = { version = "5", default-features = false, features = ["blocking-api", "tokio"] }
+
 [features]
 # this feature is used for production builds or when `devPath` points to the
 # filesystem. DO NOT REMOVE!!
