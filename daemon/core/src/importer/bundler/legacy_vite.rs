@@ -450,9 +450,23 @@ pub(super) async fn run_vite_build(
 
     // Invoke the scratch-local vite binary directly with `cwd = repo_root` so
     // upward `node_modules` resolution finds repo deps while using scratch Vite.
-    let vite_bin = scratch.join("node_modules/.bin/vite");
-    let vite_bin_str = vite_bin.to_string_lossy();
-    let mut cmd = crate::node_manager::build_command(&vite_bin_str, install_cwd);
+    // On Windows, `node_modules/.bin/vite` is a POSIX `#!/bin/sh` script, so run
+    // `node` directly on `vite/bin/vite.js` to avoid `ERROR_BAD_EXE_FORMAT` and
+    // `.cmd` quoting hazards.
+    #[cfg(windows)]
+    let (vite_bin, mut cmd) = {
+        let vite_js = scratch.join("node_modules/vite/bin/vite.js");
+        let mut c = crate::node_manager::build_command("node", install_cwd);
+        c.arg(&vite_js);
+        (vite_js, c)
+    };
+    #[cfg(not(windows))]
+    let (vite_bin, mut cmd) = {
+        let vite_bin = scratch.join("node_modules/.bin/vite");
+        let vite_bin_str = vite_bin.to_string_lossy();
+        let c = crate::node_manager::build_command(&vite_bin_str, install_cwd);
+        (vite_bin, c)
+    };
     cmd.args(["build", "-c"])
         .arg(&config_path)
         .current_dir(repo_root);

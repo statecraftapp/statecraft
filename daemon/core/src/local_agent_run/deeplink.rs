@@ -1,6 +1,7 @@
 //! External GUI coding-agent launching via OS URI deeplinks (Cursor, Claude Desktop).
 
 use std::path::Path;
+#[cfg(not(target_os = "windows"))]
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 
@@ -62,13 +63,29 @@ fn open_os_target(target: &str, app_name: Option<&str>) -> Result<()> {
     #[cfg(target_os = "windows")]
     {
         let _ = app_name;
-        std::process::Command::new("cmd")
-            .args(["/C", "start", "", target])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .context("invoking Windows `start`")?;
+        use std::ffi::OsStr;
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::UI::Shell::ShellExecuteW;
+        use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+        let verb: Vec<u16> = OsStr::new("open").encode_wide().chain(Some(0)).collect();
+        let file: Vec<u16> = OsStr::new(target).encode_wide().chain(Some(0)).collect();
+        // ShellExecuteW bypasses cmd.exe entirely, avoiding metacharacter
+        // injection (&, |, %VAR%, ^) in URI query strings.
+        // Return value > 32 indicates success per Win32 documentation.
+        let rc = unsafe {
+            ShellExecuteW(
+                std::ptr::null_mut(),
+                verb.as_ptr(),
+                file.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                SW_SHOWNORMAL,
+            )
+        };
+        if (rc as isize) <= 32 {
+            anyhow::bail!("ShellExecuteW failed with code {}", rc as isize);
+        }
         return Ok(());
     }
     #[allow(unreachable_code)]

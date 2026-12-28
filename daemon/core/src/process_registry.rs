@@ -21,11 +21,102 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+#[cfg(unix)]
 use nix::sys::signal::{killpg, Signal};
+#[cfg(unix)]
 use nix::unistd::Pid;
+#[cfg(unix)]
 use tracing::{debug, warn};
+#[cfg(not(unix))]
+use tracing::debug;
 
 use crate::locks::lock_recover;
+
+/// Windows creation flag `CREATE_NO_WINDOW` (0x08000000): prevents spawning a
+/// flashing console window when the GUI tray or background daemon launches
+/// child commands (`node.exe`, `statecraft.exe`, `npm.cmd`, `taskkill.exe`).
+#[cfg(windows)]
+pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// Suppress console windows for background child processes on Windows.
+/// No-op on Unix.
+pub fn configure_no_window(cmd: &mut tokio::process::Command) {
+    #[cfg(windows)]
+    {
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = cmd;
+    }
+}
+
+/// Terminate `pid` and its entire descendant process tree on Windows using
+/// `taskkill /PID <pid> /T /F` (with `CREATE_NO_WINDOW`). Best-effort.
+#[cfg(windows)]
+pub fn terminate_process_tree(pid: u32) {
+    use std::os::windows::process::CommandExt;
+    use std::process::{Command, Stdio};
+    let _ = Command::new("taskkill")
+        .args(["/PID", &pid.to_string(), "/T", "/F"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
+/// Block until the current process's parent process exits on Windows.
+/// Returns `true` if a parent process was found and waited on, `false` if the
+/// parent PID could not be resolved (in which case callers should fall back).
+#[cfg(windows)]
+pub fn wait_for_parent_exit_blocking() -> bool {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+        TH32CS_SNAPPROCESS,
+    };
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, WaitForSingleObject, INFINITE, PROCESS_SYNCHRONIZE,
+    };
+
+    let my_pid = std::process::id();
+    let parent_pid = unsafe {
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snap == INVALID_HANDLE_VALUE || snap.is_null() {
+            return false;
+        }
+        let mut entry: PROCESSENTRY32W = std::mem::zeroed();
+        entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+        let mut found = None;
+        if Process32FirstW(snap, &mut entry) != 0 {
+            loop {
+                if entry.th32ProcessID == my_pid {
+                    found = Some(entry.th32ParentProcessID);
+                    break;
+                }
+                if Process32NextW(snap, &mut entry) == 0 {
+                    break;
+                }
+            }
+        }
+        CloseHandle(snap);
+        found
+    };
+    let Some(ppid) = parent_pid.filter(|&p| p != 0) else {
+        return false;
+    };
+    unsafe {
+        let handle = OpenProcess(PROCESS_SYNCHRONIZE, 0, ppid);
+        if handle.is_null() {
+            // Parent already exited (or inaccessible). Treat as exited.
+            return true;
+        }
+        let _ = WaitForSingleObject(handle, INFINITE);
+        CloseHandle(handle);
+    }
+    true
+}
 
 #[derive(Default)]
 pub struct BuildProcessRegistry {
@@ -35,7 +126,10 @@ pub struct BuildProcessRegistry {
 
 #[derive(Default)]
 struct RegistryInner {
+    #[cfg(unix)]
     groups: HashMap<u64, Pid>,
+    #[cfg(not(unix))]
+    cancels: HashMap<u64, tokio::sync::oneshot::Sender<()>>,
     next_id: u64,
 }
 
@@ -56,6 +150,7 @@ impl BuildProcessRegistry {
     /// the child's PID) until the returned guard is dropped. The guard
     /// removes the entry on normal completion, typically when the calling
     /// task's frame unwinds after `wait_with_output` returns.
+    #[cfg(unix)]
     pub fn register(self: &Arc<Self>, pid: Pid) -> RegistrationGuard {
         let mut inner = lock_recover(&self.inner);
         let id = inner.next_id;
@@ -67,49 +162,89 @@ impl BuildProcessRegistry {
         }
     }
 
-    /// SIGTERM every registered group, sleep `grace`, then SIGKILL anything
-    /// still listed. Called by the tray's `RunEvent::ExitRequested` handler.
+    #[cfg(not(unix))]
+    fn register_cancel(
+        self: &Arc<Self>,
+    ) -> (RegistrationGuard, tokio::sync::oneshot::Receiver<()>) {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let mut inner = lock_recover(&self.inner);
+        let id = inner.next_id;
+        inner.next_id = inner.next_id.wrapping_add(1);
+        inner.cancels.insert(id, tx);
+        (
+            RegistrationGuard {
+                id,
+                registry: Arc::clone(self),
+            },
+            rx,
+        )
+    }
+
+    /// Stop every registered build group. On Unix, sends SIGTERM, sleeps
+    /// `grace`, then SIGKILLs survivors. On Windows, cancels each Job Object
+    /// child so its entire process tree terminates.
     pub async fn shutdown_all(&self, grace: Duration) {
         self.shutdown_in_progress.store(true, Ordering::SeqCst);
 
-        let term_targets: Vec<Pid> = {
-            let inner = lock_recover(&self.inner);
-            inner.groups.values().copied().collect()
-        };
-        if term_targets.is_empty() {
-            return;
-        }
-        debug!(
-            "process_registry: SIGTERM to {} build group(s)",
-            term_targets.len()
-        );
-        for pg in &term_targets {
-            if let Err(err) = killpg(*pg, Signal::SIGTERM) {
-                // ESRCH is benign: the group already exited.
-                if err != nix::errno::Errno::ESRCH {
-                    warn!("process_registry: killpg({}, SIGTERM) failed: {err}", pg);
+        #[cfg(unix)]
+        {
+            let term_targets: Vec<Pid> = {
+                let inner = lock_recover(&self.inner);
+                inner.groups.values().copied().collect()
+            };
+            if term_targets.is_empty() {
+                return;
+            }
+            debug!(
+                "process_registry: SIGTERM to {} build group(s)",
+                term_targets.len()
+            );
+            for pg in &term_targets {
+                if let Err(err) = killpg(*pg, Signal::SIGTERM) {
+                    // ESRCH is benign: the group already exited.
+                    if err != nix::errno::Errno::ESRCH {
+                        warn!("process_registry: killpg({}, SIGTERM) failed: {err}", pg);
+                    }
+                }
+            }
+
+            tokio::time::sleep(grace).await;
+
+            let kill_targets: Vec<Pid> = {
+                let inner = lock_recover(&self.inner);
+                inner.groups.values().copied().collect()
+            };
+            if kill_targets.is_empty() {
+                return;
+            }
+            debug!(
+                "process_registry: SIGKILL to {} remaining build group(s) after {}s grace",
+                kill_targets.len(),
+                grace.as_secs()
+            );
+            for pg in &kill_targets {
+                if let Err(err) = killpg(*pg, Signal::SIGKILL) {
+                    if err != nix::errno::Errno::ESRCH {
+                        warn!("process_registry: killpg({}, SIGKILL) failed: {err}", pg);
+                    }
                 }
             }
         }
 
-        tokio::time::sleep(grace).await;
-
-        let kill_targets: Vec<Pid> = {
-            let inner = lock_recover(&self.inner);
-            inner.groups.values().copied().collect()
-        };
-        if kill_targets.is_empty() {
-            return;
-        }
-        debug!(
-            "process_registry: SIGKILL to {} remaining build group(s) after {}s grace",
-            kill_targets.len(),
-            grace.as_secs()
-        );
-        for pg in &kill_targets {
-            if let Err(err) = killpg(*pg, Signal::SIGKILL) {
-                if err != nix::errno::Errno::ESRCH {
-                    warn!("process_registry: killpg({}, SIGKILL) failed: {err}", pg);
+        #[cfg(not(unix))]
+        {
+            let _ = grace;
+            let cancels: Vec<tokio::sync::oneshot::Sender<()>> = {
+                let mut inner = lock_recover(&self.inner);
+                inner.cancels.drain().map(|(_, tx)| tx).collect()
+            };
+            if !cancels.is_empty() {
+                debug!(
+                    "process_registry: terminating {} build job(s)",
+                    cancels.len()
+                );
+                for tx in cancels {
+                    let _ = tx.send(());
                 }
             }
         }
@@ -124,14 +259,19 @@ pub struct RegistrationGuard {
 impl Drop for RegistrationGuard {
     fn drop(&mut self) {
         let mut inner = lock_recover(&self.registry.inner);
+        #[cfg(unix)]
         inner.groups.remove(&self.id);
+        #[cfg(not(unix))]
+        inner.cancels.remove(&self.id);
     }
 }
 
 /// How often [`stop_process_group`] checks whether the group has exited.
+#[cfg(unix)]
 const STOP_POLL: Duration = Duration::from_millis(100);
 
 /// Whether any process in the group led by `pid` is still running.
+#[cfg(unix)]
 fn group_alive(pid: Pid) -> bool {
     match killpg(pid, None) {
         Ok(()) => true,
@@ -151,21 +291,37 @@ pub async fn stop_process_group(child: &mut tokio::process::Child, grace: Durati
         // The child has already been reaped.
         return;
     };
-    let pid = Pid::from_raw(raw as i32);
-    let _ = killpg(pid, Signal::SIGTERM);
-    let deadline = tokio::time::Instant::now() + grace;
-    loop {
-        let exited = matches!(child.try_wait(), Ok(Some(_)) | Err(_));
-        if exited && !group_alive(pid) {
-            return;
+    #[cfg(unix)]
+    {
+        let pid = Pid::from_raw(raw as i32);
+        let _ = killpg(pid, Signal::SIGTERM);
+        let deadline = tokio::time::Instant::now() + grace;
+        loop {
+            let exited = matches!(child.try_wait(), Ok(Some(_)) | Err(_));
+            if exited && !group_alive(pid) {
+                return;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                break;
+            }
+            tokio::time::sleep(STOP_POLL).await;
         }
-        if tokio::time::Instant::now() >= deadline {
-            break;
-        }
-        tokio::time::sleep(STOP_POLL).await;
+        let _ = killpg(pid, Signal::SIGKILL);
+        let _ = child.wait().await;
     }
-    let _ = killpg(pid, Signal::SIGKILL);
-    let _ = child.wait().await;
+    #[cfg(windows)]
+    {
+        let _ = grace;
+        let _ = tokio::task::spawn_blocking(move || terminate_process_tree(raw)).await;
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (raw, grace);
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+    }
 }
 
 /// Spawn `cmd` in its own process group, register the group leader, await
@@ -189,12 +345,9 @@ pub async fn output_grouped(
 /// blocked forever on the dead child's pipe. With a timeout we surface a
 /// "vite build timed out" `_status.md` failure instead of going silent.
 ///
-/// On timeout we send SIGTERM to the whole process group (`killpg`) so
-/// vite + its sass-embedded grandchildren die together, wait briefly
-/// for the SIGTERM to take effect, then return a `TimedOut` io error so
-/// callers can classify it. Caller is responsible for the timeout
-/// duration; we don't have a sensible default that fits both `npm
-/// install` (potentially long) and `vite build` (should be fast).
+/// On timeout we terminate the whole process group (Unix `killpg` / Windows Job
+/// Object) so vite + its sass-embedded grandchildren die together, and return a
+/// `TimedOut` io error so callers can classify it.
 pub async fn output_grouped_with_timeout(
     mut cmd: tokio::process::Command,
     registry: Option<&Arc<BuildProcessRegistry>>,
@@ -209,38 +362,106 @@ pub async fn output_grouped_with_timeout(
     // `bundler.rs` see empty stdout/stderr on a failed install and log
     // nothing.
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    configure_no_window(&mut cmd);
 
-    let child = cmd.group_spawn()?;
-    let pid_raw = child
-        .id()
-        .expect("group_spawn returned a child without a PID") as i32;
-    let pid = Pid::from_raw(pid_raw);
-    let _guard = registry.map(|reg| reg.register(pid));
+    #[cfg(unix)]
+    {
+        let child = cmd.group_spawn()?;
+        let pid_raw = child
+            .id()
+            .expect("group_spawn returned a child without a PID") as i32;
+        let pid = Pid::from_raw(pid_raw);
+        let _guard = registry.map(|reg| reg.register(pid));
 
-    let wait_fut = child.wait_with_output();
-    match timeout {
-        None => wait_fut.await,
-        Some(d) => match tokio::time::timeout(d, wait_fut).await {
-            Ok(result) => result,
-            Err(_) => {
-                // Wall-clock budget exhausted. SIGTERM the whole
-                // group; grandchildren die with the leader. We do not
-                // wait for the actual reap here: the future has been
-                // dropped, the child is owned by the kernel now, and
-                // shutdown_all-style cleanup would race. Surface a
-                // timed-out io error so the bundler's classifier can
-                // render a targeted hint.
-                let _ = killpg(pid, Signal::SIGTERM);
-                Err(std::io::Error::new(
-                    std::io::ErrorKind::TimedOut,
-                    format!("process group {pid} did not exit within {d:?}"),
-                ))
+        let wait_fut = child.wait_with_output();
+        match timeout {
+            None => wait_fut.await,
+            Some(d) => match tokio::time::timeout(d, wait_fut).await {
+                Ok(result) => result,
+                Err(_) => {
+                    // Wall-clock budget exhausted. SIGTERM the whole
+                    // group; grandchildren die with the leader.
+                    let _ = killpg(pid, Signal::SIGTERM);
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        format!("process group {pid} did not exit within {d:?}"),
+                    ))
+                }
+            },
+        }
+    }
+
+    #[cfg(not(unix))]
+    {
+        // On Windows, `group_spawn` assigns the child to a Job Object with
+        // `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, so dropping or killing `child`
+        // terminates the entire process subtree.
+        let child = cmd.group_spawn()?;
+        let pid_raw = child.id().unwrap_or(0);
+        let reg = registry.map(|r| r.register_cancel());
+        let (_guard, cancel_rx) = match reg {
+            Some((g, rx)) => (Some(g), Some(rx)),
+            None => (None, None),
+        };
+
+        let wait_fut = child.wait_with_output();
+        let cancel_fut = async move {
+            match cancel_rx {
+                Some(rx) => {
+                    let _ = rx.await;
+                }
+                None => std::future::pending::<()>().await,
             }
-        },
+        };
+
+        match timeout {
+            None => {
+                tokio::select! {
+                    res = wait_fut => res,
+                    _ = cancel_fut => {
+                        #[cfg(windows)]
+                        if pid_raw != 0 {
+                            let _ = tokio::task::spawn_blocking(move || terminate_process_tree(pid_raw)).await;
+                        }
+                        Err(std::io::Error::new(
+                            std::io::ErrorKind::Interrupted,
+                            format!("process group {pid_raw} stopped during shutdown"),
+                        ))
+                    }
+                }
+            }
+            Some(d) => {
+                tokio::select! {
+                    res = tokio::time::timeout(d, wait_fut) => match res {
+                        Ok(result) => result,
+                        Err(_) => {
+                            #[cfg(windows)]
+                            if pid_raw != 0 {
+                                let _ = tokio::task::spawn_blocking(move || terminate_process_tree(pid_raw)).await;
+                            }
+                            Err(std::io::Error::new(
+                                std::io::ErrorKind::TimedOut,
+                                format!("process group {pid_raw} did not exit within {d:?}"),
+                            ))
+                        }
+                    },
+                    _ = cancel_fut => {
+                        #[cfg(windows)]
+                        if pid_raw != 0 {
+                            let _ = tokio::task::spawn_blocking(move || terminate_process_tree(pid_raw)).await;
+                        }
+                        Err(std::io::Error::new(
+                            std::io::ErrorKind::Interrupted,
+                            format!("process group {pid_raw} stopped during shutdown"),
+                        ))
+                    }
+                }
+            }
+        }
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 

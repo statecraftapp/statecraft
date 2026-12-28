@@ -142,3 +142,39 @@ jobs:
         env:
           TAURI_CONFIG: '{"bundle":{"resources":[]}}'
         run: cargo test --manifest-path daemon/tray/src-tauri/Cargo.toml
+
+  core-cli-windows:
+    name: Core & CLI tests (Windows)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # v1
+        with:
+          toolchain: '1.94.1'
+
+      - name: Cache Rust build
+        uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: daemon -> target
+          key: windows-core-cli-ci
+
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            services/journey-worker/package-lock.json
+
+      - name: Install npm dependencies and build embedded bundles
+        shell: bash
+        run: |
+          npm ci --no-audit --no-fund
+          npm --prefix services/journey-worker ci --no-audit --no-fund
+          npm run build:embedded
+
+      - name: Test Windows daemon core and CLI crates
+        run: cargo test --manifest-path daemon/Cargo.toml -p statecraft-sync-core -p statecraft

@@ -14,12 +14,14 @@
 //! The file also records who holds it (pid and folder), so the loser can say
 //! "sync is running in pid N" rather than only "busy".
 
-use std::fs::{File, OpenOptions};
+use std::fs::{File, OpenOptions, TryLockError};
+#[cfg(unix)]
 use std::io::{Read, Seek, SeekFrom, Write};
+#[cfg(not(unix))]
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
-use nix::fcntl::{Flock, FlockArg};
 use serde::{Deserialize, Serialize};
 
 const FILE_NAME: &str = "sync.lock";
@@ -56,8 +58,18 @@ impl std::error::Error for Held {}
 /// An exclusive claim on folder sync for this machine. Released on drop.
 #[derive(Debug)]
 pub struct SyncLock {
-    file: Flock<File>,
+    #[allow(dead_code)]
+    file: File,
+    #[cfg(not(unix))]
+    path: PathBuf,
     recorded: Option<Option<PathBuf>>,
+}
+
+#[cfg(not(unix))]
+fn holder_path_for(lock_path: &Path) -> PathBuf {
+    let mut os = lock_path.as_os_str().to_os_string();
+    os.push(".holder");
+    PathBuf::from(os)
 }
 
 pub fn lock_path() -> Result<PathBuf> {
@@ -97,24 +109,29 @@ pub fn try_acquire_at(path: &Path, folder: Option<&Path>) -> Result<SyncLock> {
         .truncate(false)
         .open(path)
         .with_context(|| format!("opening {}", path.display()))?;
-    match Flock::lock(file, FlockArg::LockExclusiveNonblock) {
-        Ok(file) => {
-            let mut lock = SyncLock { file, recorded: None };
+    match file.try_lock() {
+        Ok(()) => {
+            let mut lock = SyncLock {
+                file,
+                #[cfg(not(unix))]
+                path: path.to_path_buf(),
+                recorded: None,
+            };
             lock.record(folder);
             Ok(lock)
         }
-        Err((_file, nix::errno::Errno::EWOULDBLOCK)) => Err(anyhow::Error::new(Held {
+        Err(TryLockError::WouldBlock) => Err(anyhow::Error::new(Held {
             holder: read_holder_at(path),
         })),
-        Err((_file, errno)) => {
-            Err(anyhow::anyhow!("locking {}: {errno}", path.display()))
+        Err(TryLockError::Error(err)) => {
+            Err(anyhow::anyhow!("locking {}: {err}", path.display()))
         }
     }
 }
 
 impl SyncLock {
     /// Rewrite the holder record, e.g. after the sync folder changed.
-    /// Best-effort: the record is for messages, the lock is the `flock`.
+    /// Best-effort: the record is for messages, the lock is the file lock.
     pub fn record(&mut self, folder: Option<&Path>) {
         let wanted = folder.map(Path::to_path_buf);
         if self.recorded.as_ref() == Some(&wanted) {
@@ -128,11 +145,20 @@ impl SyncLock {
         let Ok(body) = serde_json::to_string(&holder) else {
             return;
         };
-        let f: &mut File = &mut self.file;
-        let _ = f.set_len(0);
-        let _ = f.seek(SeekFrom::Start(0));
-        let _ = f.write_all(body.as_bytes());
-        let _ = f.flush();
+        #[cfg(unix)]
+        {
+            let f: &mut File = &mut self.file;
+            let _ = f.set_len(0);
+            let _ = f.seek(SeekFrom::Start(0));
+            let _ = f.write_all(body.as_bytes());
+            let _ = f.flush();
+        }
+        #[cfg(not(unix))]
+        {
+            // Windows mandatory file locks prevent other processes from reading
+            // the locked file, so store holder metadata in a companion file.
+            let _ = std::fs::write(holder_path_for(&self.path), body.as_bytes());
+        }
     }
 }
 
@@ -144,15 +170,19 @@ pub fn current_holder() -> Option<Holder> {
         return None;
     }
     let file = OpenOptions::new().read(true).write(true).open(&path).ok()?;
-    match Flock::lock(file, FlockArg::LockExclusiveNonblock) {
-        Ok(_free) => None,
+    match file.try_lock() {
+        Ok(()) => None,
         Err(_) => read_holder_at(&path),
     }
 }
 
 fn read_holder_at(path: &Path) -> Option<Holder> {
     let mut raw = String::new();
-    File::open(path).ok()?.read_to_string(&mut raw).ok()?;
+    #[cfg(unix)]
+    let read_path = path;
+    #[cfg(not(unix))]
+    let read_path = &holder_path_for(path);
+    File::open(read_path).ok()?.read_to_string(&mut raw).ok()?;
     serde_json::from_str(raw.trim()).ok()
 }
 

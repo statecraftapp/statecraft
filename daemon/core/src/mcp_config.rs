@@ -77,7 +77,15 @@ impl ClientKind {
                         .join("Claude")
                         .join("claude_desktop_config.json")
                 }
-                #[cfg(not(target_os = "macos"))]
+                #[cfg(target_os = "windows")]
+                {
+                    std::env::var_os("APPDATA")
+                        .map(PathBuf::from)
+                        .unwrap_or_else(|| home.join("AppData").join("Roaming"))
+                        .join("Claude")
+                        .join("claude_desktop_config.json")
+                }
+                #[cfg(not(any(target_os = "macos", target_os = "windows")))]
                 {
                     home.join(".config")
                         .join("Claude")
@@ -186,21 +194,42 @@ pub fn find_agent_cli_binary(client_id: &str, home_override: Option<&Path>) -> O
                 return Some(explicit);
             }
             if let Some(h) = home.as_ref() {
-                for user_local in [h.join(".local/bin/claude"), h.join(".claude/local/claude")] {
+                #[cfg(windows)]
+                let user_locals = [
+                    h.join(".local/bin/claude.exe"),
+                    h.join(".claude/local/claude.exe"),
+                    h.join("AppData/Roaming/npm/claude.cmd"),
+                ];
+                #[cfg(not(windows))]
+                let user_locals = [h.join(".local/bin/claude"), h.join(".claude/local/claude")];
+                for user_local in user_locals {
                     if user_local.is_file() {
                         return Some(user_local);
                     }
                 }
             }
+            #[cfg(windows)]
+            if let Some(found) = find_on_path("claude.exe").or_else(|| find_on_path("claude.cmd")) {
+                return Some(found);
+            }
             if let Some(found) = find_on_path("claude") {
                 return Some(found);
             }
-            [
-                PathBuf::from("/opt/homebrew/bin/claude"),
-                PathBuf::from("/usr/local/bin/claude"),
-            ]
-            .into_iter()
-            .find(|p| p.is_file())
+            #[cfg(not(windows))]
+            {
+                [
+                    PathBuf::from("/opt/homebrew/bin/claude"),
+                    PathBuf::from("/usr/local/bin/claude"),
+                ]
+                .into_iter()
+                .find(|p| p.is_file())
+            }
+            #[cfg(windows)]
+            {
+                std::env::var_os("APPDATA")
+                    .map(|a| PathBuf::from(a).join("npm").join("claude.cmd"))
+                    .filter(|p| p.is_file())
+            }
         }
         "codex" => {
             if let Some(explicit) = std::env::var_os("STATECRAFT_CODEX_BIN")
@@ -209,16 +238,35 @@ pub fn find_agent_cli_binary(client_id: &str, home_override: Option<&Path>) -> O
             {
                 return Some(explicit);
             }
+            #[cfg(windows)]
+            if let Some(found) = find_on_path("codex.exe").or_else(|| find_on_path("codex.cmd")) {
+                return Some(found);
+            }
             if let Some(found) = find_on_path("codex") {
                 return Some(found);
             }
             let mut candidates = Vec::new();
             if let Some(h) = home.as_ref() {
-                candidates.push(h.join(".local/bin/codex"));
-                candidates.push(h.join(".npm-global/bin/codex"));
+                #[cfg(windows)]
+                {
+                    candidates.push(h.join(".local/bin/codex.exe"));
+                    candidates.push(h.join("AppData/Roaming/npm/codex.cmd"));
+                }
+                #[cfg(not(windows))]
+                {
+                    candidates.push(h.join(".local/bin/codex"));
+                    candidates.push(h.join(".npm-global/bin/codex"));
+                }
             }
-            candidates.push(PathBuf::from("/opt/homebrew/bin/codex"));
-            candidates.push(PathBuf::from("/usr/local/bin/codex"));
+            #[cfg(windows)]
+            if let Some(appdata) = std::env::var_os("APPDATA") {
+                candidates.push(PathBuf::from(appdata).join("npm").join("codex.cmd"));
+            }
+            #[cfg(not(windows))]
+            {
+                candidates.push(PathBuf::from("/opt/homebrew/bin/codex"));
+                candidates.push(PathBuf::from("/usr/local/bin/codex"));
+            }
             candidates.into_iter().find(|p| p.is_file())
         }
         _ => None,

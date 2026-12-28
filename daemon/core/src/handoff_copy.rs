@@ -833,7 +833,12 @@ pub fn stop_process_group(pgid: u32) {
     let _ = killpg(Pid::from_raw(pgid as i32), Signal::SIGKILL);
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+pub fn stop_process_group(pgid: u32) {
+    crate::process_registry::terminate_process_tree(pgid);
+}
+
+#[cfg(not(any(unix, windows)))]
 pub fn stop_process_group(_pgid: u32) {}
 
 /// The output kept for a failed check. When the output shows a refused

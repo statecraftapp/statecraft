@@ -43,6 +43,7 @@ const DEFAULT_GREP_GLOB: &str = "**/*.{ts,tsx,js,jsx,vue,mjs,cjs,html,json}";
 /// Returns true for paths too broad to serve as a project root (filesystem root,
 /// `$HOME`, or shallow/system paths). Expects a canonical path.
 pub fn is_dangerous_import_root(path: &Path) -> bool {
+    let path = dunce::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let depth = path
         .components()
         .filter(|c| matches!(c, std::path::Component::Normal(_)))
@@ -50,10 +51,46 @@ pub fn is_dangerous_import_root(path: &Path) -> bool {
     if depth < 2 {
         return true;
     }
+    #[cfg(windows)]
+    let norm = |p: &Path| {
+        dunce::canonicalize(p)
+            .unwrap_or_else(|_| p.to_path_buf())
+            .to_string_lossy()
+            .to_ascii_lowercase()
+    };
     if let Some(home) = directories::BaseDirs::new().map(|b| b.home_dir().to_path_buf()) {
-        let home = std::fs::canonicalize(&home).unwrap_or(home);
-        if path == home {
+        #[cfg(windows)]
+        if norm(&path) == norm(&home) {
             return true;
+        }
+        #[cfg(not(windows))]
+        {
+            let home = dunce::canonicalize(&home).unwrap_or(home);
+            if path == home {
+                return true;
+            }
+        }
+    }
+    #[cfg(windows)]
+    {
+        let p_norm = norm(&path);
+        for var in [
+            "SystemRoot",
+            "WINDIR",
+            "ProgramFiles",
+            "ProgramFiles(x86)",
+            "ProgramData",
+            "APPDATA",
+            "LOCALAPPDATA",
+        ] {
+            if let Some(val) = std::env::var_os(var) {
+                let b_norm = norm(Path::new(&val));
+                if !b_norm.is_empty()
+                    && (p_norm == b_norm || p_norm.starts_with(&format!("{b_norm}\\")))
+                {
+                    return true;
+                }
+            }
         }
     }
     const BLOCKED: &[&str] = &[

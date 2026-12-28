@@ -174,7 +174,19 @@ pub(crate) fn sync_shutdown_signal(
                     return;
                 }
             }
-            #[cfg(not(unix))]
+            #[cfg(windows)]
+            {
+                let exited = tokio::task::spawn_blocking(
+                    statecraft_sync_core::process_registry::wait_for_parent_exit_blocking,
+                )
+                .await
+                .unwrap_or(false);
+                if exited {
+                    return;
+                }
+                std::future::pending::<()>().await
+            }
+            #[cfg(not(any(unix, windows)))]
             std::future::pending::<()>().await
         };
         #[cfg(unix)]
@@ -352,6 +364,36 @@ pub(crate) async fn cmd_sync(folder: Option<PathBuf>, opts: SyncOptions) -> Resu
             }
             Err(err) => warn!("cannot listen for SIGUSR1: {err}"),
         }
+    }
+
+    // Windows (no SIGUSR1): poll `<state-dir>/sync-trigger` written by
+    // `daemon_status::signal_sync_now()`.
+    #[cfg(not(unix))]
+    {
+        let daemon = Arc::clone(&daemon);
+        tasks.spawn(async move {
+            let Some(trigger_path) = statecraft_sync_core::daemon_status::sync_trigger_path() else {
+                return;
+            };
+            let mut last_seen = std::fs::read(&trigger_path).ok();
+            let mut interval = tokio::time::interval(std::time::Duration::from_millis(300));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                interval.tick().await;
+                let current = std::fs::read(&trigger_path).ok();
+                if current.is_some() && current != last_seen {
+                    last_seen = current;
+                    info!("sync-trigger: syncing now");
+                    let daemon = Arc::clone(&daemon);
+                    tokio::spawn(async move {
+                        if let Err(err) = daemon.sync_now().await {
+                            warn!("sync now failed: {err:#}");
+                        }
+                        daemon.write_heartbeat().await;
+                    });
+                }
+            }
+        });
     }
 
     println!("Sync running. Edit files here or in the browser — changes propagate.");

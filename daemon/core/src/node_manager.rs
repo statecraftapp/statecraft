@@ -443,6 +443,10 @@ fn build_sh_command_inner(script: &str, install_cwd: &Path) -> Command {
         return plain_sh(script);
     };
     let required = setting.version.as_str();
+    #[cfg(windows)]
+    let shell_args = ["cmd", "/C", script];
+    #[cfg(not(windows))]
+    let shell_args = ["sh", "-c", script];
     match setting.manager {
         VersionManager::Fnm => {
             // `fnm exec --using <v> -- sh -c "<script>"` puts the
@@ -450,14 +454,14 @@ fn build_sh_command_inner(script: &str, install_cwd: &Path) -> Command {
             // subprocess. It fails rather than downloads when the
             // version is missing.
             let mut c = Command::new("fnm");
-            c.args(["exec", "--using", required, "--", "sh", "-c", script]);
+            c.args(["exec", "--using", required, "--"]).args(shell_args);
             c
         }
         VersionManager::Volta => {
             // `volta run` downloads a missing version. The preflight has
             // already checked that `volta list` shows this one.
             let mut c = Command::new("volta");
-            c.args(["run", "--node", required, "--", "sh", "-c", script]);
+            c.args(["run", "--node", required, "--"]).args(shell_args);
             c
         }
         VersionManager::Nvm => {
@@ -480,9 +484,18 @@ fn build_sh_command_inner(script: &str, install_cwd: &Path) -> Command {
 }
 
 fn plain_sh(script: &str) -> Command {
-    let mut c = Command::new("sh");
-    c.args(["-c", script]);
-    c
+    #[cfg(windows)]
+    {
+        let mut c = Command::new("cmd");
+        c.args(["/C", script]);
+        c
+    }
+    #[cfg(not(windows))]
+    {
+        let mut c = Command::new("sh");
+        c.args(["-c", script]);
+        c
+    }
 }
 
 fn wrap_with_fnm(bin: &str, version: &str) -> Command {

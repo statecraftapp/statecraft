@@ -24,6 +24,7 @@ use super::{
 /// How long a cancelled agent's group has to exit after SIGTERM before it gets
 /// SIGKILL. With the 1 second check for a cancel in Statecraft
 /// (`CANCEL_POLL`), every process is gone within about 4 seconds of Cancel.
+#[cfg(unix)]
 const AGENT_STOP_GRACE: std::time::Duration = std::time::Duration::from_secs(3);
 
 /// How long the agent's output is still read after an agent working on a

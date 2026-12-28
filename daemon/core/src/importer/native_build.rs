@@ -741,7 +741,10 @@ mod unbuilt_workspace_package_tests {
         let root = tmp.path().canonicalize().unwrap();
         std::fs::create_dir_all(root.join("packages/logger")).unwrap();
         std::fs::create_dir_all(root.join("apps/web/node_modules/@acme")).unwrap();
+        #[cfg(unix)]
         std::os::unix::fs::symlink(root.join("packages/logger"), root.join("apps/web/node_modules/@acme/logger")).unwrap();
+        #[cfg(windows)]
+        junction::create(root.join("packages/logger"), root.join("apps/web/node_modules/@acme/logger")).unwrap();
         let missing = root.join("apps/web/node_modules/@acme/logger/dist/index.cjs");
         let text = format!("Cannot find module '{}'", missing.display());
         assert_eq!(unbuilt_workspace_package(&text, &root, &root.join("apps/web")), Some("@acme/logger".into()));

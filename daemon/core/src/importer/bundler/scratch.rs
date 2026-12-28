@@ -461,22 +461,25 @@ pub fn bundler_cache_dir(scratch: &Path) -> Option<PathBuf> {
 /// repo, named like the build's kept folder, so it works across processes.
 /// `None` when the lock cannot be taken, and then the build goes ahead
 /// without it.
-pub async fn lock_live_build(scratch: &Path) -> Option<nix::fcntl::Flock<fs::File>> {
+pub async fn lock_live_build(scratch: &Path) -> Option<fs::File> {
     let name = kept_live_build_dir(scratch).file_name()?.to_string_lossy().into_owned();
     let path = std::env::temp_dir().join("statecraft-build-locks").join(format!("{name}.lock"));
     tokio::task::spawn_blocking(move || lock_file(&path, true)).await.ok().flatten()
 }
 
-pub(super) fn lock_file(path: &Path, wait: bool) -> Option<nix::fcntl::Flock<fs::File>> {
-    use nix::fcntl::{Flock, FlockArg};
+pub(super) fn lock_file(path: &Path, wait: bool) -> Option<fs::File> {
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir).ok()?;
     }
     let file = fs::OpenOptions::new().create(true).truncate(false).write(true).open(path).ok()?;
-    let arg = if wait { FlockArg::LockExclusive } else { FlockArg::LockExclusiveNonblock };
-    match Flock::lock(file, arg) {
-        Ok(lock) => Some(lock),
-        Err((_, e)) => {
+    let res = if wait {
+        file.lock().map_err(|e| e.to_string())
+    } else {
+        file.try_lock().map_err(|e| e.to_string())
+    };
+    match res {
+        Ok(()) => Some(file),
+        Err(e) => {
             if wait {
                 tracing::warn!("[bundler] could not lock {}: {e}", path.display());
             }

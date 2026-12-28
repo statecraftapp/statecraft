@@ -1117,7 +1117,19 @@ pub(crate) async fn cmd_design_system_serve(
     let cleaned_info = shareable.dev_server_info(&server.info);
     println!("{READY_PREFIX}{}", serde_json::to_string(&cleaned_info)?);
     let mut warning_rx = server.take_warning_receiver();
+    #[cfg(unix)]
     let mut term_sig = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    let term_fut = async move {
+        #[cfg(unix)]
+        {
+            let _ = term_sig.recv().await;
+        }
+        #[cfg(not(unix))]
+        {
+            std::future::pending::<()>().await;
+        }
+    };
+    tokio::pin!(term_fut);
     // Run until stopped, until stdin closes, or until the child exits
     // unexpectedly, forwarding live warnings along the way.
     let mut stdin = tokio::io::stdin();
@@ -1158,7 +1170,7 @@ pub(crate) async fn cmd_design_system_serve(
                 }
             }
             _ = tokio::signal::ctrl_c() => break,
-            _ = term_sig.recv() => break,
+            _ = &mut term_fut => break,
             _ = async { while matches!(stdin.read(&mut buf).await, Ok(n) if n > 0) {} } => break,
         }
     }

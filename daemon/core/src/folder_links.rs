@@ -20,7 +20,6 @@ use std::fs::OpenOptions;
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
-use nix::fcntl::{Flock, FlockArg};
 use serde::{Deserialize, Serialize};
 
 use crate::serializer::{self, atomic_write, name_key, FolderIds};
@@ -147,7 +146,7 @@ pub struct FolderLinks {
     links: Links,
     saved_marker: Option<Marker>,
     saved_links: Links,
-    _lock: Option<Flock<std::fs::File>>,
+    _lock: Option<std::fs::File>,
 }
 
 fn links_path() -> Result<PathBuf> {
@@ -733,6 +732,12 @@ fn is_plain_name(name: &str) -> bool {
 
 /// Is there anything at `path` that a person could lose? An empty folder, or
 /// one that only holds the file macOS adds to folders, has nothing in it.
+fn is_os_folder_junk(name: &std::ffi::OsStr) -> bool {
+    name == ".DS_Store"
+        || name.eq_ignore_ascii_case("Thumbs.db")
+        || name.eq_ignore_ascii_case("desktop.ini")
+}
+
 fn holds_files(path: &Path) -> bool {
     match std::fs::symlink_metadata(path) {
         Err(err) => err.kind() != std::io::ErrorKind::NotFound,
@@ -740,7 +745,7 @@ fn holds_files(path: &Path) -> bool {
         Ok(_) => match std::fs::read_dir(path) {
             Ok(entries) => entries
                 .into_iter()
-                .any(|e| e.map(|e| e.file_name() != ".DS_Store").unwrap_or(true)),
+                .any(|e| e.map(|e| !is_os_folder_junk(&e.file_name())).unwrap_or(true)),
             Err(_) => true,
         },
     }
@@ -751,8 +756,10 @@ fn rename_folder(from: &Path, to: &Path) -> bool {
     if holds_files(to) {
         return false;
     }
-    // Replacing an empty folder fails when it holds `.DS_Store`.
-    let _ = std::fs::remove_file(to.join(".DS_Store"));
+    // Replacing an empty folder fails when it holds OS metadata files.
+    for junk in [".DS_Store", "Thumbs.db", "desktop.ini"] {
+        let _ = std::fs::remove_file(to.join(junk));
+    }
     match std::fs::rename(from, to) {
         Ok(()) => true,
         Err(err) => {
@@ -830,14 +837,14 @@ fn write_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
 
 /// Wait for other Statecraft processes to finish with the links. Without a lock
 /// (some network drives have none) the work goes ahead.
-fn lock(links_path: &Path) -> Option<Flock<std::fs::File>> {
+fn lock(links_path: &Path) -> Option<std::fs::File> {
     let path = links_path.with_extension("lock");
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
     let file =
         OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&path).ok()?;
-    Flock::lock(file, FlockArg::LockExclusive).ok()
+    file.lock().ok().map(|()| file)
 }
 
 #[cfg(test)]

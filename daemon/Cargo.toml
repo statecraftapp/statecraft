@@ -63,9 +63,22 @@ sha2 = "0.10"
 semver = "1"
 image = { version = "0.25", default-features = false, features = ["png"] }
 command-group = { version = "5", features = ["with-tokio"] }
-# `fs` gives `fcntl::Flock` — the cross-process refresh lease over `auth.json`.
-# `signal` is the process-registry's.
+dunce = "1"
+# `fs` gives `fcntl::Flock` (Unix-only; file locking now uses std::fs::File::lock).
+# `signal` and `resource` are Unix-only (process groups, signals, rlimit).
 nix = { version = "0.31", features = ["signal", "fs", "resource"] }
+cap-std = "3"
+junction = "1"
+windows-sys = { version = "0.59", features = [
+  "Win32_Foundation",
+  "Win32_Storage_FileSystem",
+  "Win32_System_Diagnostics_ToolHelp",
+  "Win32_System_IO",
+  "Win32_System_JobObjects",
+  "Win32_System_Threading",
+  "Win32_UI_Shell",
+  "Win32_UI_WindowsAndMessaging",
+] }
 
 [profile.release]
 lto = "thin"

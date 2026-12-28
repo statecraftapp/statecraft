@@ -432,10 +432,15 @@ mod tests {
         write(secret.path(), "key", "private");
         let dir = tempfile::tempdir().unwrap();
         version_1(dir.path(), "jsx", "react");
-        std::os::unix::fs::symlink(secret.path().join("key"), dir.path().join("states/leak.jsx"))
-            .unwrap();
-        assert!(read(dir.path()).is_err(), "a link to a private file");
-        std::fs::remove_file(dir.path().join("states/leak.jsx")).unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(secret.path().join("key"), dir.path().join("states/leak.jsx"))
+                .unwrap();
+            assert!(read(dir.path()).is_err(), "a link to a private file");
+            std::fs::remove_file(dir.path().join("states/leak.jsx")).unwrap();
+        }
+        #[cfg(not(unix))]
+        let _ = secret;
 
         write(dir.path(), "states/big.jsx", &"x".repeat(2 * 1024 * 1024));
         assert!(read(dir.path()).is_err(), "a 2 MB file");

@@ -32,7 +32,9 @@ use crate::importer::bundler::{
     PackageManager,
 };
 use crate::live_source::manifest::Manifest;
-use crate::node_manager::{NodeSetting, VersionManager};
+use crate::node_manager::NodeSetting;
+#[cfg(not(windows))]
+use crate::node_manager::VersionManager;
 
 /// The command that installs Corepack.
 pub const COREPACK_INSTALL: &str = "npm install -g corepack";
@@ -263,20 +265,29 @@ pub fn prepare_import_run(
 fn command_for(cmd: &SetupCommand, manifest: &Manifest) -> Command {
     let mut c = match cmd.source {
         SetupCommandSource::NodeVersionManager => {
-            let nvm = manifest.install.node.as_ref().is_some_and(|n| n.manager == Some(VersionManager::Nvm));
-            if nvm {
-                // nvm is a shell function, so it needs nvm.sh loaded first.
-                let script = format!(
-                    "export NVM_DIR=\"${{NVM_DIR:-$HOME/.nvm}}\"; . \"$NVM_DIR/nvm.sh\"; {}",
-                    cmd.command
-                );
-                let mut c = Command::new("bash");
-                c.args(["-lc", &script]);
+            #[cfg(windows)]
+            {
+                let mut c = Command::new("cmd");
+                c.args(["/C", &cmd.command]);
                 c
-            } else {
-                let mut c = Command::new("sh");
-                c.args(["-c", &cmd.command]);
-                c
+            }
+            #[cfg(not(windows))]
+            {
+                let nvm = manifest.install.node.as_ref().is_some_and(|n| n.manager == Some(VersionManager::Nvm));
+                if nvm {
+                    // nvm is a shell function, so it needs nvm.sh loaded first.
+                    let script = format!(
+                        "export NVM_DIR=\"${{NVM_DIR:-$HOME/.nvm}}\"; . \"$NVM_DIR/nvm.sh\"; {}",
+                        cmd.command
+                    );
+                    let mut c = Command::new("bash");
+                    c.args(["-lc", &script]);
+                    c
+                } else {
+                    let mut c = Command::new("sh");
+                    c.args(["-c", &cmd.command]);
+                    c
+                }
             }
         }
         _ => {
@@ -343,9 +354,13 @@ async fn run_inner(
     mut on_line: impl FnMut(&str),
 ) -> std::io::Result<RunOutcome> {
     let mut command = command_for(cmd, manifest);
+    #[cfg(unix)]
     if own_process_group {
         command.process_group(0);
     }
+    #[cfg(not(unix))]
+    let _ = own_process_group;
+    crate::process_registry::configure_no_window(&mut command);
     let mut child = command.spawn()?;
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
     if let Some(out) = child.stdout.take() {
@@ -538,6 +553,7 @@ mod tests {
         assert!(!run(&cmd, &m, |_| {}).await.unwrap());
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_cancelled_command_stops_with_everything_it_started() {
         let tmp = tempfile::tempdir().unwrap();

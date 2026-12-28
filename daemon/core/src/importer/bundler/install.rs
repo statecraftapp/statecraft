@@ -799,7 +799,7 @@ pub(super) fn link_scratch_toolchain(scratch: &Path, target: &Path) -> Result<()
     #[cfg(unix)]
     let made = std::os::unix::fs::symlink(target, &link);
     #[cfg(windows)]
-    let made = std::os::windows::fs::symlink_dir(target, &link);
+    let made = junction::create(target, &link);
     made.map_err(failed)
 }
 
@@ -1676,16 +1676,24 @@ pub(super) async fn run_pinned_pm_install(
 pub(super) fn write_pm_pin_shim(scratch: &Path, pm: &str, version: &str) -> Option<PathBuf> {
     let dir = scratch.join("pm-pin");
     fs::create_dir_all(&dir).ok()?;
-    let shim = dir.join(pm);
-    fs::write(
-        &shim,
-        format!("#!/bin/sh\nexec corepack {pm}@{version} \"$@\"\n"),
-    )
-    .ok()?;
-    #[cfg(unix)]
+    #[cfg(windows)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&shim, fs::Permissions::from_mode(0o755)).ok()?;
+        let shim = dir.join(format!("{pm}.cmd"));
+        fs::write(&shim, format!("@echo off\r\ncorepack {pm}@{version} %*\r\n")).ok()?;
+    }
+    #[cfg(not(windows))]
+    {
+        let shim = dir.join(pm);
+        fs::write(
+            &shim,
+            format!("#!/bin/sh\nexec corepack {pm}@{version} \"$@\"\n"),
+        )
+        .ok()?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&shim, fs::Permissions::from_mode(0o755)).ok()?;
+        }
     }
     Some(dir)
 }
