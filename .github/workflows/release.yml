@@ -314,7 +314,7 @@ jobs:
         run: |
           set -euo pipefail
           for attempt in 1 2 3; do
-            if npx --no-install tauri build --ci --target aarch64-apple-darwin -- --locked; then
+            if npx --no-install tauri build --ci --target aarch64-apple-darwin --bundles app,dmg -- --locked; then
               exit 0
             fi
             if [ "$attempt" -eq 3 ]; then
@@ -339,10 +339,120 @@ jobs:
             release-assets/statecraft-darwin-*.tar.gz
           if-no-files-found: error
 
+  desktop-linux:
+    name: Build Linux desktop app
+    # ubuntu-22.04 = glibc 2.35, matching cli-linux so bundles run on Ubuntu
+    # 22.04+, Debian Bookworm+ and other current Linux desktops.
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Resolve and check versions
+        run: |
+          set -euo pipefail
+          CARGO_VER="$(sed -n '/^\[workspace\.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' daemon/Cargo.toml | head -n 1)"
+          TAURI_VER="$(node -p 'require("./daemon/tray/src-tauri/tauri.conf.json").version')"
+          PKG_VER="$(node -p 'require("./package.json").version')"
+          if [[ "$CARGO_VER" != "$TAURI_VER" || "$CARGO_VER" != "$PKG_VER" ]]; then
+            echo "::error::Version mismatch across daemon/Cargo.toml ($CARGO_VER), tauri.conf.json ($TAURI_VER) and package.json ($PKG_VER)"
+            exit 1
+          fi
+          if [[ "${GITHUB_REF:-}" == refs/tags/v* ]]; then
+            TAG="${GITHUB_REF_NAME#v}"
+            if [[ "$TAG" != "$CARGO_VER" ]]; then
+              echo "::error::Tag $GITHUB_REF_NAME ($TAG) disagrees with daemon/Cargo.toml ($CARGO_VER)"
+              exit 1
+            fi
+          fi
+          echo "VERSION=$CARGO_VER" >> "$GITHUB_ENV"
+
+      - name: Install Linux Tauri build dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            libgtk-3-dev \
+            libxdo-dev \
+            pkg-config \
+            build-essential \
+            patchelf
+
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Install root and tray dependencies
+        run: |
+          npm ci --no-audit --no-fund
+          npm --prefix services/journey-worker ci --no-audit --no-fund
+          npm --prefix daemon/tray ci --no-audit --no-fund
+          npm run build:embedded
+
+      - name: Build Linux local stack bundle and fetch bundled Node runtime
+        env:
+          STATECRAFT_VERSION: ${{ env.VERSION }}
+        run: |
+          set -euo pipefail
+          node scripts/local/build.mjs --out dist-local --os linux --cpu x64
+          node scripts/local/fetch-node.mjs --platform linux-x64
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # v1
+        with:
+          toolchain: '1.94.1'
+
+      - name: Cache Rust build
+        uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: daemon -> target
+          key: linux-desktop-release
+
+      - name: Build release CLI binary
+        working-directory: daemon
+        run: |
+          set -euo pipefail
+          cargo build -p statecraft --release --locked
+          BIN="target/release/statecraft"
+          file "$BIN"
+          if strings "$BIN" | grep -q "statecraft-dev"; then
+            echo "::error::$BIN contains dev variant strings — was --features dev enabled?"
+            exit 1
+          fi
+
+      - name: Build Linux desktop bundles (.deb and .AppImage)
+        working-directory: daemon/tray
+        env:
+          CI: 'true'
+          APPIMAGE_EXTRACT_AND_RUN: '1'
+          NO_STRIP: 'true'
+        run: npx --no-install tauri build --ci --bundles deb,appimage -- --locked
+
+      - name: Stage Linux desktop bundles under stable asset names
+        run: |
+          set -euo pipefail
+          mkdir -p release-assets
+          DEB="$(ls daemon/target/release/bundle/deb/*.deb | head -n 1)"
+          APPIMAGE="$(ls daemon/target/release/bundle/appimage/*.AppImage | head -n 1)"
+          cp "$DEB" release-assets/Statecraft-linux-x86_64.deb
+          cp "$APPIMAGE" release-assets/Statecraft-linux-x86_64.AppImage
+
+      - name: Upload Linux desktop artifacts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: desktop-linux
+          path: |
+            release-assets/Statecraft-linux-x86_64.deb
+            release-assets/Statecraft-linux-x86_64.AppImage
+          if-no-files-found: error
+
   publish:
     name: Publish GitHub Release
     runs-on: ubuntu-latest
-    needs: [cli-linux, macos]
+    needs: [cli-linux, desktop-linux, macos]
     if: startsWith(github.ref, 'refs/tags/v')
     permissions:
       contents: write
@@ -364,6 +474,8 @@ jobs:
           cd dist-release
           sha256sum \
             Statecraft-macos-arm64.dmg \
+            Statecraft-linux-x86_64.deb \
+            Statecraft-linux-x86_64.AppImage \
             statecraft-darwin-arm64.tar.gz \
             statecraft-darwin-x64.tar.gz \
             statecraft-linux-x86_64.tar.gz \
@@ -377,6 +489,8 @@ jobs:
             --notes-file ../.github/release-notes.md \
             --generate-notes \
             Statecraft-macos-arm64.dmg \
+            Statecraft-linux-x86_64.deb \
+            Statecraft-linux-x86_64.AppImage \
             statecraft-darwin-arm64.tar.gz \
             statecraft-darwin-x64.tar.gz \
             statecraft-linux-x86_64.tar.gz \

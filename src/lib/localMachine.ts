@@ -10,6 +10,7 @@
 // backed by the same Rust `statecraft_sync_core` functions via `statecraft local`.
 
 import { isDesktop } from './desktop'
+import { isMacPlatform } from './platformKeys'
 import * as desktop from './desktopBridge'
 import type { DaemonStatus } from './desktopBridge'
 import type {
@@ -71,9 +72,9 @@ export function localSettingsLabel(): string {
   return canManageLocalMachine() ? 'Local settings' : 'On your computer'
 }
 
-/** Surface-appropriate shelf heading: "On this Mac" in the macOS desktop app, "On this computer" in a browser. */
+/** Surface-appropriate shelf heading: "On this Mac" on macOS, "On this computer" elsewhere. */
 export function localMachineShelfTitle(): string {
-  return isDesktop() ? 'On this Mac' : 'On this computer'
+  return isMacPlatform() ? 'On this Mac' : 'On this computer'
 }
 
 export function getDaemonStatus(): Promise<DaemonStatus> {

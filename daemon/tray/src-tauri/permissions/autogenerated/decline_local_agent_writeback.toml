@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-decline-local-agent-writeback"
+description = "Enables the decline_local_agent_writeback command without any pre-configured scope."
+commands.allow = ["decline_local_agent_writeback"]
+
+[[permission]]
+identifier = "deny-decline-local-agent-writeback"
+description = "Denies the decline_local_agent_writeback command without any pre-configured scope."
+commands.deny = ["decline_local_agent_writeback"]

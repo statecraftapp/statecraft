@@ -52,7 +52,11 @@ pub async fn load_editor(state: State<'_, Arc<AppState>>) -> Result<String, Stri
     // A team server's editor opens in the browser (see `open_editor_in_browser`).
     // Starting the local stack here would undo the user's choice.
     if crate::state::mode() == crate::state::Mode::TeamServer {
-        return Err("This Mac uses a team server.".to_string());
+        return Err(if cfg!(target_os = "macos") {
+            "This Mac uses a team server.".to_string()
+        } else {
+            "This computer uses a team server.".to_string()
+        });
     }
     // Statecraft runs locally: make sure the stack is up (starting it if a
     // previous start failed, which is what the splash's Retry relies on).
@@ -63,30 +67,45 @@ pub async fn load_editor(state: State<'_, Arc<AppState>>) -> Result<String, Stri
     let url = url.as_str();
     tracing::info!("load_editor: probing editor reachability at {url}");
     // Any HTTP response, including a 4xx or a redirect, proves the origin is
-    // reachable; we only need to avoid navigating into a WKWebView
+    // reachable; we only need to avoid navigating into a webview
     // network-error page while the editor is down/offline. A short timeout
     // keeps the splash snappy on a flaky connection.
-    let reachable = match reqwest::Client::builder()
+    let probe_err: Option<String> = match reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(4))
         .build()
     {
         Ok(client) => match client.get(url).send().await {
             Ok(resp) => {
                 tracing::info!("load_editor: reachable (HTTP {})", resp.status());
-                true
+                None
             }
             Err(e) => {
                 tracing::warn!("load_editor: editor unreachable: {e}");
-                false
+                let detail = format!("{e:#}");
+                let is_localhost_dns = url.contains(".localhost")
+                    && (detail.contains("dns error")
+                        || detail.contains("failed to lookup address")
+                        || detail.contains("Name or service not known")
+                        || detail.contains("nodename nor servname"));
+                if is_localhost_dns {
+                    Some(
+                        "Could not resolve `editor.localhost`. On Linux without systemd-resolved \
+                         or nss-myhostname, add `127.0.0.1 editor.localhost canvas.localhost` to \
+                         `/etc/hosts` and retry."
+                            .to_string(),
+                    )
+                } else {
+                    Some("offline".to_string())
+                }
             }
         },
         Err(e) => {
             tracing::warn!("load_editor: could not build http client: {e}");
-            false
+            Some("offline".to_string())
         }
     };
-    if !reachable {
-        return Err("offline".to_string());
+    if let Some(err) = probe_err {
+        return Err(err);
     }
     // A `statecraft://open` link that launched the app named a page to open.
     // Taken only once the editor is reachable, so an offline Retry keeps it.
@@ -1208,6 +1227,7 @@ pub async fn start_component_apply(
 /// auth-expiry bootstrap, and deep-link return).
 pub fn show_main_window_inner(app: AppHandle) -> anyhow::Result<()> {
     if let Some(window) = app.get_webview_window("main") {
+        let _ = window.unminimize();
         window.show()?;
         window.set_focus()?;
     }
@@ -1423,19 +1443,24 @@ pub fn read_manifest_slug(manifest_path: String) -> Result<Option<String>, Strin
 
 // --- CLI install --------------------------------------------------------
 
-/// Target path for the macOS CLI symlink. Dev builds use `-dev` so prod and
-/// dev CLIs can coexist without sharing deployment URLs or state dirs.
-#[cfg(not(feature = "dev"))]
-const CLI_INSTALL_PATH: &str = "/usr/local/bin/statecraft";
-#[cfg(feature = "dev")]
-const CLI_INSTALL_PATH: &str = "/usr/local/bin/statecraft-dev";
+fn is_running_from_appimage() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        std::env::var_os("APPIMAGE").is_some_and(|v| !v.is_empty())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CliInstallStatus {
     pub target_path: String,
-    /// Bundled CLI binary inside `.app/Contents/Resources/statecraft`.
-    /// `None` in `cargo tauri dev` when resources are not populated.
+    /// Bundled CLI binary inside the app's resource directory.
+    /// `None` in `cargo tauri dev` when resources are not populated, or when
+    /// running from an ephemeral Linux AppImage FUSE mount.
     pub source_path: Option<String>,
     /// True when the symlink exists and points at `source_path`.
     pub installed: bool,
@@ -1444,73 +1469,157 @@ pub struct CliInstallStatus {
 }
 
 fn resolve_cli_source(app: &AppHandle) -> Option<PathBuf> {
+    // Inside a Linux AppImage, `resource_dir()` points to a temporary FUSE
+    // mount (`/tmp/.mount_StatecXXXXXX/...`) that disappears on exit. Refusing
+    // to treat it as a persistent CLI path prevents writing broken symlinks
+    // and broken MCP client configs.
+    if is_running_from_appimage() {
+        return None;
+    }
     let resource_dir = app.path().resource_dir().ok()?;
     let candidate = resource_dir.join("statecraft");
     candidate.is_file().then_some(candidate)
 }
 
+fn paths_match_canonical(a: &std::path::Path, b: &std::path::Path) -> bool {
+    if a == b {
+        return true;
+    }
+    matches!((a.canonicalize(), b.canonicalize()), (Ok(ca), Ok(cb)) if ca == cb)
+}
+
 #[tauri::command]
 pub fn cli_install_status(app: AppHandle) -> Result<CliInstallStatus, String> {
     let source = resolve_cli_source(&app);
-    let target = std::path::Path::new(CLI_INSTALL_PATH);
+    let target = statecraft_sync_core::build_info::cli_install_path();
     let mut installed = false;
     let mut other_target: Option<String> = None;
-    if let Ok(link) = std::fs::read_link(target) {
+    if let Ok(link) = std::fs::read_link(&target) {
+        let resolved_link = if link.is_relative() {
+            target.parent().map(|p| p.join(&link)).unwrap_or(link.clone())
+        } else {
+            link.clone()
+        };
         match source.as_ref() {
-            Some(src) if link == *src => installed = true,
+            Some(src) if paths_match_canonical(&resolved_link, src) => installed = true,
             _ => other_target = Some(link.display().to_string()),
         }
     }
     Ok(CliInstallStatus {
-        target_path: CLI_INSTALL_PATH.to_string(),
+        target_path: target.display().to_string(),
         source_path: source.map(|p| p.display().to_string()),
         installed,
         other_target,
     })
 }
 
-/// Install or update the CLI symlink at `CLI_INSTALL_PATH` via osascript admin elevation.
+/// Install or update the CLI symlink at `build_info::cli_install_path()`.
+/// On macOS, uses `osascript` admin elevation for `/usr/local/bin`.
+/// On Linux, atomically creates a user-owned symlink in `$XDG_BIN_HOME` /
+/// `~/.local/bin` (requiring no root privileges) and refuses to overwrite
+/// regular files.
 #[tauri::command]
 pub async fn install_cli(app: AppHandle) -> Result<CliInstallStatus, String> {
+    if is_running_from_appimage() {
+        return Err(
+            "Cannot symlink the CLI from a temporary AppImage mount. Install the Statecraft \
+             .deb package or the standalone Linux CLI archive instead."
+                .to_string(),
+        );
+    }
     let source = resolve_cli_source(&app).ok_or_else(|| {
         "Bundled CLI not found — run `cargo tauri build` to produce a bundle that includes it."
             .to_string()
     })?;
+    let target = statecraft_sync_core::build_info::cli_install_path();
 
-    // Reject single quotes before embedding paths into a single-quoted shell command.
-    if source.to_string_lossy().contains('\'')
-        || CLI_INSTALL_PATH.contains('\'')
+    #[cfg(target_os = "macos")]
     {
-        return Err("Install path contains an apostrophe — refusing to run escalated shell.".to_string());
+        let target_str = target.to_string_lossy();
+        // Reject single quotes before embedding paths into a single-quoted shell command.
+        if source.to_string_lossy().contains('\'') || target_str.contains('\'') {
+            return Err(
+                "Install path contains an apostrophe — refusing to run escalated shell."
+                    .to_string(),
+            );
+        }
+
+        let shell = format!(
+            "mkdir -p $(dirname '{target}') && ln -sfn '{src}' '{target}'",
+            src = source.display(),
+            target = target_str,
+        );
+        let osa = format!(
+            "do shell script \"{}\" with administrator privileges",
+            shell.replace('\\', "\\\\").replace('"', "\\\"")
+        );
+
+        let output = tokio::process::Command::new("osascript")
+            .arg("-e")
+            .arg(&osa)
+            .output()
+            .await
+            .map_err(|e| format!("Couldn't run osascript: {e}"))?;
+
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            // AppleScript error -128 indicates user cancellation.
+            if stderr.contains("-128") {
+                return Err("Install cancelled.".to_string());
+            }
+            return Err(format!("Install failed: {}", stderr.trim()));
+        }
     }
 
-    let shell = format!(
-        "mkdir -p $(dirname '{target}') && ln -sfn '{src}' '{target}'",
-        src = source.display(),
-        target = CLI_INSTALL_PATH,
-    );
-    let osa = format!(
-        "do shell script \"{}\" with administrator privileges",
-        shell.replace('\\', "\\\\").replace('"', "\\\"")
-    );
-
-    let output = tokio::process::Command::new("osascript")
-        .arg("-e")
-        .arg(&osa)
-        .output()
-        .await
-        .map_err(|e| format!("Couldn't run osascript: {e}"))?;
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        // AppleScript error -128 indicates user cancellation.
-        if stderr.contains("-128") {
-            return Err("Install cancelled.".to_string());
-        }
-        return Err(format!("Install failed: {}", stderr.trim()));
+    #[cfg(not(target_os = "macos"))]
+    {
+        install_cli_symlink_direct(&source, &target)?;
     }
 
     cli_install_status(app)
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn install_cli_symlink_direct(
+    source: &std::path::Path,
+    target: &std::path::Path,
+) -> Result<(), String> {
+    if let Some(parent) = target.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("Couldn't create {}: {e}", parent.display()))?;
+    }
+    if let Ok(meta) = std::fs::symlink_metadata(target) {
+        if !meta.file_type().is_symlink() {
+            return Err(format!(
+                "Refusing to overwrite existing non-symlink file at {}. Remove it manually first.",
+                target.display()
+            ));
+        }
+    }
+    let parent = target
+        .parent()
+        .ok_or_else(|| format!("Invalid CLI install path: {}", target.display()))?;
+    let mut rand_bytes = [0u8; 4];
+    let _ = getrandom::getrandom(&mut rand_bytes);
+    let rand_hex = format!(
+        "{:02x}{:02x}{:02x}{:02x}",
+        rand_bytes[0], rand_bytes[1], rand_bytes[2], rand_bytes[3]
+    );
+    let tmp = parent.join(format!(
+        ".statecraft-cli-link.{}.{}.tmp",
+        std::process::id(),
+        rand_hex
+    ));
+    std::os::unix::fs::symlink(source, &tmp)
+        .map_err(|e| format!("Couldn't create symlink {}: {e}", tmp.display()))?;
+    if let Err(e) = std::fs::rename(&tmp, target) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!(
+            "Couldn't install CLI symlink at {}: {e}",
+            target.display()
+        ));
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -1526,6 +1635,14 @@ pub fn install_mcp(
     app: AppHandle,
     client: Option<String>,
 ) -> Result<statecraft_sync_core::mcp_config::McpSetupStatus, String> {
+    if is_running_from_appimage() && !statecraft_sync_core::build_info::cli_install_path().is_file()
+    {
+        return Err(
+            "Cannot configure MCP from a temporary AppImage mount. Install the Statecraft \
+             .deb package or the standalone Linux CLI archive instead."
+                .to_string(),
+        );
+    }
     let cli_source = resolve_cli_source(&app);
     statecraft_sync_core::mcp_config::install(client.as_deref(), cli_source.as_deref())
         .map_err(|e| format!("{e:#}"))
@@ -2544,47 +2661,95 @@ pub fn open_external_url(app: AppHandle, url: String) -> Result<(), String> {
         .map_err(|e| format!("{e:#}"))
 }
 
-/// Restart the tray app so `macos_env::ensure_path_for_tooling` picks up newly
-/// installed Node / Corepack binaries.
+/// Restart the tray app so PATH enrichment picks up newly installed Node /
+/// Corepack binaries.
+///
+/// On Linux, `app.restart()` spawns a child while this process still holds
+/// `tauri-plugin-single-instance`'s D-Bus lock, causing the child to exit
+/// immediately. Instead we stop the local stack + team sync cleanly and
+/// replace this process in-place via `exec`.
 #[tauri::command]
-pub fn restart_tray(app: AppHandle) {
-    app.restart();
+pub async fn restart_tray(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+) -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::process::CommandExt;
+        state.stop_local_stack(std::time::Duration::from_secs(10)).await;
+        state.stop_team_sync().await;
+        let target = std::env::var_os("APPIMAGE")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| std::env::current_exe().ok());
+        if let Some(exe) = target {
+            let err = std::process::Command::new(&exe)
+                .env_remove(statecraft_sync_core::macos_env::PATH_ENRICHED_ENV)
+                .exec();
+            tracing::error!("restart_tray: exec({}) failed: {err}", exe.display());
+            return Err(format!("Failed to restart Statecraft: {err}"));
+        }
+        app.exit(1);
+        Ok(())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = state;
+        app.restart();
+    }
 }
 
 #[tauri::command]
 pub async fn uninstall_cli(app: AppHandle) -> Result<CliInstallStatus, String> {
-    let target = CLI_INSTALL_PATH;
+    let target = statecraft_sync_core::build_info::cli_install_path();
     // Only remove our own symlink, never a regular file or another link.
-    let Ok(link) = std::fs::read_link(target) else {
+    let Ok(link) = std::fs::read_link(&target) else {
         return cli_install_status(app);
     };
     let Some(source) = resolve_cli_source(&app) else {
         return cli_install_status(app);
     };
-    if link != source {
+    let resolved_link = if link.is_relative() {
+        target.parent().map(|p| p.join(&link)).unwrap_or(link.clone())
+    } else {
+        link.clone()
+    };
+    if !paths_match_canonical(&resolved_link, &source) {
         return Err(format!(
-            "Refusing to remove — {target} points somewhere else: {}",
+            "Refusing to remove — {} points somewhere else: {}",
+            target.display(),
             link.display()
         ));
     }
 
-    let shell = format!("rm -f '{target}'");
-    let osa = format!(
-        "do shell script \"{}\" with administrator privileges",
-        shell.replace('\\', "\\\\").replace('"', "\\\"")
-    );
-    let output = tokio::process::Command::new("osascript")
-        .arg("-e")
-        .arg(&osa)
-        .output()
-        .await
-        .map_err(|e| format!("Couldn't run osascript: {e}"))?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        if stderr.contains("-128") {
-            return Err("Uninstall cancelled.".to_string());
+    #[cfg(target_os = "macos")]
+    {
+        let target_str = target.to_string_lossy();
+        let shell = format!("rm -f '{target_str}'");
+        let osa = format!(
+            "do shell script \"{}\" with administrator privileges",
+            shell.replace('\\', "\\\\").replace('"', "\\\"")
+        );
+        let output = tokio::process::Command::new("osascript")
+            .arg("-e")
+            .arg(&osa)
+            .output()
+            .await
+            .map_err(|e| format!("Couldn't run osascript: {e}"))?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            if stderr.contains("-128") {
+                return Err("Uninstall cancelled.".to_string());
+            }
+            return Err(format!("Uninstall failed: {}", stderr.trim()));
         }
-        return Err(format!("Uninstall failed: {}", stderr.trim()));
     }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        std::fs::remove_file(&target)
+            .map_err(|e| format!("Couldn't remove {}: {e}", target.display()))?;
+    }
+
     cli_install_status(app)
 }

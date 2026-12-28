@@ -13,11 +13,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
 #[cfg(not(feature = "dev"))]
-const SYMLINK_PATH: &str = "/usr/local/bin/statecraft";
-#[cfg(feature = "dev")]
-const SYMLINK_PATH: &str = "/usr/local/bin/statecraft-dev";
-
-#[cfg(not(feature = "dev"))]
 const FALLBACK_COMMAND: &str = "statecraft";
 #[cfg(feature = "dev")]
 const FALLBACK_COMMAND: &str = "statecraft-dev";
@@ -230,18 +225,46 @@ pub fn find_agent_cli_binary(client_id: &str, home_override: Option<&Path>) -> O
     }
 }
 
+fn is_running_from_appimage() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        std::env::var_os("APPIMAGE").is_some_and(|v| !v.is_empty())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
 /// Resolve the executable path written into MCP client configs.
 ///
-/// Prefers `/usr/local/bin/statecraft` (or `statecraft-dev` in dev builds) when
-/// it already points at the active binary, so future `.app` updates keep the
-/// config valid. Otherwise falls back directly to the active CLI binary path
+/// Prefers `cli_install_path()` (`/usr/local/bin/statecraft` on macOS,
+/// `$XDG_BIN_HOME/statecraft` or `~/.local/bin/statecraft` on Linux) when it
+/// already points at the active binary, so future app updates keep the config
+/// valid. Otherwise falls back directly to the active CLI binary path
 /// (including `Statecraft.app/Contents/Resources/statecraft`), requiring zero
-/// administrator escalation.
+/// administrator escalation. Inside a Linux AppImage, skips the bundled binary
+/// fallback because the FUSE mount path disappears on exit.
 pub fn resolve_mcp_command(explicit_bin: Option<&Path>) -> String {
+    let symlink = crate::build_info::cli_install_path();
+    let is_appimage = is_running_from_appimage();
+    let bundled = if explicit_bin.is_none() && !is_appimage {
+        crate::local_stack::statecraft_bin()
+    } else {
+        None
+    };
+    resolve_mcp_command_from(explicit_bin, bundled, &symlink, is_appimage)
+}
+
+fn resolve_mcp_command_from(
+    explicit_bin: Option<&Path>,
+    bundled_bin: Option<PathBuf>,
+    symlink: &Path,
+    is_appimage: bool,
+) -> String {
     let source = explicit_bin
         .map(Path::to_path_buf)
-        .or_else(crate::local_stack::statecraft_bin);
-    let symlink = Path::new(SYMLINK_PATH);
+        .or_else(|| (!is_appimage).then_some(bundled_bin).flatten());
 
     if symlink.is_file() {
         match source.as_ref() {
@@ -249,11 +272,11 @@ pub fn resolve_mcp_command(explicit_bin: Option<&Path>) -> String {
                 if let (Ok(sym_canon), Ok(src_canon)) = (symlink.canonicalize(), src.canonicalize())
                 {
                     if sym_canon == src_canon {
-                        return SYMLINK_PATH.to_string();
+                        return symlink.display().to_string();
                     }
                 }
             }
-            None => return SYMLINK_PATH.to_string(),
+            None => return symlink.display().to_string(),
         }
     }
 
@@ -272,7 +295,7 @@ fn is_configured_command_usable(cmd: &str) -> bool {
     if trimmed.contains('/') || trimmed.contains('\\') {
         Path::new(trimmed).is_file()
     } else {
-        find_on_path(trimmed).is_some() || Path::new(SYMLINK_PATH).is_file()
+        find_on_path(trimmed).is_some() || crate::build_info::cli_install_path().is_file()
     }
 }
 
@@ -807,5 +830,24 @@ args = [\"-y\", \"@modelcontextprotocol/server-github\"]
         let err = install_for_home(home, Some("claude-code"), "statecraft")
             .expect_err("must refuse malformed json");
         assert!(format!("{err:#}").contains("not valid JSON"));
+    }
+
+    #[test]
+    fn appimage_does_not_use_ephemeral_bundled_binary() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mount_bin = dir.path().join("mount/usr/lib/Statecraft/statecraft");
+        std::fs::create_dir_all(mount_bin.parent().unwrap()).expect("mkdir mount");
+        std::fs::write(&mount_bin, "#!/bin/sh\n").expect("write mount bin");
+
+        let missing_symlink = dir.path().join("local/bin/statecraft");
+        let cmd = resolve_mcp_command_from(None, Some(mount_bin.clone()), &missing_symlink, true);
+        assert_eq!(cmd, FALLBACK_COMMAND);
+
+        // When a standalone CLI exists at cli_install_path(), AppImage uses it.
+        std::fs::create_dir_all(missing_symlink.parent().unwrap()).expect("mkdir local/bin");
+        std::fs::write(&missing_symlink, "#!/bin/sh\n").expect("write standalone cli");
+        let cmd_with_standalone =
+            resolve_mcp_command_from(None, Some(mount_bin), &missing_symlink, true);
+        assert_eq!(cmd_with_standalone, missing_symlink.display().to_string());
     }
 }

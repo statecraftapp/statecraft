@@ -85,11 +85,38 @@ fn current_exe_dirs() -> Vec<PathBuf> {
         .unwrap_or_default()
 }
 
+/// In-process Tauri resource directory registered by the desktop app during
+/// startup. Kept strictly in-process (never read from an environment variable)
+/// so an untrusted environment cannot redirect `node`, `stack.mjs`, or the
+/// bundled `statecraft` binary.
+static RESOURCE_DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+/// Record the desktop app's Tauri `resource_dir()` for local-stack lookups.
+/// Only the first call takes effect.
+pub fn set_resource_dir(dir: PathBuf) {
+    let _ = RESOURCE_DIR.set(dir);
+}
+
+fn registered_resource_dir() -> Option<&'static Path> {
+    RESOURCE_DIR.get().map(PathBuf::as_path)
+}
+
+/// Relative resource directories next to an executable's parent directory:
+/// - macOS `.app`: `Contents/MacOS/<exe>` -> `../Resources`
+/// - Linux `.deb`/`.AppImage`: `usr/bin/<exe>` -> `../lib/<LOG_DIR_NAME>`
+fn bundled_resource_dirs_for(exe_dir: &Path) -> [PathBuf; 2] {
+    [
+        exe_dir.join("../Resources"),
+        exe_dir.join("../lib").join(crate::build_info::LOG_DIR_NAME),
+    ]
+}
+
 /// Find the bundle `npm run build:local` produces. In order: an explicit
-/// path, `STATECRAFT_LOCAL_BUNDLE`, the copy inside the macOS app
-/// (`Contents/Resources/local`, beside `Contents/MacOS/<exe>`), a `local/`
-/// directory beside the executable (including through a `PATH` symlink), and
-/// `dist-local/` in the current directory (a source checkout).
+/// path, `STATECRAFT_LOCAL_BUNDLE`, the desktop app's registered resource dir,
+/// the copy inside the app bundle (`../Resources/local` on macOS,
+/// `../lib/<app>/local` on Linux), a `local/` directory beside the executable
+/// (including through a `PATH` symlink), and `dist-local/` in the current
+/// directory (a source checkout).
 pub fn find_bundle(explicit: Option<&Path>) -> Result<PathBuf> {
     let env_bundle = std::env::var_os("STATECRAFT_LOCAL_BUNDLE")
         .filter(|v| !v.is_empty())
@@ -99,6 +126,7 @@ pub fn find_bundle(explicit: Option<&Path>) -> Result<PathBuf> {
     find_bundle_from(
         explicit,
         env_bundle.as_deref(),
+        registered_resource_dir(),
         exe.as_deref(),
         cwd.as_deref(),
     )
@@ -107,6 +135,7 @@ pub fn find_bundle(explicit: Option<&Path>) -> Result<PathBuf> {
 fn find_bundle_from(
     explicit: Option<&Path>,
     env_bundle: Option<&Path>,
+    resource_dir: Option<&Path>,
     exe: Option<&Path>,
     cwd: Option<&Path>,
 ) -> Result<PathBuf> {
@@ -117,9 +146,14 @@ fn find_bundle_from(
         if let Some(p) = env_bundle {
             candidates.push(p.to_path_buf());
         }
+        if let Some(res) = resource_dir {
+            candidates.push(res.join("local"));
+        }
         if let Some(exe) = exe {
             for dir in exe_dirs_for(exe) {
-                candidates.push(dir.join("../Resources/local"));
+                for res in bundled_resource_dirs_for(&dir) {
+                    candidates.push(res.join("local"));
+                }
                 candidates.push(dir.join("local"));
             }
         }
@@ -142,37 +176,70 @@ fn find_bundle_from(
     )
 }
 
-/// The Node runtime the desktop app carries (`Contents/Resources/node/bin`),
-/// if this executable is inside one. `None` for a CLI on its own, which uses
+/// The Node runtime the desktop app carries (`../Resources/node/bin` on macOS,
+/// `../lib/<app>/node/bin` on Linux, or `node/bin` beside the bundled CLI),
+/// if this executable is inside one. `None` for a standalone CLI, which uses
 /// whatever `node` is on PATH.
 pub fn bundled_node_bin_dir() -> Option<PathBuf> {
-    for exe_dir in current_exe_dirs() {
-        for candidate in [exe_dir.join("../Resources/node/bin"), exe_dir.join("node/bin")] {
+    let dirs = current_exe_dirs();
+    bundled_node_bin_dir_from(registered_resource_dir(), &dirs)
+}
+
+fn bundled_node_bin_dir_from(resource_dir: Option<&Path>, exe_dirs: &[PathBuf]) -> Option<PathBuf> {
+    if let Some(res) = resource_dir {
+        let candidate = res.join("node/bin");
+        if candidate.join("node").is_file() {
+            return Some(candidate);
+        }
+    }
+    for exe_dir in exe_dirs {
+        for res in bundled_resource_dirs_for(exe_dir) {
+            let candidate = res.join("node/bin");
             if candidate.join("node").is_file() {
                 return Some(candidate);
             }
+        }
+        let sibling = exe_dir.join("node/bin");
+        if sibling.join("node").is_file() {
+            return Some(sibling);
         }
     }
     None
 }
 
-/// The `statecraft` CLI the stack's children should run. Inside the macOS app
-/// that is the copy in `Contents/Resources`, since `current_exe()` there is the
-/// desktop app itself, which has no `sync` or `publish` verb. Anywhere else
-/// this process is the CLI.
+/// The `statecraft` CLI the stack's children should run. Inside the desktop app
+/// that is the bundled copy in the app's resource dir (`../Resources/statecraft`
+/// on macOS, `../lib/<app>/statecraft` on Linux), since `current_exe()` there is
+/// the tray binary, which has no `sync` or `publish` verb. Anywhere else this
+/// process is the CLI.
 pub fn statecraft_bin() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
+    Some(statecraft_bin_from(registered_resource_dir(), &exe))
+}
+
+fn statecraft_bin_from(resource_dir: Option<&Path>, exe: &Path) -> PathBuf {
+    if let Some(res) = resource_dir {
+        let candidate = res.join("statecraft");
+        if candidate.is_file() {
+            return candidate.canonicalize().unwrap_or(candidate);
+        }
+    }
     // Inside the desktop app's bundle, then beside it (a dev build of the
     // app runs from `target/debug`, next to the CLI), then this binary,
     // which is right when it is the CLI.
-    for dir in exe_dirs_for(&exe) {
-        for candidate in [dir.join("../Resources/statecraft"), dir.join("statecraft")] {
+    for dir in exe_dirs_for(exe) {
+        for res in bundled_resource_dirs_for(&dir) {
+            let candidate = res.join("statecraft");
             if candidate.is_file() {
-                return Some(candidate.canonicalize().unwrap_or(candidate));
+                return candidate.canonicalize().unwrap_or(candidate);
             }
         }
+        let sibling = dir.join("statecraft");
+        if sibling.is_file() {
+            return sibling.canonicalize().unwrap_or(sibling);
+        }
     }
-    Some(exe)
+    exe.to_path_buf()
 }
 
 /// Options passed through to the launcher.
@@ -454,7 +521,36 @@ mod stop_wait_tests {
         let symlink_exe = bin_dir.join("statecraft");
         std::os::unix::fs::symlink(&real_exe, &symlink_exe).unwrap();
 
-        let found = find_bundle_from(None, None, Some(&symlink_exe), Some(&unrelated_cwd)).unwrap();
+        let found = find_bundle_from(None, None, None, Some(&symlink_exe), Some(&unrelated_cwd)).unwrap();
         assert_eq!(found, bundle_dir.canonicalize().unwrap());
+    }
+
+    #[test]
+    fn linux_deb_and_appimage_resource_layout_resolves_bundle_node_and_cli() {
+        let tmp = tempfile::tempdir().unwrap();
+        let usr_bin = tmp.path().join("usr/bin");
+        let usr_lib = tmp.path().join("usr/lib").join(crate::build_info::LOG_DIR_NAME);
+        let bundle_dir = usr_lib.join("local");
+        let node_bin = usr_lib.join("node/bin");
+        std::fs::create_dir_all(&usr_bin).unwrap();
+        std::fs::create_dir_all(&bundle_dir).unwrap();
+        std::fs::create_dir_all(&node_bin).unwrap();
+
+        let tray_exe = usr_bin.join("statecraft-tray");
+        let cli_bin = usr_lib.join("statecraft");
+        std::fs::write(&tray_exe, b"").unwrap();
+        std::fs::write(&cli_bin, b"").unwrap();
+        std::fs::write(node_bin.join("node"), b"").unwrap();
+        std::fs::write(bundle_dir.join("stack.mjs"), b"").unwrap();
+        std::fs::write(bundle_dir.join("manifest.json"), b"{}").unwrap();
+
+        let found_bundle = find_bundle_from(None, None, None, Some(&tray_exe), None).unwrap();
+        assert_eq!(found_bundle, bundle_dir.canonicalize().unwrap());
+
+        let found_node = bundled_node_bin_dir_from(None, &exe_dirs_for(&tray_exe)).unwrap();
+        assert_eq!(found_node.canonicalize().unwrap(), node_bin.canonicalize().unwrap());
+
+        let found_cli = statecraft_bin_from(None, &tray_exe);
+        assert_eq!(found_cli, cli_bin.canonicalize().unwrap());
     }
 }

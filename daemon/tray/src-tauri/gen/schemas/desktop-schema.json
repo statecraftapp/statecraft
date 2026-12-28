@@ -615,10 +615,28 @@
           "markdownDescription": "Enables the current_setup_command command without any pre-configured scope."
         },
         {
+          "description": "Enables the decline_local_agent_writeback command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-decline-local-agent-writeback",
+          "markdownDescription": "Enables the decline_local_agent_writeback command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the detect_installed_editors command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-detect-installed-editors",
+          "markdownDescription": "Enables the detect_installed_editors command without any pre-configured scope."
+        },
+        {
           "description": "Enables the get_local_agent_import command without any pre-configured scope.",
           "type": "string",
           "const": "allow-get-local-agent-import",
           "markdownDescription": "Enables the get_local_agent_import command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the get_local_agent_writeback_diff command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-get-local-agent-writeback-diff",
+          "markdownDescription": "Enables the get_local_agent_writeback_diff command without any pre-configured scope."
         },
         {
           "description": "Enables the get_mode command without any pre-configured scope.",
@@ -729,6 +747,12 @@
           "markdownDescription": "Enables the open_import_run_in_browser command without any pre-configured scope."
         },
         {
+          "description": "Enables the open_in_editor command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-open-in-editor",
+          "markdownDescription": "Enables the open_in_editor command without any pre-configured scope."
+        },
+        {
           "description": "Enables the open_oauth_handoff command without any pre-configured scope.",
           "type": "string",
           "const": "allow-open-oauth-handoff",
@@ -765,10 +789,22 @@
           "markdownDescription": "Enables the register_live_manifest command without any pre-configured scope."
         },
         {
+          "description": "Enables the request_write_back_confirm command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-request-write-back-confirm",
+          "markdownDescription": "Enables the request_write_back_confirm command without any pre-configured scope."
+        },
+        {
           "description": "Enables the resolve_design_system_folder command without any pre-configured scope.",
           "type": "string",
           "const": "allow-resolve-design-system-folder",
           "markdownDescription": "Enables the resolve_design_system_folder command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the resolve_synced_state_file command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-resolve-synced-state-file",
+          "markdownDescription": "Enables the resolve_synced_state_file command without any pre-configured scope."
         },
         {
           "description": "Enables the restart_tray command without any pre-configured scope.",
@@ -945,10 +981,28 @@
           "markdownDescription": "Denies the current_setup_command command without any pre-configured scope."
         },
         {
+          "description": "Denies the decline_local_agent_writeback command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-decline-local-agent-writeback",
+          "markdownDescription": "Denies the decline_local_agent_writeback command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the detect_installed_editors command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-detect-installed-editors",
+          "markdownDescription": "Denies the detect_installed_editors command without any pre-configured scope."
+        },
+        {
           "description": "Denies the get_local_agent_import command without any pre-configured scope.",
           "type": "string",
           "const": "deny-get-local-agent-import",
           "markdownDescription": "Denies the get_local_agent_import command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the get_local_agent_writeback_diff command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-get-local-agent-writeback-diff",
+          "markdownDescription": "Denies the get_local_agent_writeback_diff command without any pre-configured scope."
         },
         {
           "description": "Denies the get_mode command without any pre-configured scope.",
@@ -1059,6 +1113,12 @@
           "markdownDescription": "Denies the open_import_run_in_browser command without any pre-configured scope."
         },
         {
+          "description": "Denies the open_in_editor command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-open-in-editor",
+          "markdownDescription": "Denies the open_in_editor command without any pre-configured scope."
+        },
+        {
           "description": "Denies the open_oauth_handoff command without any pre-configured scope.",
           "type": "string",
           "const": "deny-open-oauth-handoff",
@@ -1095,10 +1155,22 @@
           "markdownDescription": "Denies the register_live_manifest command without any pre-configured scope."
         },
         {
+          "description": "Denies the request_write_back_confirm command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-request-write-back-confirm",
+          "markdownDescription": "Denies the request_write_back_confirm command without any pre-configured scope."
+        },
+        {
           "description": "Denies the resolve_design_system_folder command without any pre-configured scope.",
           "type": "string",
           "const": "deny-resolve-design-system-folder",
           "markdownDescription": "Denies the resolve_design_system_folder command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the resolve_synced_state_file command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-resolve-synced-state-file",
+          "markdownDescription": "Denies the resolve_synced_state_file command without any pre-configured scope."
         },
         {
           "description": "Denies the restart_tray command without any pre-configured scope.",
@@ -1251,10 +1323,22 @@
           "markdownDescription": "Enables the default_window_icon command without any pre-configured scope."
         },
         {
+          "description": "Enables the exit command without any pre-configured scope.",
+          "type": "string",
+          "const": "core:app:allow-exit",
+          "markdownDescription": "Enables the exit command without any pre-configured scope."
+        },
+        {
           "description": "Enables the fetch_data_store_identifiers command without any pre-configured scope.",
           "type": "string",
           "const": "core:app:allow-fetch-data-store-identifiers",
           "markdownDescription": "Enables the fetch_data_store_identifiers command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the fetch_profile_identifiers command without any pre-configured scope.",
+          "type": "string",
+          "const": "core:app:allow-fetch-profile-identifiers",
+          "markdownDescription": "Enables the fetch_profile_identifiers command without any pre-configured scope."
         },
         {
           "description": "Enables the identifier command without any pre-configured scope.",
@@ -1285,6 +1369,12 @@
           "type": "string",
           "const": "core:app:allow-remove-listener",
           "markdownDescription": "Enables the remove_listener command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the remove_profile command without any pre-configured scope.",
+          "type": "string",
+          "const": "core:app:allow-remove-profile",
+          "markdownDescription": "Enables the remove_profile command without any pre-configured scope."
         },
         {
           "description": "Enables the set_app_theme command without any pre-configured scope.",
@@ -1341,10 +1431,22 @@
           "markdownDescription": "Denies the default_window_icon command without any pre-configured scope."
         },
         {
+          "description": "Denies the exit command without any pre-configured scope.",
+          "type": "string",
+          "const": "core:app:deny-exit",
+          "markdownDescription": "Denies the exit command without any pre-configured scope."
+        },
+        {
           "description": "Denies the fetch_data_store_identifiers command without any pre-configured scope.",
           "type": "string",
           "const": "core:app:deny-fetch-data-store-identifiers",
           "markdownDescription": "Denies the fetch_data_store_identifiers command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the fetch_profile_identifiers command without any pre-configured scope.",
+          "type": "string",
+          "const": "core:app:deny-fetch-profile-identifiers",
+          "markdownDescription": "Denies the fetch_profile_identifiers command without any pre-configured scope."
         },
         {
           "description": "Denies the identifier command without any pre-configured scope.",
@@ -1375,6 +1477,12 @@
           "type": "string",
           "const": "core:app:deny-remove-listener",
           "markdownDescription": "Denies the remove_listener command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the remove_profile command without any pre-configured scope.",
+          "type": "string",
+          "const": "core:app:deny-remove-profile",
+          "markdownDescription": "Denies the remove_profile command without any pre-configured scope."
         },
         {
           "description": "Denies the set_app_theme command without any pre-configured scope.",
@@ -1797,10 +1905,10 @@
           "markdownDescription": "Denies the text command without any pre-configured scope."
         },
         {
-          "description": "Default permissions for the plugin, which enables all commands.\n#### This default permission set includes:\n\n- `allow-resolve-directory`\n- `allow-resolve`\n- `allow-normalize`\n- `allow-join`\n- `allow-dirname`\n- `allow-extname`\n- `allow-basename`\n- `allow-is-absolute`",
+          "description": "Default permissions for the plugin, which enables all commands.\n#### This default permission set includes:\n\n- `allow-resolve-directory`\n- `allow-resolve-external-bin`\n- `allow-resolve`\n- `allow-normalize`\n- `allow-join`\n- `allow-dirname`\n- `allow-extname`\n- `allow-basename`\n- `allow-is-absolute`",
           "type": "string",
           "const": "core:path:default",
-          "markdownDescription": "Default permissions for the plugin, which enables all commands.\n#### This default permission set includes:\n\n- `allow-resolve-directory`\n- `allow-resolve`\n- `allow-normalize`\n- `allow-join`\n- `allow-dirname`\n- `allow-extname`\n- `allow-basename`\n- `allow-is-absolute`"
+          "markdownDescription": "Default permissions for the plugin, which enables all commands.\n#### This default permission set includes:\n\n- `allow-resolve-directory`\n- `allow-resolve-external-bin`\n- `allow-resolve`\n- `allow-normalize`\n- `allow-join`\n- `allow-dirname`\n- `allow-extname`\n- `allow-basename`\n- `allow-is-absolute`"
         },
         {
           "description": "Enables the basename command without any pre-configured scope.",
@@ -1851,6 +1959,12 @@
           "markdownDescription": "Enables the resolve_directory command without any pre-configured scope."
         },
         {
+          "description": "Enables the resolve_external_bin command without any pre-configured scope.",
+          "type": "string",
+          "const": "core:path:allow-resolve-external-bin",
+          "markdownDescription": "Enables the resolve_external_bin command without any pre-configured scope."
+        },
+        {
           "description": "Denies the basename command without any pre-configured scope.",
           "type": "string",
           "const": "core:path:deny-basename",
@@ -1899,6 +2013,12 @@
           "markdownDescription": "Denies the resolve_directory command without any pre-configured scope."
         },
         {
+          "description": "Denies the resolve_external_bin command without any pre-configured scope.",
+          "type": "string",
+          "const": "core:path:deny-resolve-external-bin",
+          "markdownDescription": "Denies the resolve_external_bin command without any pre-configured scope."
+        },
+        {
           "description": "Default permissions for the plugin, which enables all commands.\n#### This default permission set includes:\n\n- `allow-close`",
           "type": "string",
           "const": "core:resources:default",
@@ -1917,10 +2037,10 @@
           "markdownDescription": "Denies the close command without any pre-configured scope."
         },
         {
-          "description": "Default permissions for the plugin, which enables all commands.\n#### This default permission set includes:\n\n- `allow-new`\n- `allow-get-by-id`\n- `allow-remove-by-id`\n- `allow-set-icon`\n- `allow-set-menu`\n- `allow-set-tooltip`\n- `allow-set-title`\n- `allow-set-visible`\n- `allow-set-temp-dir-path`\n- `allow-set-icon-as-template`\n- `allow-set-icon-with-as-template`\n- `allow-set-show-menu-on-left-click`",
+          "description": "Default permissions for the plugin, which enables all commands.\n#### This default permission set includes:\n\n- `allow-new`\n- `allow-get-by-id`\n- `allow-remove-by-id`\n- `allow-set-icon`\n- `allow-set-menu`\n- `allow-set-tooltip`\n- `allow-set-title`\n- `allow-set-visible`\n- `allow-set-temp-dir-path`\n- `allow-set-icon-templated`\n- `allow-set-native-icon`\n- `allow-set-show-menu-on-left-click`\n- `allow-set-show-menu-on-right-click`\n- `allow-show-menu`\n- `allow-set-icon-as-template`\n- `allow-set-icon-with-as-template`",
           "type": "string",
           "const": "core:tray:default",
-          "markdownDescription": "Default permissions for the plugin, which enables all commands.\n#### This default permission set includes:\n\n- `allow-new`\n- `allow-get-by-id`\n- `allow-remove-by-id`\n- `allow-set-icon`\n- `allow-set-menu`\n- `allow-set-tooltip`\n- `allow-set-title`\n- `allow-set-visible`\n- `allow-set-temp-dir-path`\n- `allow-set-icon-as-template`\n- `allow-set-icon-with-as-template`\n- `allow-set-show-menu-on-left-click`"
+          "markdownDescription": "Default permissions for the plugin, which enables all commands.\n#### This default permission set includes:\n\n- `allow-new`\n- `allow-get-by-id`\n- `allow-remove-by-id`\n- `allow-set-icon`\n- `allow-set-menu`\n- `allow-set-tooltip`\n- `allow-set-title`\n- `allow-set-visible`\n- `allow-set-temp-dir-path`\n- `allow-set-icon-templated`\n- `allow-set-native-icon`\n- `allow-set-show-menu-on-left-click`\n- `allow-set-show-menu-on-right-click`\n- `allow-show-menu`\n- `allow-set-icon-as-template`\n- `allow-set-icon-with-as-template`"
         },
         {
           "description": "Enables the get_by_id command without any pre-configured scope.",
@@ -1953,6 +2073,12 @@
           "markdownDescription": "Enables the set_icon_as_template command without any pre-configured scope."
         },
         {
+          "description": "Enables the set_icon_templated command without any pre-configured scope.",
+          "type": "string",
+          "const": "core:tray:allow-set-icon-templated",
+          "markdownDescription": "Enables the set_icon_templated command without any pre-configured scope."
+        },
+        {
           "description": "Enables the set_icon_with_as_template command without any pre-configured scope.",
           "type": "string",
           "const": "core:tray:allow-set-icon-with-as-template",
@@ -1965,10 +2091,22 @@
           "markdownDescription": "Enables the set_menu command without any pre-configured scope."
         },
         {
+          "description": "Enables the set_native_icon command without any pre-configured scope.",
+          "type": "string",
+          "const": "core:tray:allow-set-native-icon",
+          "markdownDescription": "Enables the set_native_icon command without any pre-configured scope."
+        },
+        {
           "description": "Enables the set_show_menu_on_left_click command without any pre-configured scope.",
           "type": "string",
           "const": "core:tray:allow-set-show-menu-on-left-click",
           "markdownDescription": "Enables the set_show_menu_on_left_click command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the set_show_menu_on_right_click command without any pre-configured scope.",
+          "type": "string",
+          "const": "core:tray:allow-set-show-menu-on-right-click",
+          "markdownDescription": "Enables the set_show_menu_on_right_click command without any pre-configured scope."
         },
         {
           "description": "Enables the set_temp_dir_path command without any pre-configured scope.",
@@ -1993,6 +2131,12 @@
           "type": "string",
           "const": "core:tray:allow-set-visible",
           "markdownDescription": "Enables the set_visible command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the show_menu command without any pre-configured scope.",
+          "type": "string",
+          "const": "core:tray:allow-show-menu",
+          "markdownDescription": "Enables the show_menu command without any pre-configured scope."
         },
         {
           "description": "Denies the get_by_id command without any pre-configured scope.",
@@ -2025,6 +2169,12 @@
           "markdownDescription": "Denies the set_icon_as_template command without any pre-configured scope."
         },
         {
+          "description": "Denies the set_icon_templated command without any pre-configured scope.",
+          "type": "string",
+          "const": "core:tray:deny-set-icon-templated",
+          "markdownDescription": "Denies the set_icon_templated command without any pre-configured scope."
+        },
+        {
           "description": "Denies the set_icon_with_as_template command without any pre-configured scope.",
           "type": "string",
           "const": "core:tray:deny-set-icon-with-as-template",
@@ -2037,10 +2187,22 @@
           "markdownDescription": "Denies the set_menu command without any pre-configured scope."
         },
         {
+          "description": "Denies the set_native_icon command without any pre-configured scope.",
+          "type": "string",
+          "const": "core:tray:deny-set-native-icon",
+          "markdownDescription": "Denies the set_native_icon command without any pre-configured scope."
+        },
+        {
           "description": "Denies the set_show_menu_on_left_click command without any pre-configured scope.",
           "type": "string",
           "const": "core:tray:deny-set-show-menu-on-left-click",
           "markdownDescription": "Denies the set_show_menu_on_left_click command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the set_show_menu_on_right_click command without any pre-configured scope.",
+          "type": "string",
+          "const": "core:tray:deny-set-show-menu-on-right-click",
+          "markdownDescription": "Denies the set_show_menu_on_right_click command without any pre-configured scope."
         },
         {
           "description": "Denies the set_temp_dir_path command without any pre-configured scope.",
@@ -2065,6 +2227,12 @@
           "type": "string",
           "const": "core:tray:deny-set-visible",
           "markdownDescription": "Denies the set_visible command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the show_menu command without any pre-configured scope.",
+          "type": "string",
+          "const": "core:tray:deny-show-menu",
+          "markdownDescription": "Denies the show_menu command without any pre-configured scope."
         },
         {
           "description": "Default permissions for the plugin.\n#### This default permission set includes:\n\n- `allow-get-all-webviews`\n- `allow-webview-position`\n- `allow-webview-size`\n- `allow-internal-toggle-devtools`",
@@ -2601,6 +2769,12 @@
           "markdownDescription": "Enables the set_fullscreen command without any pre-configured scope."
         },
         {
+          "description": "Enables the set_fullscreen_on_monitor command without any pre-configured scope.",
+          "type": "string",
+          "const": "core:window:allow-set-fullscreen-on-monitor",
+          "markdownDescription": "Enables the set_fullscreen_on_monitor command without any pre-configured scope."
+        },
+        {
           "description": "Enables the set_icon command without any pre-configured scope.",
           "type": "string",
           "const": "core:window:allow-set-icon",
@@ -3067,6 +3241,12 @@
           "type": "string",
           "const": "core:window:deny-set-fullscreen",
           "markdownDescription": "Denies the set_fullscreen command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the set_fullscreen_on_monitor command without any pre-configured scope.",
+          "type": "string",
+          "const": "core:window:deny-set-fullscreen-on-monitor",
+          "markdownDescription": "Denies the set_fullscreen_on_monitor command without any pre-configured scope."
         },
         {
           "description": "Denies the set_icon command without any pre-configured scope.",

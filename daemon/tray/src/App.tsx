@@ -145,9 +145,13 @@ function normalizeOrigin(raw: string | null | undefined): string | null {
   return raw.trim().replace(/\/+$/, '').toLowerCase() || null
 }
 
+const IS_MAC = typeof navigator !== 'undefined' && /Mac/i.test(navigator.userAgent)
+const THIS_MACHINE = IS_MAC ? 'this Mac' : 'this computer'
+const THIS_MACHINE_CAP = IS_MAC ? 'This Mac' : 'This computer'
+
 function compactHomePath(raw: string): string {
-  const macMatch = /^\/Users\/[^/]+(\/.*)$/.exec(raw)
-  if (macMatch) return `~${macMatch[1]}`
+  const homeMatch = /^\/(?:Users|home)\/[^/]+(\/.*)$/.exec(raw)
+  if (homeMatch) return `~${homeMatch[1]}`
   return raw
 }
 
@@ -433,7 +437,7 @@ function Choose({
     <DesktopChrome>
       <FirstUseStep
         heading="Choose where Statecraft runs"
-        lede="Run everything locally on this Mac, or connect to a Statecraft server hosted by a team."
+        lede={`Run everything locally on ${THIS_MACHINE}, or connect to a Statecraft server hosted by a team.`}
       >
         <Stack as="form" onSubmit={submit} gap={5}>
           <Stack gap={3} role="radiogroup" aria-label="Deployment mode">
@@ -444,10 +448,10 @@ function Choose({
             >
               <Stack gap={1}>
                 <Text as="div" size="base" weight="medium">
-                  Use Statecraft on this Mac
+                  Use Statecraft on {THIS_MACHINE}
                 </Text>
                 <Text as="div" size="sm" tone="secondary" lineHeight="normal">
-                  Database, agent worker, and synced project files stay on this Mac. No
+                  Database, agent worker, and synced project files stay on {THIS_MACHINE}. No
                   account needed.
                 </Text>
               </Stack>
@@ -608,8 +612,8 @@ function ConfirmThisMac({
   return (
     <DesktopChrome>
       <FirstUseStep
-        heading="Use Statecraft on this Mac?"
-        lede="Stops syncing with the team server and launches the local Statecraft stack on this Mac."
+        heading={`Use Statecraft on ${THIS_MACHINE}?`}
+        lede={`Stops syncing with the team server and launches the local Statecraft stack on ${THIS_MACHINE}.`}
         onBack={onCancel}
       >
         <Card
@@ -634,7 +638,7 @@ function ConfirmThisMac({
                     }
                   }}
                 >
-                  {busy ? 'Switching…' : 'Use Statecraft on this Mac'}
+                  {busy ? 'Switching…' : `Use Statecraft on ${THIS_MACHINE}`}
                 </Button>
               </Row>
             </>
@@ -642,7 +646,7 @@ function ConfirmThisMac({
         >
           <Stack gap={2.5}>
             <Text as="p" size="sm" tone="secondary" lineHeight="relaxed">
-              This Mac will sign out of{' '}
+              {THIS_MACHINE_CAP} will sign out of{' '}
               <Text as="strong" weight="medium" tone="primary">
                 {info.serverHost ?? 'the team server'}
               </Text>
@@ -1430,7 +1434,7 @@ function Team({
 
             <SettingsSection
               title="Deployment"
-              help="Switch servers, return to running Statecraft locally on this Mac, or sign out."
+              help={`Switch servers, return to running Statecraft locally on ${THIS_MACHINE}, or sign out.`}
             >
               <ControlRow>
                 <Row gap={2} wrap grow justify="between">
@@ -1439,7 +1443,7 @@ function Team({
                       Join a different server…
                     </Button>
                     <Button variant="secondary" onClick={onUseThisMac}>
-                      Use Statecraft on this Mac…
+                      Use Statecraft on {THIS_MACHINE}…
                     </Button>
                   </Row>
                   {signedIn ? (

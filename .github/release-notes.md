@@ -1,15 +1,7 @@
-## Highlights in v3.4.0
+## Highlights in v3.5.0
 
-### CodeMirror 6 `CodePanel` & Formatting
-- Replaced `react-simple-code-editor` with a Chalk/Iron-native **CodeMirror 6** editor featuring unified Yjs undo/redo, cursor-preserving external sync, JSX & Vue syntax support, on-demand `Cmd+F` search, clickable jump-to-line errors, and design-system-aware component/prop/token autocomplete.
-- Added always-visible titlebar actions for **Word Wrap**, **`data-pid`-safe lazy-loaded Prettier Format**, **Copy**, and **Open in IDE / Reveal in Finder**.
-
-### Debugging & Runtime Error Loop
-- Added sanitized end-to-end stack trace and React/Vue component-stack capture across canvas frames, editor error cards, backend render status, and daemon `_status.md`, stripping query tokens and capping payload size.
-- Built a Sucrase-based `StateLiveProvider` and expanded runtime error hints for minified React errors, missing contexts/providers, invalid element types, hook loops, and Vue render errors.
-
-### Handoff, Canvas, Inspector & Onboarding Ergonomics
-- Added an **inline write-back diff viewer** (`DiffViewer`) during local handoff review, scoped remembered target folders with durable root authorization, in-modal scope switching (`<HandoffScopeField>`), and local IDE launching.
-- Added safe external JSX/Vue clipboard paste with synchronous `BANNED_GLOBALS` validation, curated native HTML attribute schemas in the Inspector, per-row prop clear `×`, `+ Add prop`, interactive `VariantClassesEditor`, and `✦ Attach to chat`.
-- Added local-mode BYO LLM key / Ollama and direct `statecraft.yaml` onboarding fallbacks, and retired legacy `src/App.css` and `src/index.css`.
-
+### Linux Desktop App (`.deb` and `.AppImage`)
+- Added native Linux x86_64 desktop app releases (`Statecraft-linux-x86_64.deb` and `Statecraft-linux-x86_64.AppImage`) built on Ubuntu 22.04 (glibc 2.35+) with bundled local stack, Node runtime, and `statecraft` CLI.
+- Added Linux single-instance & `statecraft://` deep-link forwarding, in-place `exec` restart with PATH re-enrichment, high-contrast tray icon, and graceful quit-on-close when no StatusNotifierWatcher tray host is running.
+- Added non-recursive `inotify` watching for live design-system repositories on Linux (skipping `node_modules/`, `.git/`, `target/`, and other build caches, dynamically watching newly created subdirectories, and surfacing actionable `fs.inotify.max_user_watches` diagnostics).
+- Added rootless user-owned CLI symlink install/uninstall in `$XDG_BIN_HOME` / `~/.local/bin`, AppImage ephemeral FUSE mount guards for CLI and MCP setup, actionable `*.localhost` DNS diagnostics, and platform-neutral copy across the desktop shell and editor.

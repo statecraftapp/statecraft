@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-request-write-back-confirm"
+description = "Enables the request_write_back_confirm command without any pre-configured scope."
+commands.allow = ["request_write_back_confirm"]
+
+[[permission]]
+identifier = "deny-request-write-back-confirm"
+description = "Denies the request_write_back_confirm command without any pre-configured scope."
+commands.deny = ["request_write_back_confirm"]

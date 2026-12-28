@@ -13,6 +13,7 @@ import { buildRunPhases, runStatusFromPhases } from '../components/outbound/runS
 import { errorBeyondStatus, firstLine } from '../components/imports/runStatus';
 import { RepoMark } from '../components/runs/RepoMark';
 import { isDesktop } from '../lib/desktop';
+import { isMacPlatform } from '../lib/platformKeys';
 import { canManageLocalMachine, revealInFinder } from '../lib/localMachine';
 import {
   bindDesignSystemFolder,
@@ -292,7 +293,7 @@ function Detail({
         </Button>
         {root ? (
           <Button variant="primary" onClick={() => void revealInFinder(root).catch(() => {})}>
-            {isDesktop() ? 'Reveal in Finder' : 'Show in folder'}
+            {isMacPlatform() ? 'Reveal in Finder' : 'Show in folder'}
           </Button>
         ) : null}
       </Row>

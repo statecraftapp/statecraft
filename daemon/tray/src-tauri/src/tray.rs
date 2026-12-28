@@ -29,13 +29,21 @@ const ORANGE_RGB: (u8, u8, u8) = (0xff, 0x95, 0x00);
 /// update-available because sync is actually blocked.
 const RED_RGB: (u8, u8, u8) = (0xff, 0x3b, 0x30);
 
+/// High-contrast light tint used on non-macOS panels (Linux AppIndicator /
+/// StatusNotifierItem ignores template mode, so a monochrome black icon
+/// disappears on dark panels).
+#[cfg(not(target_os = "macos"))]
+const LIGHT_RGB: (u8, u8, u8) = (0xf2, 0xf2, 0xf7);
+
 /// Cache for the recolored icon variants. Computed lazily on first access
 /// so the startup path stays cheap even if the tray never needs to show
 /// an attention state. `Arc` so we can hand cheap clones to
-/// `Image::from_bytes_owned` without reallocating the RGBA buffer.
+/// `Image::new` without reallocating the RGBA buffer.
 struct AttentionIcons {
     orange: (Arc<Vec<u8>>, u32, u32),
     red: (Arc<Vec<u8>>, u32, u32),
+    #[cfg(not(target_os = "macos"))]
+    light: (Arc<Vec<u8>>, u32, u32),
 }
 
 static ATTENTION_ICONS: OnceLock<AttentionIcons> = OnceLock::new();
@@ -44,7 +52,23 @@ fn attention_icons() -> &'static AttentionIcons {
     ATTENTION_ICONS.get_or_init(|| AttentionIcons {
         orange: recolor(ORANGE_RGB).expect("recoloring tray icon (orange)"),
         red: recolor(RED_RGB).expect("recoloring tray icon (red)"),
+        #[cfg(not(target_os = "macos"))]
+        light: recolor(LIGHT_RGB).expect("recoloring tray icon (light)"),
     })
+}
+
+/// Default tray icon: monochrome template PNG on macOS, high-contrast light
+/// variant on Linux/other platforms where template recoloring is unsupported.
+pub fn default_tray_icon() -> Image<'static> {
+    #[cfg(target_os = "macos")]
+    {
+        tauri::include_image!("icons/tray/trayIcon@2x.png")
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let (bytes, w, h) = &attention_icons().light;
+        Image::new(bytes.as_slice(), *w, *h)
+    }
 }
 
 /// Decode the base PNG and replace every non-transparent pixel's RGB with
@@ -196,8 +220,13 @@ pub async fn rebuild_menu(app: &AppHandle, state: &Arc<AppState>) -> Result<()> 
     }
 
     items.push(Box::new(PredefinedMenuItem::separator(app)?));
+    let local_switch_label = if cfg!(target_os = "macos") {
+        "Use Statecraft on this Mac…"
+    } else {
+        "Use Statecraft on this computer…"
+    };
     let (switch_id, switch_label) = match mode {
-        crate::state::Mode::TeamServer => ("use_this_mac", "Use Statecraft on this Mac…"),
+        crate::state::Mode::TeamServer => ("use_this_mac", local_switch_label),
         _ => ("join_team", "Join a team server…"),
     };
     items.push(Box::new(MenuItem::with_id(
@@ -235,13 +264,16 @@ pub async fn rebuild_menu(app: &AppHandle, state: &Arc<AppState>) -> Result<()> 
         if snap.auth_expired {
             let (bytes, w, h) = &attention_icons().red;
             tray.set_icon(Some(Image::new(bytes, *w, *h)))?;
+            #[cfg(target_os = "macos")]
             tray.set_icon_as_template(false)?;
         } else if watcher_needs_attention {
             let (bytes, w, h) = &attention_icons().orange;
             tray.set_icon(Some(Image::new(bytes, *w, *h)))?;
+            #[cfg(target_os = "macos")]
             tray.set_icon_as_template(false)?;
         } else {
-            tray.set_icon(Some(tauri::include_image!("icons/tray/trayIcon@2x.png")))?;
+            tray.set_icon(Some(default_tray_icon()))?;
+            #[cfg(target_os = "macos")]
             tray.set_icon_as_template(true)?;
         }
         // With color signaling on the icon itself, the title hack is

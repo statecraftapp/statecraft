@@ -153,7 +153,7 @@ export function AccountDesktopRoute() {
           description={
             available ? (
               <>
-                Settings for running Statecraft on {desktop ? 'this Mac' : 'this computer'} —
+                Settings for running Statecraft on {isMacPlatform() ? 'this Mac' : 'this computer'} —
                 where projects sync to disk, the command-line tool, and background file sync.
               </>
             ) : (
@@ -370,12 +370,12 @@ export function AccountDesktopRoute() {
               {desktop && localMode && (
                 <SettingsSection
                   title="Deployment"
-                  help="Statecraft is running locally on this Mac. Connect to a shared team server to collaborate and sync its projects to a separate folder."
+                  help={`Statecraft is running locally on ${isMacPlatform() ? 'this Mac' : 'this computer'}. Connect to a shared team server to collaborate and sync its projects to a separate folder.`}
                 >
                   <ControlRow>
                     <Row grow gap={2}>
                       <StatusDot tone="success">{null}</StatusDot>
-                      <Text size="sm">Running on this Mac</Text>
+                      <Text size="sm">Running on {isMacPlatform() ? 'this Mac' : 'this computer'}</Text>
                     </Row>
                     <Button
                       variant="secondary"

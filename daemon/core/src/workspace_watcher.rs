@@ -101,6 +101,12 @@ impl WorkspaceFolderWatcher {
 
         let rt = tokio::runtime::Handle::current();
 
+        #[cfg(target_os = "linux")]
+        let debouncer_weak: Arc<std::sync::OnceLock<std::sync::Weak<Mutex<Debouncer<RecommendedWatcher, RecommendedCache>>>>> =
+            Arc::new(std::sync::OnceLock::new());
+        #[cfg(target_os = "linux")]
+        let debouncer_weak_for_cb = Arc::clone(&debouncer_weak);
+
         let debouncer_inner = new_debouncer(
             Duration::from_millis(150),
             None,
@@ -109,7 +115,14 @@ impl WorkspaceFolderWatcher {
                     Ok(e) => e,
                     Err(errs) => {
                         for err in errs {
-                            warn!("ws watcher error: {err}");
+                            if matches!(err.kind, notify::ErrorKind::MaxFilesWatch) {
+                                warn!(
+                                    "ws watcher hit OS inotify watch limit — \
+                                     increase fs.inotify.max_user_watches: {err}"
+                                );
+                            } else {
+                                warn!("ws watcher error: {err}");
+                            }
                         }
                         return;
                     }
@@ -117,9 +130,37 @@ impl WorkspaceFolderWatcher {
                 let engine = Arc::clone(&engine_for_cb);
                 let local_roots = Arc::clone(&local_roots_for_cb);
                 let sync_root = Arc::clone(&sync_root_for_cb);
+                #[cfg(target_os = "linux")]
+                let debouncer_weak = Arc::clone(&debouncer_weak_for_cb);
                 rt.spawn(async move {
                     for ev in events {
+                        #[cfg(target_os = "linux")]
+                        let maybe_new_dir = should_watch_linux_dir_event(&ev.kind);
                         for path in &ev.paths {
+                            #[cfg(target_os = "linux")]
+                            if maybe_new_dir && path.is_dir() {
+                                let repo_root = {
+                                    let map = lock_recover(&local_roots);
+                                    repo_root_for_path(&map, path)
+                                };
+                                if let Some(root) = repo_root {
+                                    if path != &root && !is_ignored_repo_dir(&root, path) {
+                                        if let Some(deb) =
+                                            debouncer_weak.get().and_then(|w| w.upgrade())
+                                        {
+                                            let mut guard = lock_recover(&deb);
+                                            if let Err(err) =
+                                                watch_repo_root_linux(&mut guard, path)
+                                            {
+                                                warn!(
+                                                    "[ws-watcher] watching new subdir {} failed: {err:#}",
+                                                    path.display()
+                                                );
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                             // Catch panics per path so one failure logs and does not abort the batch.
                             let fut = std::panic::AssertUnwindSafe(handle_path(
                                 Arc::clone(&engine),
@@ -147,6 +188,8 @@ impl WorkspaceFolderWatcher {
         .context("creating ws debouncer")?;
 
         let debouncer: SharedDebouncer = Arc::new(Mutex::new(debouncer_inner));
+        #[cfg(target_os = "linux")]
+        let _ = debouncer_weak.set(Arc::downgrade(&debouncer));
 
         lock_recover(&debouncer)
             .watch(&folder, RecursiveMode::NonRecursive)
@@ -265,6 +308,126 @@ fn reconcile_diff(
     diff
 }
 
+#[cfg(any(target_os = "linux", test))]
+fn should_watch_linux_dir_event(kind: &notify::EventKind) -> bool {
+    matches!(
+        kind,
+        notify::EventKind::Create(_)
+            | notify::EventKind::Modify(notify::event::ModifyKind::Name(_))
+    )
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn repo_root_for_path(map: &HashMap<PathBuf, String>, path: &Path) -> Option<PathBuf> {
+    let mut best: Option<(usize, PathBuf)> = None;
+    for root in map.keys() {
+        if path.starts_with(root) {
+            let depth = root.components().count();
+            if best.as_ref().map(|(d, _)| depth > *d).unwrap_or(true) {
+                best = Some((depth, root.clone()));
+            }
+        }
+    }
+    best.map(|(_, r)| r)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn is_ignored_repo_dir(repo_root: &Path, path: &Path) -> bool {
+    let rel = path.strip_prefix(repo_root).unwrap_or(path);
+    rel.components().any(|c| {
+        let Some(name) = c.as_os_str().to_str() else {
+            return false;
+        };
+        IGNORED_DIR_NAMES.contains(&name) || name == "target"
+    })
+}
+
+/// Register OS watches for a live design-system repository root.
+///
+/// On macOS, FSEvents uses a single stream for the whole tree, so
+/// `RecursiveMode::Recursive` is cheap. On Linux, `inotify` allocates one watch
+/// descriptor per subdirectory; blindly recursing into `node_modules/` and
+/// `.git/` exhausts `fs.inotify.max_user_watches` (`ENOSPC`). We therefore walk
+/// the tree on Linux skipping `IGNORED_DIR_NAMES` (plus `target`) and register
+/// `RecursiveMode::NonRecursive` watches on each remaining directory.
+fn watch_repo_root(
+    debouncer: &mut Debouncer<RecommendedWatcher, RecommendedCache>,
+    root: &Path,
+) -> Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        watch_repo_root_linux(debouncer, root)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        debouncer
+            .watch(root, RecursiveMode::Recursive)
+            .with_context(|| format!("watching {}", root.display()))
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn watch_repo_root_linux(
+    debouncer: &mut Debouncer<RecommendedWatcher, RecommendedCache>,
+    root: &Path,
+) -> Result<()> {
+    let walker = ignore::WalkBuilder::new(root)
+        .hidden(false)
+        .git_ignore(false)
+        .git_global(false)
+        .git_exclude(false)
+        .parents(false)
+        .follow_links(false)
+        .filter_entry(|entry| {
+            if entry.depth() == 0 {
+                return true;
+            }
+            if !entry.file_type().is_some_and(|ft| ft.is_dir()) {
+                return false;
+            }
+            let Some(name) = entry.file_name().to_str() else {
+                return true;
+            };
+            !IGNORED_DIR_NAMES.contains(&name) && name != "target"
+        })
+        .build();
+
+    let mut watched = 0usize;
+    for entry in walker {
+        let Ok(entry) = entry else {
+            continue;
+        };
+        if !entry.file_type().is_some_and(|ft| ft.is_dir()) {
+            continue;
+        }
+        if let Err(err) = debouncer.watch(entry.path(), RecursiveMode::NonRecursive) {
+            if matches!(err.kind, notify::ErrorKind::MaxFilesWatch) {
+                anyhow::bail!(
+                    "watching {} hit the OS inotify watch limit after {watched} directories. \
+                     Increase fs.inotify.max_user_watches (e.g. `sudo sysctl fs.inotify.max_user_watches=524288`): {err}",
+                    root.display()
+                );
+            }
+            // Subdirectory may have vanished mid-walk; only fail if the root itself fails.
+            if entry.depth() == 0 {
+                return Err(anyhow::Error::new(err)
+                    .context(format!("watching {}", root.display())));
+            }
+            debug!(
+                "[ws-watcher] skipping subdir {} during linux watch walk: {err}",
+                entry.path().display()
+            );
+            continue;
+        }
+        watched += 1;
+    }
+    debug!(
+        "[ws-watcher] registered {watched} non-recursive inotify watch(es) under {}",
+        root.display()
+    );
+    Ok(())
+}
+
 /// Sync `local_roots` to the registry. OS watches for dropped roots are left
 /// in place (`notify` has no stable cross-platform per-path unwatch, and
 /// unmapped events are dropped).
@@ -314,8 +477,10 @@ fn reconcile_local_roots(
             }
             continue;
         }
-        let watch_result = lock_recover(&debouncer)
-            .watch(root, RecursiveMode::Recursive);
+        let watch_result = {
+            let mut guard = lock_recover(&debouncer);
+            watch_repo_root(&mut guard, root)
+        };
         match watch_result {
             Ok(()) => {
                 lock_recover(&local_roots).insert(root.clone(), slug.clone());
@@ -795,6 +960,40 @@ mod tests {
             Some("outer".to_string()),
         );
         assert_eq!(slug_for_path(&map, Path::new("/elsewhere/file.ts")), None);
+    }
+
+    #[test]
+    fn linux_dir_watch_gates_event_kinds_and_relative_ignored_dirs() {
+        assert!(should_watch_linux_dir_event(&notify::EventKind::Create(
+            notify::event::CreateKind::Folder
+        )));
+        assert!(should_watch_linux_dir_event(&notify::EventKind::Modify(
+            notify::event::ModifyKind::Name(notify::event::RenameMode::To)
+        )));
+        assert!(!should_watch_linux_dir_event(&notify::EventKind::Modify(
+            notify::event::ModifyKind::Metadata(notify::event::MetadataKind::WriteTime)
+        )));
+        assert!(!should_watch_linux_dir_event(&notify::EventKind::Remove(
+            notify::event::RemoveKind::Folder
+        )));
+
+        // A repo living under a parent folder named `build` or `target` must still
+        // watch new non-ignored subdirectories inside the repo.
+        let repo = Path::new("/home/alice/build/my-ds");
+        let map = roots(&[("/home/alice/build/my-ds", "my-ds")]);
+        assert_eq!(
+            repo_root_for_path(&map, Path::new("/home/alice/build/my-ds/src/ui")).as_deref(),
+            Some(repo)
+        );
+        assert!(!is_ignored_repo_dir(repo, Path::new("/home/alice/build/my-ds/src/ui")));
+        assert!(is_ignored_repo_dir(
+            repo,
+            Path::new("/home/alice/build/my-ds/node_modules/pkg")
+        ));
+        assert!(is_ignored_repo_dir(
+            repo,
+            Path::new("/home/alice/build/my-ds/target/debug")
+        ));
     }
 }
 

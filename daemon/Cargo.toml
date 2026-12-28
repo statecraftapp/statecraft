@@ -3,7 +3,7 @@ resolver = "2"
 members = ["core", "cli", "tray/src-tauri"]
 
 [workspace.package]
-version = "3.4.0"
+version = "3.5.0"
 edition = "2021"
 license = "MIT"
 publish = false
@@ -52,13 +52,13 @@ uuid = { version = "1", features = ["v4"] }
 # address rules read input the same way in Rust and TypeScript.
 url = "2"
 yrs = "0.26"
-keyring = "3"
 tauri = { version = "2", features = ["tray-icon", "macos-private-api"] }
 tauri-build = { version = "2", features = [] }
 tauri-plugin-deep-link = "2"
 tauri-plugin-dialog = "2"
 tauri-plugin-opener = "2"
 tauri-plugin-shell = "2"
+tauri-plugin-single-instance = { version = "2", features = ["deep-link"] }
 sha2 = "0.10"
 semver = "1"
 image = { version = "0.25", default-features = false, features = ["png"] }

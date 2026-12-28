@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState, type ReactNode } from 'react';
 import { ClaudeMark, CursorMark } from '../icons/AgentMarks';
 import { ErrorBanner } from '../ErrorBanner';
 import { useErrorState } from '../../hooks/useErrorState';
+import { translateLocalError } from '../../utils/errorMessages';
 import {
   getMcpStatus,
   installMcpClient,
@@ -107,7 +108,7 @@ export function McpCodingAgentsCard({
   const [mcp, setMcp] = useState<McpSetupStatus | null>(null);
   const [installingId, setInstallingId] = useState<string | null>(null);
   const [justInstalledId, setJustInstalledId] = useState<string | null>(null);
-  const { error, handleError, clearError } = useErrorState();
+  const { error, setError, clearError } = useErrorState();
 
   const applyStatus = useCallback(
     (next: McpSetupStatus) => {
@@ -134,7 +135,7 @@ export function McpCodingAgentsCard({
       applyStatus(next);
       setJustInstalledId(clientId);
     } catch (e) {
-      handleError(e, 'Could not configure coding agent');
+      setError(translateLocalError(e, 'Could not configure coding agent'));
     } finally {
       setInstallingId(null);
     }
