@@ -134,21 +134,29 @@ impl WorkspaceFolderWatcher {
                 let debouncer_weak = Arc::clone(&debouncer_weak_for_cb);
                 rt.spawn(async move {
                     for ev in events {
+                        #[cfg(target_os = "linux")]
+                        let maybe_new_dir = should_watch_linux_dir_event(&ev.kind);
                         for path in &ev.paths {
                             #[cfg(target_os = "linux")]
-                            if path.is_dir() && !is_ignored_repo_dir(path) {
-                                let in_repo = {
+                            if maybe_new_dir && path.is_dir() {
+                                let repo_root = {
                                     let map = lock_recover(&local_roots);
-                                    slug_for_path(&map, path).is_some()
+                                    repo_root_for_path(&map, path)
                                 };
-                                if in_repo {
-                                    if let Some(deb) = debouncer_weak.get().and_then(|w| w.upgrade()) {
-                                        let mut guard = lock_recover(&deb);
-                                        if let Err(err) = watch_repo_root_linux(&mut guard, path) {
-                                            warn!(
-                                                "[ws-watcher] watching new subdir {} failed: {err:#}",
-                                                path.display()
-                                            );
+                                if let Some(root) = repo_root {
+                                    if path != &root && !is_ignored_repo_dir(&root, path) {
+                                        if let Some(deb) =
+                                            debouncer_weak.get().and_then(|w| w.upgrade())
+                                        {
+                                            let mut guard = lock_recover(&deb);
+                                            if let Err(err) =
+                                                watch_repo_root_linux(&mut guard, path)
+                                            {
+                                                warn!(
+                                                    "[ws-watcher] watching new subdir {} failed: {err:#}",
+                                                    path.display()
+                                                );
+                                            }
                                         }
                                     }
                                 }
@@ -300,9 +308,33 @@ fn reconcile_diff(
     diff
 }
 
-#[cfg(target_os = "linux")]
-fn is_ignored_repo_dir(path: &Path) -> bool {
-    path.components().any(|c| {
+#[cfg(any(target_os = "linux", test))]
+fn should_watch_linux_dir_event(kind: &notify::EventKind) -> bool {
+    matches!(
+        kind,
+        notify::EventKind::Create(_)
+            | notify::EventKind::Modify(notify::event::ModifyKind::Name(_))
+    )
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn repo_root_for_path(map: &HashMap<PathBuf, String>, path: &Path) -> Option<PathBuf> {
+    let mut best: Option<(usize, PathBuf)> = None;
+    for root in map.keys() {
+        if path.starts_with(root) {
+            let depth = root.components().count();
+            if best.as_ref().map(|(d, _)| depth > *d).unwrap_or(true) {
+                best = Some((depth, root.clone()));
+            }
+        }
+    }
+    best.map(|(_, r)| r)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn is_ignored_repo_dir(repo_root: &Path, path: &Path) -> bool {
+    let rel = path.strip_prefix(repo_root).unwrap_or(path);
+    rel.components().any(|c| {
         let Some(name) = c.as_os_str().to_str() else {
             return false;
         };
@@ -928,6 +960,40 @@ mod tests {
             Some("outer".to_string()),
         );
         assert_eq!(slug_for_path(&map, Path::new("/elsewhere/file.ts")), None);
+    }
+
+    #[test]
+    fn linux_dir_watch_gates_event_kinds_and_relative_ignored_dirs() {
+        assert!(should_watch_linux_dir_event(&notify::EventKind::Create(
+            notify::event::CreateKind::Folder
+        )));
+        assert!(should_watch_linux_dir_event(&notify::EventKind::Modify(
+            notify::event::ModifyKind::Name(notify::event::RenameMode::To)
+        )));
+        assert!(!should_watch_linux_dir_event(&notify::EventKind::Modify(
+            notify::event::ModifyKind::Metadata(notify::event::MetadataKind::WriteTime)
+        )));
+        assert!(!should_watch_linux_dir_event(&notify::EventKind::Remove(
+            notify::event::RemoveKind::Folder
+        )));
+
+        // A repo living under a parent folder named `build` or `target` must still
+        // watch new non-ignored subdirectories inside the repo.
+        let repo = Path::new("/home/alice/build/my-ds");
+        let map = roots(&[("/home/alice/build/my-ds", "my-ds")]);
+        assert_eq!(
+            repo_root_for_path(&map, Path::new("/home/alice/build/my-ds/src/ui")).as_deref(),
+            Some(repo)
+        );
+        assert!(!is_ignored_repo_dir(repo, Path::new("/home/alice/build/my-ds/src/ui")));
+        assert!(is_ignored_repo_dir(
+            repo,
+            Path::new("/home/alice/build/my-ds/node_modules/pkg")
+        ));
+        assert!(is_ignored_repo_dir(
+            repo,
+            Path::new("/home/alice/build/my-ds/target/debug")
+        ));
     }
 }
 

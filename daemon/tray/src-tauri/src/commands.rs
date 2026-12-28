@@ -1446,7 +1446,7 @@ pub fn read_manifest_slug(manifest_path: String) -> Result<Option<String>, Strin
 fn is_running_from_appimage() -> bool {
     #[cfg(target_os = "linux")]
     {
-        std::env::var_os("APPIMAGE").is_some()
+        std::env::var_os("APPIMAGE").is_some_and(|v| !v.is_empty())
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -1635,6 +1635,14 @@ pub fn install_mcp(
     app: AppHandle,
     client: Option<String>,
 ) -> Result<statecraft_sync_core::mcp_config::McpSetupStatus, String> {
+    if is_running_from_appimage() && !statecraft_sync_core::build_info::cli_install_path().is_file()
+    {
+        return Err(
+            "Cannot configure MCP from a temporary AppImage mount. Install the Statecraft \
+             .deb package or the standalone Linux CLI archive instead."
+                .to_string(),
+        );
+    }
     let cli_source = resolve_cli_source(&app);
     statecraft_sync_core::mcp_config::install(client.as_deref(), cli_source.as_deref())
         .map_err(|e| format!("{e:#}"))
@@ -2675,7 +2683,9 @@ pub async fn restart_tray(
             .map(PathBuf::from)
             .or_else(|| std::env::current_exe().ok());
         if let Some(exe) = target {
-            let err = std::process::Command::new(&exe).exec();
+            let err = std::process::Command::new(&exe)
+                .env_remove(statecraft_sync_core::macos_env::PATH_ENRICHED_ENV)
+                .exec();
             tracing::error!("restart_tray: exec({}) failed: {err}", exe.display());
             return Err(format!("Failed to restart Statecraft: {err}"));
         }
