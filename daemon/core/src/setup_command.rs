@@ -540,8 +540,8 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path();
         write(dir, "package.json", r#"{"name":"x"}"#);
-        let m = manifest(dir, "install:\n  installCommand: echo one && echo two 1>&2\n");
-        let cmd = find_allowed(&m, "echo one && echo two 1>&2", dir).unwrap();
+        let m = manifest(dir, "install:\n  installCommand: echo one&&echo two>&2\n");
+        let cmd = find_allowed(&m, "echo one&&echo two>&2", dir).unwrap();
         let mut lines = Vec::new();
         let ok = run(&cmd, &m, |l| lines.push(l.to_string())).await.unwrap();
         assert!(ok);

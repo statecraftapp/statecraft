@@ -406,7 +406,7 @@ mod tests {
         .unwrap();
 
         let found = resolve_synced_state_file_in(&root, "proj_1", "st_cart").unwrap();
-        assert_eq!(found, project.join("states/cart.tsx").canonicalize().unwrap());
+        assert_eq!(found, dunce::canonicalize(project.join("states/cart.tsx")).unwrap());
         assert_eq!(resolve_synced_state_file_in(&root, "proj_1", "st_removed"), None);
         assert_eq!(resolve_synced_state_file_in(&root, "proj_1", "st_removing"), None);
         assert_eq!(resolve_synced_state_file_in(&root, "proj_1", "st_escape"), None);

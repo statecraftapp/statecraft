@@ -696,7 +696,30 @@ fn folder_id(path: &Path) -> Option<String> {
         let made = meta.created().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok());
         Some(format!("{}-{}", meta.ino(), made.map_or(0, |d| d.as_nanos())))
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::{
+            GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_FLAG_BACKUP_SEMANTICS,
+        };
+        let file = std::fs::OpenOptions::new()
+            .access_mode(0)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(path)
+            .ok()?;
+        let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: `file` is an open Win32 directory handle and `info` is a valid out-pointer.
+        let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle() as _, &mut info) };
+        if ok == 0 {
+            return None;
+        }
+        let index = ((info.nFileIndexHigh as u64) << 32) | (info.nFileIndexLow as u64);
+        let created = ((info.ftCreationTime.dwHighDateTime as u64) << 32)
+            | (info.ftCreationTime.dwLowDateTime as u64);
+        Some(format!("{:x}-{:x}-{:x}", info.dwVolumeSerialNumber, index, created))
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = path;
         None

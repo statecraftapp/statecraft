@@ -80,14 +80,20 @@ pub fn is_dangerous_import_root(path: &Path) -> bool {
             "ProgramFiles",
             "ProgramFiles(x86)",
             "ProgramData",
-            "APPDATA",
-            "LOCALAPPDATA",
         ] {
             if let Some(val) = std::env::var_os(var) {
                 let b_norm = norm(Path::new(&val));
                 if !b_norm.is_empty()
                     && (p_norm == b_norm || p_norm.starts_with(&format!("{b_norm}\\")))
                 {
+                    return true;
+                }
+            }
+        }
+        for var in ["APPDATA", "LOCALAPPDATA", "TEMP", "TMP"] {
+            if let Some(val) = std::env::var_os(var) {
+                let b_norm = norm(Path::new(&val));
+                if !b_norm.is_empty() && p_norm == b_norm {
                     return true;
                 }
             }

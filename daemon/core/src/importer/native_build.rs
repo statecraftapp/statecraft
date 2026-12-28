@@ -705,11 +705,12 @@ pub(super) fn unbuilt_workspace_package(text: &str, install_cwd: &Path, config_r
     };
     // Absolute paths through `node_modules`, to a file that does not exist.
     for token in text.split(|c: char| c.is_whitespace() || matches!(c, '\'' | '"' | '`' | '(' | ')')) {
-        let Some(idx) = token.rfind("/node_modules/") else { continue };
-        if !token.starts_with('/') || Path::new(token).exists() {
+        let norm = token.replace('\\', "/");
+        let Some(idx) = norm.rfind("/node_modules/") else { continue };
+        if !Path::new(token).is_absolute() || Path::new(token).exists() {
             continue;
         }
-        let Some(name) = package_name(&token[idx + "/node_modules/".len()..]) else { continue };
+        let Some(name) = package_name(&norm[idx + "/node_modules/".len()..]) else { continue };
         let dir = Path::new(&token[..idx]).join("node_modules").join(&name);
         if own_folder(&dir) {
             return Some(name);

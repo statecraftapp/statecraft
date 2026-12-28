@@ -1103,7 +1103,7 @@ pub fn load_manifest_with_root(path: &Path, root: Option<&Path>) -> Result<Manif
                 .iter()
                 .map(|pat| {
                     let p = Path::new(pat);
-                    if p.is_absolute() {
+                    if p.is_absolute() || pat.starts_with('/') {
                         pat.clone()
                     } else {
                         manifest_dir
@@ -4062,7 +4062,7 @@ mod tests {
         let tw = m.tailwind_build.expect("tailwind.build parsed");
         assert_eq!(tw.content.len(), 2);
         assert!(tw.content[0].contains("packages/ui/src/**/*.tsx"));
-        assert!(tw.content[0].starts_with('/'));
+        assert!(Path::new(&tw.content[0]).is_absolute(), "{}", tw.content[0]);
         assert_eq!(tw.content[1], "/absolute/path/**/*.tsx");
     }
 
