@@ -124,7 +124,7 @@ pub(crate) fn cli_install_path_for(
     std::path::PathBuf::from("/usr/local/bin").join(CLI_BIN_NAME)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod cli_install_path_tests {
     use super::*;
     use std::path::Path;

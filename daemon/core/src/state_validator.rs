@@ -379,7 +379,8 @@ impl PersistentValidator {
     }
 
     async fn kill_and_reap(&mut self) {
-        let _ = self.child.kill().await;
+        let _ = self.child.start_kill();
+        let _ = timeout(Duration::from_secs(2), self.child.wait()).await;
     }
 }
 

@@ -2597,8 +2597,16 @@ mod manifest_pm_pin_tests {
     fn the_pin_script_runs_the_named_version_through_corepack() {
         let scratch = tempfile::tempdir().unwrap();
         let dir = write_pm_pin_shim(scratch.path(), "pnpm", "10.33.0").unwrap();
-        let script = std::fs::read_to_string(dir.join("pnpm")).unwrap();
-        assert_eq!(script, "#!/bin/sh\nexec corepack pnpm@10.33.0 \"$@\"\n");
+        #[cfg(windows)]
+        {
+            let script = std::fs::read_to_string(dir.join("pnpm.cmd")).unwrap();
+            assert_eq!(script, "@echo off\r\ncorepack pnpm@10.33.0 %*\r\n");
+        }
+        #[cfg(not(windows))]
+        {
+            let script = std::fs::read_to_string(dir.join("pnpm")).unwrap();
+            assert_eq!(script, "#!/bin/sh\nexec corepack pnpm@10.33.0 \"$@\"\n");
+        }
     }
 }
 
