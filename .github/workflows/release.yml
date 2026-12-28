@@ -544,6 +544,12 @@ jobs:
           SETUP="$(ls daemon/target/release/bundle/nsis/*-setup.exe | head -n 1)"
           cp "$SETUP" release-assets/Statecraft-windows-x86_64-setup.exe
 
+      - name: Smoke-test Windows installer, local stack, and CLI archive
+        shell: pwsh
+        env:
+          VERSION: ${{ env.VERSION }}
+        run: node scripts/local/smoke-test-windows.mjs
+
       - name: Upload Windows release artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
