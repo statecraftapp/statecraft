@@ -133,7 +133,7 @@
     "@types/react": "^18.3.12",
     "@types/react-dom": "^18.3.1",
     "@types/ws": "^8.5.12",
-    "@vitejs/plugin-react": "^4.7.0",
+    "@vitejs/plugin-react": "^6.4.0",
     "@vue/compiler-dom": "3.5.47",
     "autoprefixer": "^10.7.1",
     "chokidar": "^5.0.0",
