@@ -16,6 +16,7 @@ import type {
   CustomAdapterPending,
 } from '../../store/designSystemContextTypes'
 import { isDesktop } from '../../lib/desktop'
+import { isMacPlatform } from '../../lib/platformKeys'
 import {
   listLiveDesignSystems,
   localMachineShelfTitle,
@@ -234,11 +235,12 @@ export function OnThisMacDesignSystems({
   }
 
   const desktop = isDesktop()
+  const mac = isMacPlatform()
   const localMode = runtimeConfig().localMode
   const shelfTitle = localMachineShelfTitle()
 
   const onUnregister = async (row: LiveDsRow) => {
-    const place = desktop ? 'this Mac' : 'this computer'
+    const place = mac ? 'this Mac' : 'this computer'
     const keepCopy = localMode
       ? 'The last published bundle stays in the workspace — this only stops watching and rebuilding from the local repository.'
       : 'The design system stays on the server for collaborators — this only stops rebuilding from the local repository.'
@@ -270,7 +272,7 @@ export function OnThisMacDesignSystems({
             <Badge tone="accent">{desktop ? 'Desktop app' : 'Local'}</Badge>
           </Row>
           <Text as="p" size="xs" tone="secondary" maxWidth={560}>
-            Design systems built live from a repository on {desktop ? 'this Mac' : 'this computer'}.
+            Design systems built live from a repository on {mac ? 'this Mac' : 'this computer'}.
             Edit source files and save — the canvas rebuilds automatically from{' '}
             <code>statecraft.yaml</code>.
           </Text>
@@ -471,7 +473,7 @@ function OnThisMacRow({
               <RowMenuItem
                 label={
                   row.repoRootExists
-                    ? isDesktop()
+                    ? isMacPlatform()
                       ? 'Open repo in Finder'
                       : 'Open repo folder'
                     : 'Repo moved — locate'

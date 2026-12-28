@@ -16,6 +16,7 @@
 // code, under its deny-list, gitignore pruning and manifest-derived write
 // scope, and the path never reaches Backend.
 import { isDesktop } from './desktop'
+import { isMacPlatform } from './platformKeys'
 import * as desktop from './desktopBridge'
 import type { FolderBinding, FolderRunKind } from './desktopBridge'
 import { runtimeConfig } from './runtimeConfig'
@@ -34,7 +35,7 @@ export function canImportFolder(): boolean {
 
 /** Where the folder is read from or written to, for copy. */
 export function folderImportPlace(): string {
-  return isDesktop() ? 'this Mac' : 'this computer'
+  return isMacPlatform() ? 'this Mac' : 'this computer'
 }
 
 export function isBrowserLocal(): boolean {

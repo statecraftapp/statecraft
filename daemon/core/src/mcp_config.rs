@@ -13,11 +13,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
 #[cfg(not(feature = "dev"))]
-const SYMLINK_PATH: &str = "/usr/local/bin/statecraft";
-#[cfg(feature = "dev")]
-const SYMLINK_PATH: &str = "/usr/local/bin/statecraft-dev";
-
-#[cfg(not(feature = "dev"))]
 const FALLBACK_COMMAND: &str = "statecraft";
 #[cfg(feature = "dev")]
 const FALLBACK_COMMAND: &str = "statecraft-dev";
@@ -241,7 +236,7 @@ pub fn resolve_mcp_command(explicit_bin: Option<&Path>) -> String {
     let source = explicit_bin
         .map(Path::to_path_buf)
         .or_else(crate::local_stack::statecraft_bin);
-    let symlink = Path::new(SYMLINK_PATH);
+    let symlink = crate::build_info::cli_install_path();
 
     if symlink.is_file() {
         match source.as_ref() {
@@ -249,11 +244,11 @@ pub fn resolve_mcp_command(explicit_bin: Option<&Path>) -> String {
                 if let (Ok(sym_canon), Ok(src_canon)) = (symlink.canonicalize(), src.canonicalize())
                 {
                     if sym_canon == src_canon {
-                        return SYMLINK_PATH.to_string();
+                        return symlink.display().to_string();
                     }
                 }
             }
-            None => return SYMLINK_PATH.to_string(),
+            None => return symlink.display().to_string(),
         }
     }
 
@@ -272,7 +267,7 @@ fn is_configured_command_usable(cmd: &str) -> bool {
     if trimmed.contains('/') || trimmed.contains('\\') {
         Path::new(trimmed).is_file()
     } else {
-        find_on_path(trimmed).is_some() || Path::new(SYMLINK_PATH).is_file()
+        find_on_path(trimmed).is_some() || crate::build_info::cli_install_path().is_file()
     }
 }
 

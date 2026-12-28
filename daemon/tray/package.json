@@ -12,7 +12,8 @@
     "build:cli:dev": "cargo build --release --manifest-path ../cli/Cargo.toml --bin statecraft --features dev",
     "build:dev": "npm run build:cli:dev && cargo tauri build --features dev --config src-tauri/tauri.dev.conf.json",
     "tauri:dev:dev": "npm run build:cli:dev && cargo tauri dev --features dev --config src-tauri/tauri.dev.conf.json",
-    "build:local": "npm --prefix ../.. run build:local && node ../../scripts/local/fetch-node.mjs && npm run build:cli:prod && cargo tauri build"
+    "build:local": "npm --prefix ../.. run build:local && node ../../scripts/local/fetch-node.mjs && npm run build:cli:prod && cargo tauri build",
+    "build:local:linux": "npm --prefix ../.. run build:local && node ../../scripts/local/fetch-node.mjs && npm run build:cli:prod && APPIMAGE_EXTRACT_AND_RUN=1 NO_STRIP=true npx tauri build --bundles deb,appimage"
   },
   "dependencies": {
     "@tauri-apps/api": "^2.13.0",

@@ -74,6 +74,46 @@ pub fn ensure_path_for_tooling() {
     });
 }
 
+/// Linux GUI-only PATH enrichment (called from `daemon/tray` before spawning
+/// threads or child processes; never called from `daemon/cli`).
+///
+/// Desktop launchers (.desktop files) often inherit a minimal `PATH` without
+/// `~/.local/bin`, `~/.nvm`, `~/.local/share/fnm`, `~/.volta/bin`, `~/.bun/bin`,
+/// or `~/.cargo/bin`. Unlike macOS, we **append** missing fallback directories
+/// after existing `PATH` entries and never spawn a blocking login shell, so
+/// active terminal/Nix/version-manager environments are never overridden.
+pub fn ensure_linux_gui_path() {
+    #[cfg(target_os = "linux")]
+    {
+        if std::env::var_os(PATH_ENRICHED_ENV).is_some_and(|v| v == "1") {
+            return;
+        }
+        let current_os = std::env::var_os("PATH").unwrap_or_default();
+        let mut paths: Vec<PathBuf> = std::env::split_paths(&current_os).collect();
+        let mut extra: Vec<PathBuf> = Vec::new();
+        if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+            extra.push(home.join(".local/bin"));
+            extra.push(home.join(".volta/bin"));
+            extra.push(home.join(".bun/bin"));
+            extra.push(home.join(".cargo/bin"));
+        }
+        for dir in version_manager_node_dirs() {
+            extra.push(PathBuf::from(dir));
+        }
+        extra.push(PathBuf::from("/usr/local/bin"));
+        for dir in extra {
+            if dir.is_dir() && !paths.contains(&dir) {
+                paths.push(dir);
+            }
+        }
+        if let Ok(joined) = std::env::join_paths(paths) {
+            // SAFETY: called once at startup in main() before spawning threads.
+            std::env::set_var("PATH", joined);
+            std::env::set_var(PATH_ENRICHED_ENV, "1");
+        }
+    }
+}
+
 /// Set once `PATH` has been enriched, so child processes can skip the probe.
 /// The local stack passes it through to its children.
 pub const PATH_ENRICHED_ENV: &str = "STATECRAFT_PATH_ENRICHED";

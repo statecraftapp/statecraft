@@ -78,16 +78,24 @@ fn main() {
 
     // macOS apps launched from Finder / dock / open(1) inherit a minimal
     // PATH that doesn't include user-installed Node (Homebrew, nvm, fnm,
-    // Volta, etc.). Without this enrichment, every kind:live build fails
-    // with "Node.js not found" even though the user has Node installed.
-    // No-op on non-macOS targets.
+    // Volta, etc.). On Linux, desktop launchers (.desktop) similarly omit
+    // ~/.local/bin and version-manager dirs; we append them after existing
+    // PATH entries without spawning a login shell. Both run strictly here
+    // while single-threaded before Tauri/GTK/Tokio threads start.
     statecraft_sync_core::macos_env::ensure_path_for_tooling();
+    statecraft_sync_core::macos_env::ensure_linux_gui_path();
     // The Node runtime this app carries goes LAST on PATH: design-system
     // builds should use the user's own Node when they have one (a repo may pin
     // a version), and fall back to ours when they have none.
     if let Some(bin) = statecraft_sync_core::local_stack::bundled_node_bin_dir() {
-        let path = std::env::var("PATH").unwrap_or_default();
-        std::env::set_var("PATH", format!("{path}:{}", bin.display()));
+        let existing = std::env::var_os("PATH").unwrap_or_default();
+        let mut paths: Vec<std::path::PathBuf> = std::env::split_paths(&existing).collect();
+        if !paths.contains(&bin) {
+            paths.push(bin);
+        }
+        if let Ok(joined) = std::env::join_paths(paths) {
+            std::env::set_var("PATH", joined);
+        }
     }
 
     // Identify the build variant up-front so terminal launches (for
@@ -100,6 +108,22 @@ fn main() {
     );
 
     tauri::Builder::default()
+        // Must be registered first: on Linux/Windows, clicking a deep link or
+        // re-launching from the app menu starts a second process; this plugin
+        // forwards deep links to `on_open_url` and wakes the existing instance.
+        .plugin(tauri_plugin_single_instance::init(|app, argv, _cwd| {
+            let scheme_prefix = format!(
+                "{}://",
+                statecraft_sync_core::build_info::DEEP_LINK_SCHEME
+            );
+            let is_deep_link = argv
+                .iter()
+                .skip(1)
+                .any(|arg| arg.starts_with(&scheme_prefix));
+            if !is_deep_link {
+                let _ = commands::show_main_window_inner(app.clone());
+            }
+        }))
         .plugin(tauri_plugin_deep_link::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
@@ -171,6 +195,13 @@ fn main() {
             commands::open_import_run_in_browser,
         ])
         .setup(|app| {
+            // Register Tauri's resolved resource directory strictly in-process
+            // so `local_stack` finds bundled `local/`, `node/`, and `statecraft`
+            // across macOS (.app) and Linux (.deb / .AppImage) layouts.
+            if let Ok(res_dir) = app.path().resource_dir() {
+                statecraft_sync_core::local_stack::set_resource_dir(res_dir);
+            }
+
             // Register the deep-link handler as early as possible: on macOS
             // the OS may deliver a cold-start URL (app launched via
             // statecraft://... from Finder) before `setup()` returns. The
@@ -183,6 +214,16 @@ fn main() {
                     handle_deep_link_url(&deep_link_handle, &url);
                 }
             });
+            // On Linux, `.deb` installs register the URL scheme via the system
+            // `.desktop` file; calling `register_all()` there would shadow it
+            // with a leftover `~/.local/share/applications/` entry. Only
+            // register dynamically for AppImage or debug builds.
+            #[cfg(target_os = "linux")]
+            if std::env::var_os("APPIMAGE").is_some() || cfg!(debug_assertions) {
+                if let Err(err) = app.deep_link().register_all() {
+                    tracing::debug!("deep-link: register_all failed: {err}");
+                }
+            }
             // Cold-start case on Linux/Windows (macOS goes through the
             // RunEvent::Opened path above). Harmless to call on macOS too:
             // `get_current` will be None there if the app started without
@@ -194,54 +235,19 @@ fn main() {
                 }
             }
 
-            // macOS: run as a regular Dock app. Earlier builds started as
-            // Accessory (tray-only, no Dock slot) and only briefly promoted
-            // to Regular while the settings window was visible. The tray has
-            // since grown into a first-class UI (folder chooser, importer
-            // wizard, per-project sync status) that benefits from Dock-icon
-            // discovery and Cmd+Tab. The tray icon still works; it's
-            // independent of activation policy.
-
-            // Intercept close to hide instead of quitting (macOS quits on last window closed,
-            // which would kill sync). Config keeps `visible: false` until this handler is wired.
-            if let Some(window) = app.get_webview_window("main") {
-                let app_handle = app.handle().clone();
-                window.on_window_event(move |event| match event {
-                    WindowEvent::CloseRequested { api, .. } => {
-                        api.prevent_close();
-                        if let Some(w) = app_handle.get_webview_window("main") {
-                            let _ = w.hide();
-                        }
-                    }
-                    _ => {}
-                });
-
-                // Show the local splash bundle first so WKWebView paints immediately while
-                // `load_editor` probes reachability and navigates to the editor origin (runtime
-                // navigation keeps the dev/prod `build_info` feature flag authoritative).
-                // Maximize before showing so the editor fills any display; config width/height
-                // remain the un-maximized restore size.
-                let _ = window.maximize();
-                let _ = window.show();
-                let _ = window.set_focus();
-            }
-
             // Build the initial tray menu. The menu content is rebuilt on
-            // state changes via tray::rebuild_menu.
+            // state changes via tray::rebuild_menu. On Linux environments
+            // without a StatusNotifier/AppIndicator host (e.g. minimal WMs or
+            // headless CI), tray creation can fail; degrade gracefully instead
+            // of aborting startup.
             let quit_item = MenuItem::with_id(app, "quit", "Quit Statecraft", true, None::<&str>)?;
             let show_main_item =
                 MenuItem::with_id(app, "show_main", "Show Statecraft", true, None::<&str>)?;
             let menu = Menu::with_items(app, &[&show_main_item, &quit_item])?;
 
-            // macOS menu-bar template image: monochrome PNG that the system
-            // auto-recolors for light/dark/menu-open. We embed the 44×44
-            // (@2x) PNG and tell macOS it's a template via
-            // icon_as_template(true).
-            let tray_icon = tauri::include_image!("icons/tray/trayIcon@2x.png");
-
-            let _tray = TrayIconBuilder::with_id("main")
-                .icon(tray_icon)
-                .icon_as_template(true)
+            #[allow(unused_mut)]
+            let mut tray_builder = TrayIconBuilder::with_id("main")
+                .icon(tray::default_tray_icon())
                 .menu(&menu)
                 .show_menu_on_left_click(true)
                 .on_menu_event(|app, event| match event.id().as_ref() {
@@ -284,8 +290,45 @@ fn main() {
                     other => {
                         tracing::debug!("unhandled tray menu id: {other}");
                     }
-                })
-                .build(app)?;
+                });
+            #[cfg(target_os = "macos")]
+            {
+                tray_builder = tray_builder.icon_as_template(true);
+            }
+            let tray_available = match tray_builder.build(app) {
+                Ok(_) => true,
+                Err(err) => {
+                    tracing::warn!(
+                        "system tray unavailable ({err}); closing the main window will quit"
+                    );
+                    false
+                }
+            };
+
+            // Intercept close to hide instead of quitting when a system tray is
+            // present so sync keeps running. If no tray exists (e.g. a trayless
+            // Linux WM), let close quit normally so the app isn't stranded.
+            if let Some(window) = app.get_webview_window("main") {
+                let app_handle = app.handle().clone();
+                window.on_window_event(move |event| match event {
+                    WindowEvent::CloseRequested { api, .. } if tray_available => {
+                        api.prevent_close();
+                        if let Some(w) = app_handle.get_webview_window("main") {
+                            let _ = w.hide();
+                        }
+                    }
+                    _ => {}
+                });
+
+                // Show the local splash bundle first so the webview paints immediately while
+                // `load_editor` probes reachability and navigates to the editor origin (runtime
+                // navigation keeps the dev/prod `build_info` feature flag authoritative).
+                // Maximize before showing so the editor fills any display; config width/height
+                // remain the un-maximized restore size.
+                let _ = window.maximize();
+                let _ = window.show();
+                let _ = window.set_focus();
+            }
 
             // Kick off the sync runtime. If we're already signed in and a
             // folder is saved, engines start immediately. If bootstrap

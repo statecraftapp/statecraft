@@ -17,7 +17,7 @@ afterEach(() => {
   delete g.window;
 });
 
-const UPDATE = /Update the Statecraft Mac app to version 3/;
+const UPDATE = /Update the Statecraft desktop app to version 3/;
 
 test('a version 2 Mac app without the folder commands is told to update', async () => {
   fakeMacApp((cmd) => {

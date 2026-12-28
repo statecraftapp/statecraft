@@ -24,7 +24,7 @@ import type {
  */
 export class DesktopAppOutdatedError extends Error {
   constructor(cmd: string) {
-    super('Update the Statecraft Mac app to version 3 to do this.')
+    super('Update the Statecraft desktop app to version 3 to do this.')
     this.name = 'DesktopAppOutdatedError'
     this.command = cmd
   }

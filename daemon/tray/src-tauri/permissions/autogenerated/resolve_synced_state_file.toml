@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-resolve-synced-state-file"
+description = "Enables the resolve_synced_state_file command without any pre-configured scope."
+commands.allow = ["resolve_synced_state_file"]
+
+[[permission]]
+identifier = "deny-resolve-synced-state-file"
+description = "Denies the resolve_synced_state_file command without any pre-configured scope."
+commands.deny = ["resolve_synced_state_file"]

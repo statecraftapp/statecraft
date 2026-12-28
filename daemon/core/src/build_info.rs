@@ -70,3 +70,69 @@ pub const DEEP_LINK_SCHEME: &str = "statecraft";
 
 #[cfg(feature = "dev")]
 pub const DEEP_LINK_SCHEME: &str = "statecraft-dev";
+
+/// Binary name for the installed CLI symlink. Prod and dev use distinct names
+/// so both builds can coexist on PATH.
+#[cfg(not(feature = "dev"))]
+pub const CLI_BIN_NAME: &str = "statecraft";
+
+#[cfg(feature = "dev")]
+pub const CLI_BIN_NAME: &str = "statecraft-dev";
+
+/// Target path for the user-installed CLI symlink.
+///
+/// - macOS: `/usr/local/bin/statecraft` (or `statecraft-dev`)
+/// - Linux: `$XDG_BIN_HOME/statecraft` (only when `XDG_BIN_HOME` is an absolute
+///   path per the XDG spec), otherwise `$HOME/.local/bin/statecraft` (requires
+///   no root/polkit elevation).
+pub fn cli_install_path() -> std::path::PathBuf {
+    #[cfg(target_os = "macos")]
+    {
+        std::path::PathBuf::from("/usr/local/bin").join(CLI_BIN_NAME)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        cli_install_path_for(
+            std::env::var_os("XDG_BIN_HOME").map(std::path::PathBuf::from).as_deref(),
+            directories::BaseDirs::new().map(|b| b.home_dir().to_path_buf()).as_deref(),
+        )
+    }
+}
+
+#[cfg(any(not(target_os = "macos"), test))]
+pub(crate) fn cli_install_path_for(
+    xdg_bin_home: Option<&std::path::Path>,
+    home_dir: Option<&std::path::Path>,
+) -> std::path::PathBuf {
+    if let Some(xdg) = xdg_bin_home.filter(|p| p.is_absolute()) {
+        return xdg.join(CLI_BIN_NAME);
+    }
+    if let Some(home) = home_dir {
+        return home.join(".local").join("bin").join(CLI_BIN_NAME);
+    }
+    std::path::PathBuf::from("/usr/local/bin").join(CLI_BIN_NAME)
+}
+
+#[cfg(test)]
+mod cli_install_path_tests {
+    use super::*;
+    use std::path::Path;
+
+    #[test]
+    fn prefers_absolute_xdg_bin_home() {
+        let p = cli_install_path_for(Some(Path::new("/custom/bin")), Some(Path::new("/home/alice")));
+        assert_eq!(p, Path::new("/custom/bin").join(CLI_BIN_NAME));
+    }
+
+    #[test]
+    fn ignores_relative_xdg_bin_home() {
+        let p = cli_install_path_for(Some(Path::new("./bin")), Some(Path::new("/home/alice")));
+        assert_eq!(p, Path::new("/home/alice/.local/bin").join(CLI_BIN_NAME));
+    }
+
+    #[test]
+    fn defaults_to_dot_local_bin_under_home() {
+        let p = cli_install_path_for(None, Some(Path::new("/home/alice")));
+        assert_eq!(p, Path::new("/home/alice/.local/bin").join(CLI_BIN_NAME));
+    }
+}

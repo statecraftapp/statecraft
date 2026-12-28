@@ -293,9 +293,17 @@ fn watch_folder(
     debouncer: &mut Debouncer<RecommendedWatcher, RecommendedCache>,
     folder: &Path,
 ) -> Result<()> {
-    debouncer
-        .watch(folder, RecursiveMode::Recursive)
-        .with_context(|| format!("watching {}", folder.display()))
+    debouncer.watch(folder, RecursiveMode::Recursive).map_err(|err| {
+        if matches!(err.kind, notify::ErrorKind::MaxFilesWatch) {
+            anyhow::anyhow!(
+                "watching {} hit the OS file-watch limit (inotify max_user_watches). \
+                 Increase fs.inotify.max_user_watches (e.g. `sudo sysctl fs.inotify.max_user_watches=524288`): {err}",
+                folder.display()
+            )
+        } else {
+            anyhow::Error::new(err).context(format!("watching {}", folder.display()))
+        }
+    })
 }
 
 /// Periodically probe the watcher via a canary write; on stall, rescan all

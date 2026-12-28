@@ -43,8 +43,8 @@
       "icons/icon.ico"
     ],
     "category": "DeveloperTool",
-    "shortDescription": "Statecraft, running on your Mac",
-    "longDescription": "Statecraft runs on this Mac: the editor, the database and the agents, with your projects synced to a local folder you can edit with any editor or coding agent.",
+    "shortDescription": "Statecraft, running on your computer",
+    "longDescription": "Statecraft runs on this computer: the editor, the database and the agents, with your projects synced to a local folder you can edit with any editor or coding agent.",
     "resources": {
       "../../target/release/statecraft": "statecraft",
       "../../../dist-local/": "local/",
@@ -55,6 +55,19 @@
       "exceptionDomain": "localhost",
       "signingIdentity": null,
       "entitlements": null
+    },
+    "linux": {
+      "deb": {
+        "depends": [
+          "libwebkit2gtk-4.1-0",
+          "libgtk-3-0",
+          "libayatana-appindicator3-1 | libappindicator3-1",
+          "xdg-utils"
+        ]
+      },
+      "appimage": {
+        "bundleMediaFramework": false
+      }
     }
   },
   "plugins": {
