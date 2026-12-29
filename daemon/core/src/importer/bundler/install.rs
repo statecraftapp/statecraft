@@ -511,7 +511,9 @@ pub fn resolve_toolchain(install_cwd: &Path, install: &InstallOverrides) -> Resu
 
 /// Probe `node --version` so a missing Node is reported before install or build.
 pub fn probe_node_version() -> Result<String, ImportError> {
-    match std::process::Command::new("node").arg("--version").output() {
+    let mut cmd = std::process::Command::new("node");
+    crate::process_registry::configure_no_window_std(&mut cmd);
+    match cmd.arg("--version").output() {
         Ok(out) if out.status.success() => {
             Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
         }
@@ -682,16 +684,24 @@ pub(crate) fn shared_toolchain_root() -> Result<PathBuf, ImportError> {
 /// npm binary used to install Statecraft's own build tools (Vite, plugins,
 /// `build.extraPackages`): bundled desktop npm if present, else `npm` on PATH.
 pub(crate) fn statecraft_npm() -> PathBuf {
+    #[cfg(windows)]
+    let name = "npm.cmd";
+    #[cfg(not(windows))]
+    let name = "npm";
     match crate::local_stack::bundled_node_bin_dir() {
-        Some(bin) if bin.join("npm").is_file() => bin.join("npm"),
-        _ => PathBuf::from("npm"),
+        Some(bin) if bin.join(name).is_file() => bin.join(name),
+        _ => PathBuf::from(name),
     }
 }
 
 /// Bundled desktop Corepack binary, if present.
 pub(super) fn statecraft_corepack() -> Option<PathBuf> {
+    #[cfg(windows)]
+    let name = "corepack.cmd";
+    #[cfg(not(windows))]
+    let name = "corepack";
     crate::local_stack::bundled_node_bin_dir()
-        .map(|bin| bin.join("corepack"))
+        .map(|bin| bin.join(name))
         .filter(|p| p.is_file())
 }
 
@@ -799,7 +809,7 @@ pub(super) fn link_scratch_toolchain(scratch: &Path, target: &Path) -> Result<()
     #[cfg(unix)]
     let made = std::os::unix::fs::symlink(target, &link);
     #[cfg(windows)]
-    let made = std::os::windows::fs::symlink_dir(target, &link);
+    let made = junction::create(target, &link);
     made.map_err(failed)
 }
 
@@ -1031,11 +1041,11 @@ pub(super) async fn run_scratch_pnpm_install(
         c.arg("pnpm");
         c
     } else if corepack_available() {
-        let mut c = Command::new("corepack");
+        let mut c = Command::new(if cfg!(windows) { "corepack.cmd" } else { "corepack" });
         c.arg("pnpm");
         c
     } else {
-        Command::new("pnpm")
+        Command::new(if cfg!(windows) { "pnpm.cmd" } else { "pnpm" })
     };
     cmd.args(["install", "--prefer-offline", "--ignore-scripts"])
         .current_dir(scratch)
@@ -1676,16 +1686,24 @@ pub(super) async fn run_pinned_pm_install(
 pub(super) fn write_pm_pin_shim(scratch: &Path, pm: &str, version: &str) -> Option<PathBuf> {
     let dir = scratch.join("pm-pin");
     fs::create_dir_all(&dir).ok()?;
-    let shim = dir.join(pm);
-    fs::write(
-        &shim,
-        format!("#!/bin/sh\nexec corepack {pm}@{version} \"$@\"\n"),
-    )
-    .ok()?;
-    #[cfg(unix)]
+    #[cfg(windows)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&shim, fs::Permissions::from_mode(0o755)).ok()?;
+        let shim = dir.join(format!("{pm}.cmd"));
+        fs::write(&shim, format!("@echo off\r\ncorepack {pm}@{version} %*\r\n")).ok()?;
+    }
+    #[cfg(not(windows))]
+    {
+        let shim = dir.join(pm);
+        fs::write(
+            &shim,
+            format!("#!/bin/sh\nexec corepack {pm}@{version} \"$@\"\n"),
+        )
+        .ok()?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&shim, fs::Permissions::from_mode(0o755)).ok()?;
+        }
     }
     Some(dir)
 }
@@ -2589,8 +2607,16 @@ mod manifest_pm_pin_tests {
     fn the_pin_script_runs_the_named_version_through_corepack() {
         let scratch = tempfile::tempdir().unwrap();
         let dir = write_pm_pin_shim(scratch.path(), "pnpm", "10.33.0").unwrap();
-        let script = std::fs::read_to_string(dir.join("pnpm")).unwrap();
-        assert_eq!(script, "#!/bin/sh\nexec corepack pnpm@10.33.0 \"$@\"\n");
+        #[cfg(windows)]
+        {
+            let script = std::fs::read_to_string(dir.join("pnpm.cmd")).unwrap();
+            assert_eq!(script, "@echo off\r\ncorepack pnpm@10.33.0 %*\r\n");
+        }
+        #[cfg(not(windows))]
+        {
+            let script = std::fs::read_to_string(dir.join("pnpm")).unwrap();
+            assert_eq!(script, "#!/bin/sh\nexec corepack pnpm@10.33.0 \"$@\"\n");
+        }
     }
 }
 

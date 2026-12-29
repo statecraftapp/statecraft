@@ -24,6 +24,7 @@ use super::{
 /// How long a cancelled agent's group has to exit after SIGTERM before it gets
 /// SIGKILL. With the 1 second check for a cancel in Statecraft
 /// (`CANCEL_POLL`), every process is gone within about 4 seconds of Cancel.
+#[cfg(unix)]
 const AGENT_STOP_GRACE: std::time::Duration = std::time::Duration::from_secs(3);
 
 /// How long the agent's output is still read after an agent working on a
@@ -507,7 +508,17 @@ pub(super) async fn run_cli_subprocess(
     on_update: Option<Arc<dyn Fn(&LocalAgentRunSnapshot) + Send + Sync>>,
     own_process_group: bool,
 ) -> LocalAgentRunSnapshot {
+    #[cfg(windows)]
+    let mut cmd = if let Some(js) = resolve_windows_npm_cmd_js(cli_bin) {
+        let mut c = Command::new("node");
+        c.arg(js);
+        c
+    } else {
+        Command::new(cli_bin)
+    };
+    #[cfg(not(windows))]
     let mut cmd = Command::new(cli_bin);
+    crate::process_registry::configure_no_window(&mut cmd);
     cmd.current_dir(folder)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -1176,3 +1187,65 @@ pub(super) fn finalize_task_verdict(
         }
     }
 }
+
+/// Parse an npm-generated Windows `.cmd` shim (e.g. `%APPDATA%\npm\claude.cmd`
+/// or `codex.cmd`) to find the underlying JS entrypoint referenced via
+/// `%dp0%\...`. Spawning `node <script.js>` directly avoids `cmd.exe` and
+/// Rust's CVE-2024-24576 `InvalidInput` rejection of multi-line prompts passed
+/// to `.cmd` / `.bat` files.
+#[cfg(any(windows, test))]
+fn resolve_windows_npm_cmd_js(cmd_path: &Path) -> Option<std::path::PathBuf> {
+    let ext = cmd_path.extension()?.to_str()?;
+    if !ext.eq_ignore_ascii_case("cmd") && !ext.eq_ignore_ascii_case("bat") {
+        return None;
+    }
+    let dir = cmd_path.parent()?;
+    let contents = std::fs::read_to_string(cmd_path).ok()?;
+    for line in contents.lines().rev() {
+        let Some(pos) = line.find("%dp0%") else {
+            continue;
+        };
+        let rest = &line[pos + "%dp0%".len()..];
+        let end = rest.find(['"', '\r', '\n']).unwrap_or(rest.len());
+        let rel = rest[..end].trim_start_matches(['\\', '/']);
+        if rel.ends_with(".js") || rel.ends_with(".mjs") || rel.ends_with(".cjs") {
+            let candidate = dir.join(rel.replace('\\', std::path::MAIN_SEPARATOR_STR));
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod windows_cmd_shim_tests {
+    use super::*;
+
+    #[test]
+    fn resolves_js_entrypoint_from_npm_cmd_shim() {
+        let dir = tempfile::tempdir().unwrap();
+        let js = dir.path().join("node_modules/@anthropic-ai/claude-code/cli.js");
+        std::fs::create_dir_all(js.parent().unwrap()).unwrap();
+        std::fs::write(&js, "console.log('hi');\n").unwrap();
+
+        let shim = dir.path().join("claude.cmd");
+        std::fs::write(
+            &shim,
+            "@ECHO off\r\n\
+             GOTO start\r\n\
+             :find_dp0\r\n\
+             SET dp0=%~dp0\r\n\
+             EXIT /b\r\n\
+             :start\r\n\
+             SETLOCAL\r\n\
+             CALL :find_dp0\r\n\
+             \"%_prog%\"  \"%dp0%\\node_modules\\@anthropic-ai\\claude-code\\cli.js\" %*\r\n",
+        )
+        .unwrap();
+
+        assert_eq!(resolve_windows_npm_cmd_js(&shim), Some(js));
+        assert_eq!(resolve_windows_npm_cmd_js(&dir.path().join("claude.exe")), None);
+    }
+}
+

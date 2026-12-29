@@ -219,6 +219,7 @@ async fn run_check(
     // Bare `node`, not `node_manager::build_command`: this embedded script targets
     // Node 18+, and a repo's older pinned Node should not break our own check.
     let mut cmd = Command::new("node");
+    crate::process_registry::configure_no_window(&mut cmd);
     cmd.arg(&bundle_path)
         .arg("--stdin-json")
         .stdin(Stdio::piped())

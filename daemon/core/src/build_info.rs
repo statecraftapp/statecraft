@@ -90,7 +90,18 @@ pub fn cli_install_path() -> std::path::PathBuf {
     {
         std::path::PathBuf::from("/usr/local/bin").join(CLI_BIN_NAME)
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
+    {
+        let base = std::env::var_os("LOCALAPPDATA")
+            .map(std::path::PathBuf::from)
+            .or_else(|| {
+                directories::BaseDirs::new()
+                    .map(|b| b.home_dir().join("AppData").join("Local"))
+            })
+            .unwrap_or_else(|| std::path::PathBuf::from("."));
+        base.join(LOG_DIR_NAME).join(format!("{CLI_BIN_NAME}.exe"))
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         cli_install_path_for(
             std::env::var_os("XDG_BIN_HOME").map(std::path::PathBuf::from).as_deref(),
@@ -99,7 +110,7 @@ pub fn cli_install_path() -> std::path::PathBuf {
     }
 }
 
-#[cfg(any(not(target_os = "macos"), test))]
+#[cfg(any(not(any(target_os = "macos", target_os = "windows")), test))]
 pub(crate) fn cli_install_path_for(
     xdg_bin_home: Option<&std::path::Path>,
     home_dir: Option<&std::path::Path>,
@@ -113,7 +124,7 @@ pub(crate) fn cli_install_path_for(
     std::path::PathBuf::from("/usr/local/bin").join(CLI_BIN_NAME)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod cli_install_path_tests {
     use super::*;
     use std::path::Path;

@@ -39,6 +39,7 @@ fn a_failed_resync_prints_only_a_json_record_on_stdout() {
     let out = Command::new(env!("CARGO_BIN_EXE_statecraft"))
         .args(["project", "resync", "acme/checkout", "--json"])
         .env("HOME", home.path())
+        .env("STATECRAFT_HOME", home.path())
         // Debug logging makes the HTTP client write log lines.
         .env("RUST_LOG", "debug")
         .env_remove("STATECRAFT_TOKEN")

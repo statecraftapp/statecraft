@@ -28,7 +28,6 @@ import { ServerAgentKeyNotice } from '../components/account/ServerAgentKeyNotice
 import { useCodingAgentRoute } from '../components/runs/useCodingAgentRoute';
 import { desktopAppLink } from '../lib/desktop';
 import { canManageLocalMachine } from '../lib/localMachine';
-import { isMacPlatform } from '../lib/platformKeys';
 import { runWasCancelled } from '../../backend/lib/runCancel';
 
 type FigmaRun = RunOf<'figmaImport'>;
@@ -328,11 +327,9 @@ function FigmaFramePicker({ run }: { run: FigmaRun }) {
           icon="laptop"
           title={`Open in the desktop app to import with ${handoff.name}`}
           action={
-            isMacPlatform() ? (
-              <Button asChild size="sm">
-                <a href={desktopAppLink(window.location.pathname)}>Open in the desktop app</a>
-              </Button>
-            ) : undefined
+            <Button asChild size="sm">
+              <a href={desktopAppLink(window.location.pathname)}>Open in the desktop app</a>
+            </Button>
           }
         >
           {`This import uses ${handoff.name} on your computer. A web browser cannot start ${handoff.name}, so open this run in the Statecraft desktop app on that computer to import the selected frames.`}

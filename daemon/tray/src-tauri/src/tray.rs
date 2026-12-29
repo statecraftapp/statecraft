@@ -21,13 +21,15 @@ use crate::state::AppState;
 /// Raw PNG bytes for the base (template-mode) tray icon.
 const BASE_ICON_PNG: &[u8] = include_bytes!("../icons/tray/trayIcon@2x.png");
 
-/// macOS system orange (matches Apple's "warning" tint). Used for the
-/// update-available state so users associate the color with a nudge
-/// rather than a failure.
+/// macOS system orange (matches Apple's "warning" tint). Used for degraded
+/// file-watcher state so users notice sync needs attention.
 const ORANGE_RGB: (u8, u8, u8) = (0xff, 0x95, 0x00);
 /// macOS system red. Used for auth expiry, a stronger signal than
-/// update-available because sync is actually blocked.
+/// degraded watcher or update-available because sync is actually blocked.
 const RED_RGB: (u8, u8, u8) = (0xff, 0x3b, 0x30);
+/// macOS system blue. Used when a manual update check finds a newer release,
+/// kept distinct from orange (degraded watcher) and red (auth expiry).
+const BLUE_RGB: (u8, u8, u8) = (0x00, 0x7a, 0xff);
 
 /// High-contrast light tint used on non-macOS panels (Linux AppIndicator /
 /// StatusNotifierItem ignores template mode, so a monochrome black icon
@@ -42,6 +44,7 @@ const LIGHT_RGB: (u8, u8, u8) = (0xf2, 0xf2, 0xf7);
 struct AttentionIcons {
     orange: (Arc<Vec<u8>>, u32, u32),
     red: (Arc<Vec<u8>>, u32, u32),
+    blue: (Arc<Vec<u8>>, u32, u32),
     #[cfg(not(target_os = "macos"))]
     light: (Arc<Vec<u8>>, u32, u32),
 }
@@ -52,6 +55,7 @@ fn attention_icons() -> &'static AttentionIcons {
     ATTENTION_ICONS.get_or_init(|| AttentionIcons {
         orange: recolor(ORANGE_RGB).expect("recoloring tray icon (orange)"),
         red: recolor(RED_RGB).expect("recoloring tray icon (red)"),
+        blue: recolor(BLUE_RGB).expect("recoloring tray icon (blue)"),
         #[cfg(not(target_os = "macos"))]
         light: recolor(LIGHT_RGB).expect("recoloring tray icon (light)"),
     })
@@ -92,6 +96,7 @@ fn recolor(rgb: (u8, u8, u8)) -> Result<(Arc<Vec<u8>>, u32, u32)> {
 
 pub async fn rebuild_menu(app: &AppHandle, state: &Arc<AppState>) -> Result<()> {
     let snap = state.snapshot().await;
+    let update_status = state.update_status().await;
 
     let mut items: Vec<Box<dyn tauri::menu::IsMenuItem<tauri::Wry>>> = Vec::new();
     let mode = crate::state::mode();
@@ -237,6 +242,39 @@ pub async fn rebuild_menu(app: &AppHandle, state: &Arc<AppState>) -> Result<()> 
         None::<&str>,
     )?));
 
+    let (update_id, update_label, update_enabled) = match &update_status {
+        crate::updater::UpdateStatus::Checking => {
+            ("check_updates", "Checking for updates…".to_string(), false)
+        }
+        crate::updater::UpdateStatus::Installing { version } => (
+            "install_update",
+            format!("Installing update (v{version})…"),
+            false,
+        ),
+        crate::updater::UpdateStatus::Available { version } => (
+            "install_update",
+            format!("Install update (v{version}) & Restart"),
+            true,
+        ),
+        crate::updater::UpdateStatus::DownloadOnly { version } => (
+            "open_releases",
+            format!("Update available (v{version}) — Download…"),
+            true,
+        ),
+        crate::updater::UpdateStatus::Idle
+        | crate::updater::UpdateStatus::UpToDate
+        | crate::updater::UpdateStatus::Error(_) => {
+            ("check_updates", "Check for updates…".to_string(), true)
+        }
+    };
+    items.push(Box::new(MenuItem::with_id(
+        app,
+        update_id,
+        update_label,
+        update_enabled,
+        None::<&str>,
+    )?));
+
     items.push(Box::new(PredefinedMenuItem::separator(app)?));
     items.push(Box::new(MenuItem::with_id(
         app,
@@ -253,12 +291,8 @@ pub async fn rebuild_menu(app: &AppHandle, state: &Arc<AppState>) -> Result<()> 
     if let Some(tray) = app.tray_by_id("main") {
         tray.set_menu(Some(menu))?;
         // Icon color tells the user at a glance that something needs
-        // attention without requiring them to open the menu. Auth expiry
-        // (red) wins over update-available (orange) because it actually
-        // blocks sync, while an update is just a nudge. A stopped watcher sits
-        // between them: it silently blocks sync too, but unlike auth expiry the
-        // app can often repair itself, so it gets amber to prompt opening the
-        // menu instead of red.
+        // attention without requiring them to open the menu. Priority:
+        // auth expiry (red) > degraded watcher (orange) > update available (blue).
         let watcher_needs_attention =
             snap.signed_in && snap.folder.is_some() && !snap.watcher.is_healthy();
         if snap.auth_expired {
@@ -268,6 +302,11 @@ pub async fn rebuild_menu(app: &AppHandle, state: &Arc<AppState>) -> Result<()> 
             tray.set_icon_as_template(false)?;
         } else if watcher_needs_attention {
             let (bytes, w, h) = &attention_icons().orange;
+            tray.set_icon(Some(Image::new(bytes, *w, *h)))?;
+            #[cfg(target_os = "macos")]
+            tray.set_icon_as_template(false)?;
+        } else if update_status.has_update() {
+            let (bytes, w, h) = &attention_icons().blue;
             tray.set_icon(Some(Image::new(bytes, *w, *h)))?;
             #[cfg(target_os = "macos")]
             tray.set_icon_as_template(false)?;

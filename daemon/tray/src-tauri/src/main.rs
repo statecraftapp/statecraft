@@ -6,6 +6,7 @@ mod nav_guard;
 mod state;
 mod sync_process;
 mod tray;
+mod updater;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -36,6 +37,27 @@ fn resolve_log_dir() -> Option<std::path::PathBuf> {
 
 fn main() {
     use tracing_subscriber::prelude::*;
+
+    // On Windows, `restart_tray` spawns the new instance with
+    // `--relaunch-after-pid <pid>` so we wait for the previous instance to
+    // release the `tauri-plugin-single-instance` mutex before initializing it.
+    #[cfg(windows)]
+    {
+        let mut args = std::env::args().skip(1);
+        while let Some(arg) = args.next() {
+            if arg == "--relaunch-after-pid" {
+                if let Some(pid) = args.next().and_then(|s| s.parse::<u32>().ok()) {
+                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+                    while statecraft_sync_core::daemon_status::pid_alive(pid)
+                        && std::time::Instant::now() < deadline
+                    {
+                        std::thread::sleep(std::time::Duration::from_millis(100));
+                    }
+                }
+                break;
+            }
+        }
+    }
 
     // The tray owns `auth.json`; the CLI owns `cli-auth.json`. `Store::Tray` is
     // already the default, so this line is a declaration rather than a switch.
@@ -107,7 +129,7 @@ fn main() {
         statecraft_sync_core::build_info::STATE_DIR_NAME,
     );
 
-    tauri::Builder::default()
+    let builder = tauri::Builder::default()
         // Must be registered first: on Linux/Windows, clicking a deep link or
         // re-launching from the app menu starts a second process; this plugin
         // forwards deep links to `on_open_url` and wakes the existing instance.
@@ -127,7 +149,11 @@ fn main() {
         .plugin(tauri_plugin_deep_link::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
-        .plugin(tauri_plugin_shell::init())
+        .plugin(tauri_plugin_shell::init());
+    #[cfg(not(feature = "dev"))]
+    let builder = builder.plugin(tauri_plugin_updater::Builder::new().build());
+
+    builder
         // Keep the main window pinned to the editor (+ canvas) origin; route
         // any other top-level/frame navigation to the system browser.
         .plugin(nav_guard::init())
@@ -224,6 +250,12 @@ fn main() {
                     tracing::debug!("deep-link: register_all failed: {err}");
                 }
             }
+            // On Windows, NSIS registers the URL scheme on install; register
+            // dynamically in debug builds so `cargo tauri dev` receives links.
+            #[cfg(all(target_os = "windows", debug_assertions))]
+            if let Err(err) = app.deep_link().register_all() {
+                tracing::debug!("deep-link: register_all failed: {err}");
+            }
             // Cold-start case on Linux/Windows (macOS goes through the
             // RunEvent::Opened path above). Harmless to call on macOS too:
             // `get_current` will be None there if the app started without
@@ -249,7 +281,23 @@ fn main() {
             let mut tray_builder = TrayIconBuilder::with_id("main")
                 .icon(tray::default_tray_icon())
                 .menu(&menu)
-                .show_menu_on_left_click(true)
+                .show_menu_on_left_click(!cfg!(target_os = "windows"))
+                .on_tray_icon_event(|tray, event| {
+                    #[cfg(target_os = "windows")]
+                    {
+                        use tauri::tray::{MouseButton, MouseButtonState, TrayIconEvent};
+                        if let TrayIconEvent::Click {
+                            button: MouseButton::Left,
+                            button_state: MouseButtonState::Up,
+                            ..
+                        } = event
+                        {
+                            let _ = commands::show_main_window_inner(tray.app_handle().clone());
+                        }
+                    }
+                    #[cfg(not(target_os = "windows"))]
+                    let _ = (tray, event);
+                })
                 .on_menu_event(|app, event| match event.id().as_ref() {
                     "quit" => app.exit(0),
                     "show_main" => {
@@ -286,6 +334,23 @@ fn main() {
                                 );
                             }
                         });
+                    }
+                    "check_updates" => {
+                        let st = app.state::<Arc<state::AppState>>().inner().clone();
+                        let handle = app.clone();
+                        tauri::async_runtime::spawn(async move {
+                            updater::check_for_updates(handle, st).await;
+                        });
+                    }
+                    "install_update" => {
+                        let st = app.state::<Arc<state::AppState>>().inner().clone();
+                        let handle = app.clone();
+                        tauri::async_runtime::spawn(async move {
+                            updater::install_update(handle, st).await;
+                        });
+                    }
+                    "open_releases" => {
+                        updater::open_releases_page(app);
                     }
                     other => {
                         tracing::debug!("unhandled tray menu id: {other}");
@@ -384,9 +449,11 @@ fn main() {
                 // `node_modules/` handles. `shutdown_started` guards against recursion
                 // because `AppHandle::exit(0)` re-emits `RunEvent::ExitRequested`.
                 if let RunEvent::ExitRequested { api, .. } = &event {
-                    if !shutdown_started.swap(true, Ordering::SeqCst) {
+                    let st = app.state::<Arc<state::AppState>>().inner().clone();
+                    if !st.is_update_installing()
+                        && !shutdown_started.swap(true, Ordering::SeqCst)
+                    {
                         api.prevent_exit();
-                        let st = app.state::<Arc<state::AppState>>().inner().clone();
                         let handle = app.clone();
                         tauri::async_runtime::spawn(async move {
                             // Stopping the stack stops its sync child, which
@@ -396,8 +463,8 @@ fn main() {
                             handle.exit(0);
                         });
                     }
-                    // Second pass: flag was already true. Don't call
-                    // prevent_exit; let the runtime tear the app down.
+                    // Second pass (or updater already stopped children): let the
+                    // runtime tear the app down cleanly.
                 }
                 let _ = (app, event);
             }

@@ -236,7 +236,13 @@ pub fn clear() {
     }
 }
 
-/// Ask the sync process with this pid to sync now (SIGUSR1) and re-read `settings.json`.
+/// Path to the cross-platform "sync now" trigger file read by `statecraft sync`
+/// on Windows (where `SIGUSR1` does not exist).
+pub fn sync_trigger_path() -> Option<PathBuf> {
+    auth::state_dir().ok().map(|d| d.join("sync-trigger"))
+}
+
+/// Ask the sync process with this pid to sync now and re-read `settings.json`.
 #[cfg(unix)]
 pub fn signal_sync_now(pid: u32) -> Result<()> {
     let pid = i32::try_from(pid).context("pid out of range")?;
@@ -244,9 +250,52 @@ pub fn signal_sync_now(pid: u32) -> Result<()> {
         .with_context(|| format!("signalling sync process {pid}"))
 }
 
-/// Whether a process with this pid exists (signal 0 liveness probe).
+/// Ask the sync process to sync now and re-read `settings.json` on Windows by
+/// writing a fresh nonce to `<state-dir>/sync-trigger`.
+#[cfg(not(unix))]
+pub fn signal_sync_now(_pid: u32) -> Result<()> {
+    let path = sync_trigger_path().context("resolving sync trigger path")?;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("creating {}", parent.display()))?;
+    }
+    let nonce = format!("{}-{}\n", now_ms(), uuid::Uuid::new_v4().simple());
+    std::fs::write(&path, nonce.as_bytes())
+        .with_context(|| format!("writing {}", path.display()))
+}
+
+/// Whether a process with this pid exists.
 pub fn pid_alive(pid: u32) -> bool {
-    nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid as i32), None).is_ok()
+    #[cfg(unix)]
+    {
+        nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid as i32), None).is_ok()
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::{CloseHandle, STILL_ACTIVE};
+        use windows_sys::Win32::System::Threading::{
+            GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+        };
+
+        if pid == 0 {
+            return false;
+        }
+        unsafe {
+            let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if handle.is_null() {
+                return false;
+            }
+            let mut exit_code: u32 = 0;
+            let ok = GetExitCodeProcess(handle, &mut exit_code);
+            CloseHandle(handle);
+            ok != 0 && exit_code == STILL_ACTIVE as u32
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = pid;
+        false
+    }
 }
 
 pub fn now_ms() -> u64 {

@@ -2038,7 +2038,8 @@ mod tests {
             TailwindMode::V4,
         );
         assert!(!v4.contains("@import '../src/tokens.css';"), "{v4}");
-        assert!(v4.contains(&format!("@import \"{}\";", globals.display())), "{v4}");
+        let globals_css_path = globals.to_string_lossy().replace('\\', "/");
+        assert!(v4.contains(&format!("@import \"{globals_css_path}\";")), "{v4}");
 
         // `TailwindMode::None` inlines and rebases like v3.
         let none = synthesise_index_css_inner(
@@ -4167,10 +4168,11 @@ mod leave_repo_unchanged_tests {
         let repo = tmp.path();
         write(repo, "package.json", r#"{"name":"x"}"#);
         write(repo, "src/index.ts", "export const A = 1;\n");
+        write(repo, "touch.mjs", "import fs from 'node:fs'; fs.writeFileSync('node_modules/ran', '');\n");
         write(
             repo,
             "statecraft.yaml",
-            "build:\n  entry: src/index.ts\n  framework: react\ninstall:\n  installCommand: \"touch node_modules/ran\"\n",
+            "build:\n  entry: src/index.ts\n  framework: react\ninstall:\n  installCommand: \"node touch.mjs\"\n",
         );
         // Packages from an install that stopped, with no record.
         write(repo, "node_modules/react/package.json", "{}");
@@ -4572,6 +4574,20 @@ mod shared_toolchain_tests {
             fs::File::options().write(true).open(p).unwrap().set_modified(t).unwrap();
         };
         age(&old.join(".last-used"), long_ago);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            const FILE_WRITE_ATTRIBUTES: u32 = 0x0100;
+            const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+            fs::OpenOptions::new()
+                .access_mode(FILE_WRITE_ATTRIBUTES)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+                .open(&staging)
+                .unwrap()
+                .set_modified(long_ago)
+                .unwrap();
+        }
+        #[cfg(not(windows))]
         fs::File::open(&staging).unwrap().set_modified(long_ago).unwrap();
 
         prune_shared_toolchains(root, &keep);

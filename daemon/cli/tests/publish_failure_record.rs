@@ -24,6 +24,7 @@ fn publish(home: &Path, manifest: &str, extra: &[&str]) -> (Option<i32>, Value, 
         .arg(&status_path)
         .args(extra)
         .env("HOME", home)
+        .env("STATECRAFT_HOME", home)
         .env_remove("STATECRAFT_TOKEN")
         .env_remove("STATECRAFT_SERVER")
         .env_remove("VITE_BACKEND_URL")

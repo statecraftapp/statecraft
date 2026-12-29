@@ -418,7 +418,20 @@ fn wrap_setting(install_cwd: &Path) -> Option<NodeSetting> {
     }
 }
 
+#[cfg(any(windows, test))]
+fn windows_command_name(bin: &str) -> std::borrow::Cow<'_, str> {
+    if matches!(bin, "npm" | "npx" | "pnpm" | "yarn" | "corepack") {
+        std::borrow::Cow::Owned(format!("{bin}.cmd"))
+    } else {
+        std::borrow::Cow::Borrowed(bin)
+    }
+}
+
 fn build_command_inner(bin: &str, install_cwd: &Path) -> Command {
+    #[cfg(windows)]
+    let bin_cow = windows_command_name(bin);
+    #[cfg(windows)]
+    let bin = bin_cow.as_ref();
     let Some(setting) = wrap_setting(install_cwd) else {
         return Command::new(bin);
     };
@@ -443,6 +456,10 @@ fn build_sh_command_inner(script: &str, install_cwd: &Path) -> Command {
         return plain_sh(script);
     };
     let required = setting.version.as_str();
+    #[cfg(windows)]
+    let shell_args = ["cmd", "/C", script];
+    #[cfg(not(windows))]
+    let shell_args = ["sh", "-c", script];
     match setting.manager {
         VersionManager::Fnm => {
             // `fnm exec --using <v> -- sh -c "<script>"` puts the
@@ -450,14 +467,14 @@ fn build_sh_command_inner(script: &str, install_cwd: &Path) -> Command {
             // subprocess. It fails rather than downloads when the
             // version is missing.
             let mut c = Command::new("fnm");
-            c.args(["exec", "--using", required, "--", "sh", "-c", script]);
+            c.args(["exec", "--using", required, "--"]).args(shell_args);
             c
         }
         VersionManager::Volta => {
             // `volta run` downloads a missing version. The preflight has
             // already checked that `volta list` shows this one.
             let mut c = Command::new("volta");
-            c.args(["run", "--node", required, "--", "sh", "-c", script]);
+            c.args(["run", "--node", required, "--"]).args(shell_args);
             c
         }
         VersionManager::Nvm => {
@@ -480,9 +497,18 @@ fn build_sh_command_inner(script: &str, install_cwd: &Path) -> Command {
 }
 
 fn plain_sh(script: &str) -> Command {
-    let mut c = Command::new("sh");
-    c.args(["-c", script]);
-    c
+    #[cfg(windows)]
+    {
+        let mut c = Command::new("cmd");
+        c.args(["/C", script]);
+        c
+    }
+    #[cfg(not(windows))]
+    {
+        let mut c = Command::new("sh");
+        c.args(["-c", script]);
+        c
+    }
 }
 
 fn wrap_with_fnm(bin: &str, version: &str) -> Command {
@@ -612,7 +638,18 @@ mod tests {
         .unwrap();
         // No Node 16 runs here, so a build that read the files would stop.
         assert_eq!(choose_node_for(tmp.path()), Ok(NodeChoice::Running));
-        assert_eq!(build_command("npm", tmp.path()).as_std().get_program(), "npm");
+        let expected_npm = if cfg!(windows) { "npm.cmd" } else { "npm" };
+        assert_eq!(build_command("npm", tmp.path()).as_std().get_program(), expected_npm);
+    }
+
+    #[test]
+    fn windows_command_name_appends_cmd_to_node_shims() {
+        assert_eq!(windows_command_name("npm"), "npm.cmd");
+        assert_eq!(windows_command_name("npx"), "npx.cmd");
+        assert_eq!(windows_command_name("pnpm"), "pnpm.cmd");
+        assert_eq!(windows_command_name("yarn"), "yarn.cmd");
+        assert_eq!(windows_command_name("corepack"), "corepack.cmd");
+        assert_eq!(windows_command_name("node"), "node");
     }
 
     #[test]
@@ -673,7 +710,8 @@ mod tests {
         register_manifest_node(tmp.path(), Some(&block));
         assert_eq!(manifest_node_block(tmp.path()), Some(block));
         assert_eq!(manifest_node(tmp.path()), None);
-        assert_eq!(build_command("npm", tmp.path()).as_std().get_program(), "npm");
+        let expected_npm = if cfg!(windows) { "npm.cmd" } else { "npm" };
+        assert_eq!(build_command("npm", tmp.path()).as_std().get_program(), expected_npm);
         register_manifest_node(tmp.path(), None);
     }
 
@@ -685,11 +723,12 @@ mod tests {
         register_manifest_node(tmp.path(), Some(&setting.into()));
         let cmd = build_command("npm", tmp.path());
         let args: Vec<_> = cmd.as_std().get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        let expected_npm = if cfg!(windows) { "npm.cmd" } else { "npm" };
         assert_eq!(cmd.as_std().get_program(), "fnm");
-        assert_eq!(args, ["exec", "--using", "16.0.0", "--", "npm"]);
+        assert_eq!(args, ["exec", "--using", "16.0.0", "--", expected_npm]);
         register_manifest_node(tmp.path(), None);
         // Without `node:` nothing is wrapped.
-        assert_eq!(build_command("npm", tmp.path()).as_std().get_program(), "npm");
+        assert_eq!(build_command("npm", tmp.path()).as_std().get_program(), expected_npm);
     }
 
     /// Volta's shim answers with the version pinned in the folder it runs in,

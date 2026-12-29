@@ -522,7 +522,7 @@ fn manifest_load_error(
     // `/private/var/…` for `/var/…` on macOS, so both spellings are removed,
     // the longer first.
     let mut spellings = vec![manifest_abs.display().to_string()];
-    if let Ok(canonical) = manifest_abs.canonicalize() {
+    if let Ok(canonical) = dunce::canonicalize(manifest_abs) {
         spellings.insert(0, canonical.display().to_string());
     }
     let mut detail = err.to_string();
@@ -605,7 +605,9 @@ impl Shareable {
             .parent()
             .map(Path::to_path_buf)
             .unwrap_or_else(|| PathBuf::from("."));
-        let git_top = std::process::Command::new("git")
+        let mut git_cmd = std::process::Command::new("git");
+        crate::process_registry::configure_no_window_std(&mut git_cmd);
+        let git_top = git_cmd
             .arg("-C")
             .arg(&manifest_dir)
             .args(["rev-parse", "--show-toplevel"])

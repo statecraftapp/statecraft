@@ -21,26 +21,25 @@ pub struct CheckedOpenPath {
 /// Canonicalize `raw` and verify it sits inside the configured sync folder, a
 /// registered live design-system repository, or a bound folder source.
 pub fn check_open_path(raw: &Path) -> Result<CheckedOpenPath> {
-    let canon = raw
-        .canonicalize()
+    let canon = dunce::canonicalize(raw)
         .with_context(|| format!("path does not exist: {}", raw.display()))?;
 
     let mut allowed_roots: Vec<PathBuf> = Vec::new();
     if let Some(sync) = crate::settings::load_sync_folder() {
-        if let Ok(c) = sync.canonicalize() {
+        if let Ok(c) = dunce::canonicalize(&sync) {
             allowed_roots.push(c);
         }
     }
     if let Ok(live_entries) = crate::live_source::registry::read() {
         for e in live_entries {
-            if let Ok(c) = e.repo_root.canonicalize() {
+            if let Ok(c) = dunce::canonicalize(&e.repo_root) {
                 allowed_roots.push(c);
             }
         }
     }
     if let Ok(folder_entries) = crate::folder_sources::read() {
         for e in folder_entries {
-            if let Ok(c) = e.root.canonicalize() {
+            if let Ok(c) = dunce::canonicalize(&e.root) {
                 allowed_roots.push(c);
             }
         }
@@ -88,7 +87,7 @@ pub fn resolve_synced_state_file_in(
         return None;
     }
     let project_folder = crate::folder_links::find_project_folder(sync_root, project_id)?;
-    let canon_project = project_folder.canonicalize().ok()?;
+    let canon_project = dunce::canonicalize(&project_folder).ok()?;
     let sync_state_path = canon_project.join(".sync-state.json");
     let raw = std::fs::read_to_string(&sync_state_path).ok()?;
     let parsed: SyncStateFrames = serde_json::from_str(&raw).ok()?;
@@ -103,7 +102,7 @@ pub fn resolve_synced_state_file_in(
         _ => return None,
     }
     let candidate = canon_project.join("states").join(&frame.file);
-    let canon = candidate.canonicalize().ok()?;
+    let canon = dunce::canonicalize(&candidate).ok()?;
     if !canon.is_file() || !canon.starts_with(&canon_project) {
         return None;
     }
@@ -153,6 +152,28 @@ impl LocalEditorApp {
             Self::Default => None,
         }
     }
+
+    #[cfg(target_os = "windows")]
+    fn windows_local_exe_candidates(self) -> &'static [&'static str] {
+        match self {
+            Self::Cursor => &["Programs\\cursor\\Cursor.exe"],
+            Self::Vscode => &["Programs\\Microsoft VS Code\\Code.exe"],
+            Self::Zed => &["Programs\\Zed\\Zed.exe"],
+            Self::Windsurf => &["Programs\\Windsurf\\Windsurf.exe"],
+            Self::Default => &[],
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    fn windows_program_files_candidates(self) -> &'static [&'static str] {
+        match self {
+            Self::Cursor => &["cursor\\Cursor.exe"],
+            Self::Vscode => &["Microsoft VS Code\\Code.exe"],
+            Self::Zed => &["Zed\\Zed.exe"],
+            Self::Windsurf => &["Windsurf\\Windsurf.exe"],
+            Self::Default => &[],
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -174,7 +195,16 @@ fn is_executable_file(path: &Path) -> bool {
         use std::os::unix::fs::PermissionsExt;
         (meta.permissions().mode() & 0o111) != 0
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        // Only treat `.exe` binaries as directly spawnable without a shell
+        // (avoids matching Git Bash's extensionless `bin/code` shell script
+        // and avoids `.cmd` quoting hazards).
+        path.extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("exe"))
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         true
     }
@@ -183,12 +213,40 @@ fn is_executable_file(path: &Path) -> bool {
 fn find_on_path(bin: &str) -> Option<PathBuf> {
     let path_var = std::env::var_os("PATH")?;
     for dir in std::env::split_paths(&path_var) {
+        #[cfg(windows)]
+        let candidate = dir.join(format!("{bin}.exe"));
+        #[cfg(not(windows))]
         let candidate = dir.join(bin);
         if is_executable_file(&candidate) {
             return Some(candidate);
         }
     }
     None
+}
+
+#[cfg(target_os = "windows")]
+fn find_windows_editor_exe(editor: LocalEditorApp) -> Option<PathBuf> {
+    if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") {
+        let base = PathBuf::from(local_app_data);
+        for rel in editor.windows_local_exe_candidates() {
+            let candidate = base.join(rel);
+            if is_executable_file(&candidate) {
+                return Some(candidate);
+            }
+        }
+    }
+    for var in ["ProgramFiles", "ProgramFiles(x86)"] {
+        if let Some(pf) = std::env::var_os(var) {
+            let base = PathBuf::from(pf);
+            for rel in editor.windows_program_files_candidates() {
+                let candidate = base.join(rel);
+                if is_executable_file(&candidate) {
+                    return Some(candidate);
+                }
+            }
+        }
+    }
+    editor.cli_binary().and_then(find_on_path)
 }
 
 #[cfg(target_os = "macos")]
@@ -215,6 +273,9 @@ pub fn detect_installed_editors() -> Vec<DetectedEditor> {
     ];
     let mut found = Vec::new();
     for app in candidates {
+        #[cfg(target_os = "windows")]
+        let installed = find_windows_editor_exe(app).is_some();
+        #[cfg(not(target_os = "windows"))]
         let installed = app.cli_binary().is_some_and(|b| find_on_path(b).is_some()) || {
             #[cfg(target_os = "macos")]
             {
@@ -242,6 +303,45 @@ pub fn open_path_in_editor(raw: &Path, editor: LocalEditorApp) -> Result<()> {
     let checked = check_open_path(raw)?;
     let target = checked.path;
 
+    #[cfg(target_os = "windows")]
+    {
+        if editor != LocalEditorApp::Default {
+            let Some(exe) = find_windows_editor_exe(editor) else {
+                bail!("{} is not installed.", editor.label());
+            };
+            Command::new(exe)
+                .arg("--")
+                .arg(&target)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .with_context(|| format!("launching {} for {}", editor.label(), target.display()))?;
+            return Ok(());
+        }
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::UI::Shell::ShellExecuteW;
+        use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+        let verb: Vec<u16> = std::ffi::OsStr::new("open").encode_wide().chain(Some(0)).collect();
+        let file: Vec<u16> = target.as_os_str().encode_wide().chain(Some(0)).collect();
+        let rc = unsafe {
+            ShellExecuteW(
+                std::ptr::null_mut(),
+                verb.as_ptr(),
+                file.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                SW_SHOWNORMAL,
+            )
+        };
+        if (rc as isize) <= 32 {
+            bail!("ShellExecuteW failed with code {}", rc as isize);
+        }
+        return Ok(());
+    }
+
+    #[cfg(not(target_os = "windows"))]
     if let Some(bin) = editor.cli_binary() {
         if let Some(exe) = find_on_path(bin) {
             Command::new(exe)
@@ -287,7 +387,7 @@ pub fn open_path_in_editor(raw: &Path, editor: LocalEditorApp) -> Result<()> {
         return Ok(());
     }
 
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     {
         let _ = target;
         bail!("Opening in {} is not supported on this platform.", editor.label());
@@ -328,7 +428,7 @@ mod tests {
         .unwrap();
 
         let found = resolve_synced_state_file_in(&root, "proj_1", "st_cart").unwrap();
-        assert_eq!(found, project.join("states/cart.tsx").canonicalize().unwrap());
+        assert_eq!(found, dunce::canonicalize(project.join("states/cart.tsx")).unwrap());
         assert_eq!(resolve_synced_state_file_in(&root, "proj_1", "st_removed"), None);
         assert_eq!(resolve_synced_state_file_in(&root, "proj_1", "st_removing"), None);
         assert_eq!(resolve_synced_state_file_in(&root, "proj_1", "st_escape"), None);

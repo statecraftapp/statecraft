@@ -47,11 +47,10 @@ pub(crate) fn cmd_config_set(key: &str, value: &str) -> Result<()> {
     match key {
         "sync-folder" => {
             let raw = PathBuf::from(value);
-            let folder = raw
-                .canonicalize()
+            let folder = dunce::canonicalize(&raw)
                 .or_else(|_| -> std::io::Result<PathBuf> {
                     std::fs::create_dir_all(&raw)?;
-                    raw.canonicalize()
+                    dunce::canonicalize(&raw)
                 })
                 .with_context(|| format!("resolving {}", raw.display()))?;
             statecraft_sync_core::settings::choose_sync_folder(&folder)?;

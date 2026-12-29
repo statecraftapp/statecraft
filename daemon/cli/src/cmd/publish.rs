@@ -34,8 +34,7 @@ pub(crate) fn resolve_repo_root(flag: Option<PathBuf>, cwd: &Path) -> Result<Pat
             PathBuf::from(s.trim().to_string())
         }
     };
-    let canonical = path
-        .canonicalize()
+    let canonical = dunce::canonicalize(&path)
         .with_context(|| format!("resolving --repo-root `{}`", path.display()))?;
     if !canonical.is_dir() {
         bail!("--repo-root `{}` is not a directory", canonical.display());

@@ -75,14 +75,15 @@ fn is_internal_with(url: &Url, deployment_origins: &[String]) -> bool {
     if !matches!(url.scheme(), "http" | "https") {
         return true;
     }
-    // The app's own splash bundle: packaged builds serve it over `tauri://`
-    // (handled above), but `cargo tauri dev` serves it from
-    // `http://localhost:1420`. Allow the bare `localhost` host so the dev
-    // server's initial load isn't diverted to the browser. This never matches
-    // the dev editor/canvas (`editor.localhost` / `canvas.localhost` are
-    // distinct hosts, matched below), and the remote editor never navigates to
-    // localhost, so it can't leak an external link.
-    if url.host_str() == Some("localhost") {
+    // The app's own splash bundle: macOS/Linux packaged builds serve it over
+    // `tauri://` (handled above), Windows WebView2 serves it over
+    // `http://tauri.localhost/`, and `cargo tauri dev` serves it from
+    // `http://localhost:1420`. Allow `localhost` and `tauri.localhost` so the
+    // initial splash load isn't diverted to the browser. This never matches
+    // the editor/canvas (`editor.localhost` / `canvas.localhost` are distinct
+    // hosts, matched below), and the remote editor never navigates to either
+    // host, so it can't leak an external link.
+    if matches!(url.host_str(), Some("localhost" | "tauri.localhost")) {
         return true;
     }
     // The compiled-in origins, plus the local stack's when it is saved.
@@ -144,11 +145,13 @@ mod tests {
         assert!(!is_internal(&parse("https://evil-statecraft.example.com/")));
     }
 
-    /// The `cargo tauri dev` splash is served from bare `localhost`; the dev
-    /// editor/canvas live on distinct `*.localhost` hosts matched by origin.
+    /// The `cargo tauri dev` splash is served from bare `localhost`, and
+    /// Windows WebView2 serves packaged assets from `http://tauri.localhost/`.
     #[test]
     fn bare_localhost_is_internal() {
         assert!(is_internal(&parse("http://localhost:1420/index.html")));
+        assert!(is_internal(&parse("http://tauri.localhost/index.html")));
+        assert!(is_internal(&parse("https://tauri.localhost/index.html")));
     }
 
     #[test]

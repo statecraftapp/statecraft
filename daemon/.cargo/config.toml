@@ -1,0 +1,8 @@
+# Windows MSVC defaults to a 1 MB main-thread stack (vs 8 MB on macOS/Linux).
+# Large async state machines in debug CLI/tray binaries overflow 1 MB; match
+# the 8 MB stack size used on Unix targets.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "link-arg=/STACK:8388608"]
+
+[target.aarch64-pc-windows-msvc]
+rustflags = ["-C", "link-arg=/STACK:8388608"]

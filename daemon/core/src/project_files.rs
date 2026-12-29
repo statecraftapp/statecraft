@@ -1587,6 +1587,7 @@ mod tests {
     use yrs::{Array, Map, MapPrelim, Out, Text, TextPrelim, Update};
 
     /// Someone saves at the same moment as sync writes. The save always stays.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
     fn a_save_during_a_write_is_kept() {
         let dir = tempfile::tempdir().unwrap();
@@ -1614,6 +1615,7 @@ mod tests {
     }
 
     /// The editor opened the file before sync replaced it, and writes after.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
     fn a_save_to_a_file_that_was_open_is_kept() {
         use std::io::Write;

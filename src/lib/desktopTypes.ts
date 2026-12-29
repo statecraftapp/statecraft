@@ -150,12 +150,13 @@ export interface LiveInitResult {
   generatedManifest: boolean
 }
 
-/** State of the `/usr/local/bin/statecraft` symlink. */
+/** State of the CLI symlink (`cli_install_path()`, or a Homebrew-managed link). */
 export interface CliInstallStatus {
   targetPath: string
   sourcePath: string | null
   installed: boolean
   otherTarget: string | null
+  managedBy?: string
 }
 
 /** Per-client MCP registration state (`statecraft mcp status --json`). */

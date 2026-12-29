@@ -163,7 +163,7 @@ fn find_bundle_from(
     }
     for c in &candidates {
         if c.join("stack.mjs").is_file() && c.join("manifest.json").is_file() {
-            return Ok(c.canonicalize().unwrap_or_else(|_| c.clone()));
+            return Ok(dunce::canonicalize(c).unwrap_or_else(|_| c.clone()));
         }
     }
     if explicit.is_some() {
@@ -186,22 +186,37 @@ pub fn bundled_node_bin_dir() -> Option<PathBuf> {
 }
 
 fn bundled_node_bin_dir_from(resource_dir: Option<&Path>, exe_dirs: &[PathBuf]) -> Option<PathBuf> {
+    #[cfg(windows)]
+    let check = |base: &Path| {
+        let root = base.join("node");
+        if root.join("node.exe").is_file() {
+            return Some(root);
+        }
+        let bin = base.join("node/bin");
+        if bin.join("node.exe").is_file() {
+            return Some(bin);
+        }
+        None
+    };
+    #[cfg(not(windows))]
+    let check = |base: &Path| {
+        let bin = base.join("node/bin");
+        bin.join("node").is_file().then_some(bin)
+    };
+
     if let Some(res) = resource_dir {
-        let candidate = res.join("node/bin");
-        if candidate.join("node").is_file() {
-            return Some(candidate);
+        if let Some(found) = check(res) {
+            return Some(found);
         }
     }
     for exe_dir in exe_dirs {
         for res in bundled_resource_dirs_for(exe_dir) {
-            let candidate = res.join("node/bin");
-            if candidate.join("node").is_file() {
-                return Some(candidate);
+            if let Some(found) = check(&res) {
+                return Some(found);
             }
         }
-        let sibling = exe_dir.join("node/bin");
-        if sibling.join("node").is_file() {
-            return Some(sibling);
+        if let Some(found) = check(exe_dir) {
+            return Some(found);
         }
     }
     None
@@ -209,19 +224,24 @@ fn bundled_node_bin_dir_from(resource_dir: Option<&Path>, exe_dirs: &[PathBuf]) 
 
 /// The `statecraft` CLI the stack's children should run. Inside the desktop app
 /// that is the bundled copy in the app's resource dir (`../Resources/statecraft`
-/// on macOS, `../lib/<app>/statecraft` on Linux), since `current_exe()` there is
-/// the tray binary, which has no `sync` or `publish` verb. Anywhere else this
-/// process is the CLI.
+/// on macOS, `../lib/<app>/statecraft` on Linux, `statecraft.exe` on Windows),
+/// since `current_exe()` there is the tray binary, which has no `sync` or
+/// `publish` verb. Anywhere else this process is the CLI.
 pub fn statecraft_bin() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
     Some(statecraft_bin_from(registered_resource_dir(), &exe))
 }
 
 fn statecraft_bin_from(resource_dir: Option<&Path>, exe: &Path) -> PathBuf {
+    #[cfg(windows)]
+    const BIN_NAME: &str = "statecraft.exe";
+    #[cfg(not(windows))]
+    const BIN_NAME: &str = "statecraft";
+
     if let Some(res) = resource_dir {
-        let candidate = res.join("statecraft");
+        let candidate = res.join(BIN_NAME);
         if candidate.is_file() {
-            return candidate.canonicalize().unwrap_or(candidate);
+            return dunce::canonicalize(&candidate).unwrap_or(candidate);
         }
     }
     // Inside the desktop app's bundle, then beside it (a dev build of the
@@ -229,14 +249,14 @@ fn statecraft_bin_from(resource_dir: Option<&Path>, exe: &Path) -> PathBuf {
     // which is right when it is the CLI.
     for dir in exe_dirs_for(exe) {
         for res in bundled_resource_dirs_for(&dir) {
-            let candidate = res.join("statecraft");
+            let candidate = res.join(BIN_NAME);
             if candidate.is_file() {
-                return candidate.canonicalize().unwrap_or(candidate);
+                return dunce::canonicalize(&candidate).unwrap_or(candidate);
             }
         }
-        let sibling = dir.join("statecraft");
+        let sibling = dir.join(BIN_NAME);
         if sibling.is_file() {
-            return sibling.canonicalize().unwrap_or(sibling);
+            return dunce::canonicalize(&sibling).unwrap_or(sibling);
         }
     }
     exe.to_path_buf()
@@ -262,10 +282,15 @@ pub struct StartOptions {
 pub async fn start(opts: &StartOptions, stderr: Stdio) -> Result<(Child, Ready)> {
     let bundle = find_bundle(opts.bundle.as_deref())?;
     let data = data_dir()?;
+    #[cfg(windows)]
+    let node_name = "node.exe";
+    #[cfg(not(windows))]
+    let node_name = "node";
     let node = bundled_node_bin_dir()
-        .map(|d| d.join("node"))
-        .unwrap_or_else(|| PathBuf::from("node"));
+        .map(|d| d.join(node_name))
+        .unwrap_or_else(|| PathBuf::from(node_name));
     let mut cmd = Command::new(node);
+    crate::process_registry::configure_no_window(&mut cmd);
     cmd.arg(bundle.join("stack.mjs"))
         .arg("--bundle")
         .arg(&bundle)
@@ -428,33 +453,34 @@ fn stop_pid(pid: i32) -> Result<()> {
         use nix::sys::signal::{kill, Signal};
         use nix::unistd::Pid;
         kill(Pid::from_raw(pid), Signal::SIGTERM).context("signalling the local stack")?;
+        Ok(())
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        if pid <= 0 {
+            bail!("invalid pid {pid}");
+        }
+        crate::process_registry::terminate_process_tree(pid as u32);
+        Ok(())
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = pid;
         bail!("Stopping the local stack is not supported on this platform yet.");
     }
-    Ok(())
 }
 
 fn pid_alive(pid: i32) -> bool {
-    #[cfg(unix)]
-    {
-        use nix::sys::signal::kill;
-        use nix::unistd::Pid;
-        kill(Pid::from_raw(pid), None).is_ok()
+    if pid <= 0 {
+        return false;
     }
-    #[cfg(not(unix))]
-    {
-        let _ = pid;
-        false
-    }
+    crate::daemon_status::pid_alive(pid as u32)
 }
 
 /// Ask a launcher child this process started to stop. SIGTERM rather than
-/// `Child::kill` (SIGKILL): the launcher stops its backend, worker and relay
-/// on SIGTERM, and a SIGKILL would leave them running with nothing to stop
-/// them.
+/// `Child::kill` (SIGKILL) on Unix: the launcher stops its backend, worker and
+/// relay on SIGTERM, and a SIGKILL would leave them running with nothing to
+/// stop them.
 pub fn terminate(child: &Child) {
     #[cfg(unix)]
     if let Some(pid) = child.id() {
@@ -462,7 +488,11 @@ pub fn terminate(child: &Child) {
         use nix::unistd::Pid;
         let _ = kill(Pid::from_raw(pid as i32), Signal::SIGTERM);
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    if let Some(pid) = child.id() {
+        crate::process_registry::terminate_process_tree(pid);
+    }
+    #[cfg(not(any(unix, windows)))]
     let _ = child;
 }
 
@@ -522,7 +552,7 @@ mod stop_wait_tests {
         std::os::unix::fs::symlink(&real_exe, &symlink_exe).unwrap();
 
         let found = find_bundle_from(None, None, None, Some(&symlink_exe), Some(&unrelated_cwd)).unwrap();
-        assert_eq!(found, bundle_dir.canonicalize().unwrap());
+        assert_eq!(found, dunce::canonicalize(&bundle_dir).unwrap());
     }
 
     #[test]
@@ -545,12 +575,12 @@ mod stop_wait_tests {
         std::fs::write(bundle_dir.join("manifest.json"), b"{}").unwrap();
 
         let found_bundle = find_bundle_from(None, None, None, Some(&tray_exe), None).unwrap();
-        assert_eq!(found_bundle, bundle_dir.canonicalize().unwrap());
+        assert_eq!(found_bundle, dunce::canonicalize(&bundle_dir).unwrap());
 
         let found_node = bundled_node_bin_dir_from(None, &exe_dirs_for(&tray_exe)).unwrap();
-        assert_eq!(found_node.canonicalize().unwrap(), node_bin.canonicalize().unwrap());
+        assert_eq!(dunce::canonicalize(&found_node).unwrap(), dunce::canonicalize(&node_bin).unwrap());
 
         let found_cli = statecraft_bin_from(None, &tray_exe);
-        assert_eq!(found_cli, cli_bin.canonicalize().unwrap());
+        assert_eq!(found_cli, dunce::canonicalize(&cli_bin).unwrap());
     }
 }

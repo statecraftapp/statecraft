@@ -15,6 +15,9 @@
 // still calls. Keep this list and `capabilities/default.json` in sync with
 // the `generate_handler!` list in `src/main.rs`.
 fn main() {
+    if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+        println!("cargo:rustc-link-arg=/STACK:8388608");
+    }
     tauri_build::try_build(
         tauri_build::Attributes::new().app_manifest(
             tauri_build::AppManifest::new().commands(&[

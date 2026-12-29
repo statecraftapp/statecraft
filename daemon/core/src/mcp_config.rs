@@ -77,7 +77,15 @@ impl ClientKind {
                         .join("Claude")
                         .join("claude_desktop_config.json")
                 }
-                #[cfg(not(target_os = "macos"))]
+                #[cfg(target_os = "windows")]
+                {
+                    std::env::var_os("APPDATA")
+                        .map(PathBuf::from)
+                        .unwrap_or_else(|| home.join("AppData").join("Roaming"))
+                        .join("Claude")
+                        .join("claude_desktop_config.json")
+                }
+                #[cfg(not(any(target_os = "macos", target_os = "windows")))]
                 {
                     home.join(".config")
                         .join("Claude")
@@ -186,21 +194,43 @@ pub fn find_agent_cli_binary(client_id: &str, home_override: Option<&Path>) -> O
                 return Some(explicit);
             }
             if let Some(h) = home.as_ref() {
-                for user_local in [h.join(".local/bin/claude"), h.join(".claude/local/claude")] {
+                #[cfg(windows)]
+                let user_locals = [
+                    h.join(".local/bin/claude.exe"),
+                    h.join(".claude/local/claude.exe"),
+                    h.join("AppData/Roaming/npm/claude.cmd"),
+                ];
+                #[cfg(not(windows))]
+                let user_locals = [h.join(".local/bin/claude"), h.join(".claude/local/claude")];
+                for user_local in user_locals {
                     if user_local.is_file() {
                         return Some(user_local);
                     }
                 }
             }
+            #[cfg(windows)]
+            if let Some(found) = find_on_path("claude.exe").or_else(|| find_on_path("claude.cmd")) {
+                return Some(found);
+            }
+            #[cfg(not(windows))]
             if let Some(found) = find_on_path("claude") {
                 return Some(found);
             }
-            [
-                PathBuf::from("/opt/homebrew/bin/claude"),
-                PathBuf::from("/usr/local/bin/claude"),
-            ]
-            .into_iter()
-            .find(|p| p.is_file())
+            #[cfg(not(windows))]
+            {
+                [
+                    PathBuf::from("/opt/homebrew/bin/claude"),
+                    PathBuf::from("/usr/local/bin/claude"),
+                ]
+                .into_iter()
+                .find(|p| p.is_file())
+            }
+            #[cfg(windows)]
+            {
+                std::env::var_os("APPDATA")
+                    .map(|a| PathBuf::from(a).join("npm").join("claude.cmd"))
+                    .filter(|p| p.is_file())
+            }
         }
         "codex" => {
             if let Some(explicit) = std::env::var_os("STATECRAFT_CODEX_BIN")
@@ -209,16 +239,36 @@ pub fn find_agent_cli_binary(client_id: &str, home_override: Option<&Path>) -> O
             {
                 return Some(explicit);
             }
+            #[cfg(windows)]
+            if let Some(found) = find_on_path("codex.exe").or_else(|| find_on_path("codex.cmd")) {
+                return Some(found);
+            }
+            #[cfg(not(windows))]
             if let Some(found) = find_on_path("codex") {
                 return Some(found);
             }
             let mut candidates = Vec::new();
             if let Some(h) = home.as_ref() {
-                candidates.push(h.join(".local/bin/codex"));
-                candidates.push(h.join(".npm-global/bin/codex"));
+                #[cfg(windows)]
+                {
+                    candidates.push(h.join(".local/bin/codex.exe"));
+                    candidates.push(h.join("AppData/Roaming/npm/codex.cmd"));
+                }
+                #[cfg(not(windows))]
+                {
+                    candidates.push(h.join(".local/bin/codex"));
+                    candidates.push(h.join(".npm-global/bin/codex"));
+                }
             }
-            candidates.push(PathBuf::from("/opt/homebrew/bin/codex"));
-            candidates.push(PathBuf::from("/usr/local/bin/codex"));
+            #[cfg(windows)]
+            if let Some(appdata) = std::env::var_os("APPDATA") {
+                candidates.push(PathBuf::from(appdata).join("npm").join("codex.cmd"));
+            }
+            #[cfg(not(windows))]
+            {
+                candidates.push(PathBuf::from("/opt/homebrew/bin/codex"));
+                candidates.push(PathBuf::from("/usr/local/bin/codex"));
+            }
             candidates.into_iter().find(|p| p.is_file())
         }
         _ => None,
@@ -236,47 +286,81 @@ fn is_running_from_appimage() -> bool {
     }
 }
 
+/// Stable Homebrew symlink paths that survive `brew upgrade` (unlike versioned
+/// `Cellar/statecraft/<ver>/libexec/statecraft` paths). Checked in preference
+/// order after `cli_install_path()`.
+fn homebrew_stable_cli_paths() -> Vec<PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        vec![
+            PathBuf::from("/opt/homebrew/opt/statecraft/bin/statecraft"),
+            PathBuf::from("/opt/homebrew/bin/statecraft"),
+            PathBuf::from("/usr/local/opt/statecraft/bin/statecraft"),
+        ]
+    }
+    #[cfg(target_os = "linux")]
+    {
+        vec![
+            PathBuf::from("/home/linuxbrew/.linuxbrew/opt/statecraft/bin/statecraft"),
+            PathBuf::from("/home/linuxbrew/.linuxbrew/bin/statecraft"),
+        ]
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        Vec::new()
+    }
+}
+
 /// Resolve the executable path written into MCP client configs.
 ///
 /// Prefers `cli_install_path()` (`/usr/local/bin/statecraft` on macOS,
-/// `$XDG_BIN_HOME/statecraft` or `~/.local/bin/statecraft` on Linux) when it
-/// already points at the active binary, so future app updates keep the config
-/// valid. Otherwise falls back directly to the active CLI binary path
-/// (including `Statecraft.app/Contents/Resources/statecraft`), requiring zero
+/// `$XDG_BIN_HOME/statecraft` or `~/.local/bin/statecraft` on Linux) or a
+/// stable Homebrew `opt`/`bin` symlink when it already points at the active
+/// binary, so future app updates and `brew upgrade` keep the config valid.
+/// Otherwise falls back directly to the active CLI binary path (including
+/// `Statecraft.app/Contents/Resources/statecraft`), requiring zero
 /// administrator escalation. Inside a Linux AppImage, skips the bundled binary
 /// fallback because the FUSE mount path disappears on exit.
 pub fn resolve_mcp_command(explicit_bin: Option<&Path>) -> String {
-    let symlink = crate::build_info::cli_install_path();
+    let mut candidates = vec![crate::build_info::cli_install_path()];
+    for path in homebrew_stable_cli_paths() {
+        if !candidates.contains(&path) {
+            candidates.push(path);
+        }
+    }
     let is_appimage = is_running_from_appimage();
     let bundled = if explicit_bin.is_none() && !is_appimage {
         crate::local_stack::statecraft_bin()
     } else {
         None
     };
-    resolve_mcp_command_from(explicit_bin, bundled, &symlink, is_appimage)
+    resolve_mcp_command_from(explicit_bin, bundled, &candidates, is_appimage)
 }
 
 fn resolve_mcp_command_from(
     explicit_bin: Option<&Path>,
     bundled_bin: Option<PathBuf>,
-    symlink: &Path,
+    stable_candidates: &[PathBuf],
     is_appimage: bool,
 ) -> String {
     let source = explicit_bin
         .map(Path::to_path_buf)
         .or_else(|| (!is_appimage).then_some(bundled_bin).flatten());
 
-    if symlink.is_file() {
-        match source.as_ref() {
-            Some(src) => {
-                if let (Ok(sym_canon), Ok(src_canon)) = (symlink.canonicalize(), src.canonicalize())
-                {
-                    if sym_canon == src_canon {
-                        return symlink.display().to_string();
+    for candidate in stable_candidates {
+        if candidate.is_file() {
+            match source.as_ref() {
+                Some(src) => {
+                    if let (Ok(sym_canon), Ok(src_canon)) =
+                        (candidate.canonicalize(), src.canonicalize())
+                    {
+                        if sym_canon == src_canon {
+                            return candidate.display().to_string();
+                        }
                     }
                 }
+                None => return candidate.display().to_string(),
             }
-            None => return symlink.display().to_string(),
         }
     }
 
@@ -840,14 +924,48 @@ args = [\"-y\", \"@modelcontextprotocol/server-github\"]
         std::fs::write(&mount_bin, "#!/bin/sh\n").expect("write mount bin");
 
         let missing_symlink = dir.path().join("local/bin/statecraft");
-        let cmd = resolve_mcp_command_from(None, Some(mount_bin.clone()), &missing_symlink, true);
+        let cmd = resolve_mcp_command_from(
+            None,
+            Some(mount_bin.clone()),
+            std::slice::from_ref(&missing_symlink),
+            true,
+        );
         assert_eq!(cmd, FALLBACK_COMMAND);
 
         // When a standalone CLI exists at cli_install_path(), AppImage uses it.
         std::fs::create_dir_all(missing_symlink.parent().unwrap()).expect("mkdir local/bin");
         std::fs::write(&missing_symlink, "#!/bin/sh\n").expect("write standalone cli");
-        let cmd_with_standalone =
-            resolve_mcp_command_from(None, Some(mount_bin), &missing_symlink, true);
+        let cmd_with_standalone = resolve_mcp_command_from(
+            None,
+            Some(mount_bin),
+            std::slice::from_ref(&missing_symlink),
+            true,
+        );
         assert_eq!(cmd_with_standalone, missing_symlink.display().to_string());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn homebrew_cellar_binary_resolves_to_stable_opt_symlink() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cellar_bin = dir
+            .path()
+            .join("Cellar/statecraft/3.5.0/libexec/statecraft");
+        std::fs::create_dir_all(cellar_bin.parent().unwrap()).expect("mkdir cellar");
+        std::fs::write(&cellar_bin, "#!/bin/sh\n").expect("write cellar bin");
+
+        let opt_link = dir.path().join("opt/statecraft/bin/statecraft");
+        std::fs::create_dir_all(opt_link.parent().unwrap()).expect("mkdir opt");
+        std::os::unix::fs::symlink(&cellar_bin, &opt_link).expect("symlink opt");
+
+        let bin_link = dir.path().join("bin/statecraft");
+        std::fs::create_dir_all(bin_link.parent().unwrap()).expect("mkdir bin");
+        std::os::unix::fs::symlink(&cellar_bin, &bin_link).expect("symlink bin");
+
+        let missing_default = dir.path().join("usr/local/bin/statecraft");
+        let candidates = vec![missing_default, opt_link.clone(), bin_link];
+
+        let cmd = resolve_mcp_command_from(None, Some(cellar_bin), &candidates, false);
+        assert_eq!(cmd, opt_link.display().to_string());
     }
 }

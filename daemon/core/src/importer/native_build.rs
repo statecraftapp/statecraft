@@ -705,11 +705,12 @@ pub(super) fn unbuilt_workspace_package(text: &str, install_cwd: &Path, config_r
     };
     // Absolute paths through `node_modules`, to a file that does not exist.
     for token in text.split(|c: char| c.is_whitespace() || matches!(c, '\'' | '"' | '`' | '(' | ')')) {
-        let Some(idx) = token.rfind("/node_modules/") else { continue };
-        if !token.starts_with('/') || Path::new(token).exists() {
+        let norm = token.replace('\\', "/");
+        let Some(idx) = norm.rfind("/node_modules/") else { continue };
+        if !Path::new(token).is_absolute() || Path::new(token).exists() {
             continue;
         }
-        let Some(name) = package_name(&token[idx + "/node_modules/".len()..]) else { continue };
+        let Some(name) = package_name(&norm[idx + "/node_modules/".len()..]) else { continue };
         let dir = Path::new(&token[..idx]).join("node_modules").join(&name);
         if own_folder(&dir) {
             return Some(name);
@@ -741,7 +742,10 @@ mod unbuilt_workspace_package_tests {
         let root = tmp.path().canonicalize().unwrap();
         std::fs::create_dir_all(root.join("packages/logger")).unwrap();
         std::fs::create_dir_all(root.join("apps/web/node_modules/@acme")).unwrap();
+        #[cfg(unix)]
         std::os::unix::fs::symlink(root.join("packages/logger"), root.join("apps/web/node_modules/@acme/logger")).unwrap();
+        #[cfg(windows)]
+        junction::create(root.join("packages/logger"), root.join("apps/web/node_modules/@acme/logger")).unwrap();
         let missing = root.join("apps/web/node_modules/@acme/logger/dist/index.cjs");
         let text = format!("Cannot find module '{}'", missing.display());
         assert_eq!(unbuilt_workspace_package(&text, &root, &root.join("apps/web")), Some("@acme/logger".into()));

@@ -25,6 +25,7 @@ fn run(home: &std::path::Path, args: &[&str]) -> std::process::Output {
     Command::new(env!("CARGO_BIN_EXE_statecraft"))
         .args(args)
         .env("HOME", home)
+        .env("STATECRAFT_HOME", home)
         .env_remove("STATECRAFT_TOKEN")
         .output()
         .expect("run statecraft")

@@ -200,8 +200,12 @@ async fn run_validator(yaml: &str, options: ValidateOptions) -> Result<Validatio
     // install a custom ESM resolve/load hook. Node 20+ prefers the
     // in-script `register()` API, but --experimental-loader still works
     // and keeps this path single-command regardless of Node version.
-    let loader_arg = format!("--experimental-loader={}", loader_path.display());
+    let loader_spec = url::Url::from_file_path(&loader_path)
+        .map(|u| u.to_string())
+        .unwrap_or_else(|()| loader_path.display().to_string());
+    let loader_arg = format!("--experimental-loader={loader_spec}");
     let mut cmd = Command::new("node");
+    crate::process_registry::configure_no_window(&mut cmd);
     cmd.arg(&loader_arg)
         // Silence the "ExperimentalWarning: Custom ESM Loaders is an
         // experimental feature…" that Node prints to stderr on every

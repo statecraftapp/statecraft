@@ -789,7 +789,7 @@ pub(crate) async fn start_folder_serve(
 
 /// Canonicalize a `--folder` path and derive its display label before creating a run.
 pub(crate) fn resolve_import_folder(folder: &Path) -> Result<(PathBuf, String)> {
-    let root = std::fs::canonicalize(folder)
+    let root = dunce::canonicalize(folder)
         .with_context(|| format!("Not a folder: {}", folder.display()))?;
     if !root.is_dir() {
         anyhow::bail!("Not a folder: {}", root.display());

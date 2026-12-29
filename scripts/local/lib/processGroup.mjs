@@ -5,6 +5,8 @@
 // process in the group. Windows has no process groups, so there only the
 // child itself is stopped.
 
+import { execFileSync } from 'node:child_process';
+
 const POLL_MS = 100;
 
 /** Whether any process in the group led by `pid` is still running. */
@@ -49,9 +51,15 @@ export async function stopProcessGroup(child, { graceMs = 5000 } = {}) {
   const pid = child.pid;
   if (pid === undefined) return;
   if (process.platform === 'win32') {
-    if (!exited(child)) child.kill('SIGTERM');
-    await waitUntil(() => exited(child), graceMs);
-    if (!exited(child)) child.kill('SIGKILL');
+    try {
+      execFileSync('taskkill', ['/PID', String(pid), '/T', '/F'], {
+        stdio: 'ignore',
+        windowsHide: true,
+      });
+    } catch {
+      if (!exited(child)) child.kill('SIGKILL');
+    }
+    await waitUntil(() => exited(child), Math.min(graceMs, 5000));
     return;
   }
   signalGroup(pid, 'SIGTERM');

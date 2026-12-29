@@ -14,13 +14,11 @@
 use std::fs::{File, OpenOptions};
 use std::path::PathBuf;
 
-use nix::fcntl::{Flock, FlockArg};
-
 use crate::auth::Store;
 
 /// Exclusive lease on the shared credential file. Unlocks on drop.
 #[derive(Debug)]
-pub struct RefreshLease(#[allow(dead_code)] Flock<File>);
+pub struct RefreshLease(#[allow(dead_code)] File);
 
 fn lock_path(store: Store) -> Option<PathBuf> {
     crate::auth::lock_path_for(store).ok()
@@ -32,8 +30,8 @@ fn lock_path(store: Store) -> Option<PathBuf> {
 /// for the holder's network round-trip. Returns `None` on I/O failure so
 /// refresh still proceeds without locking.
 ///
-/// Not reentrant: `flock` is per-fd and each call opens a fresh fd, so nested
-/// calls deadlock. Callers (`BackendHttpClient::refresh_tokens` and
+/// Not reentrant: file locks are per-handle and each call opens a fresh handle,
+/// so nested calls deadlock. Callers (`BackendHttpClient::refresh_tokens` and
 /// [`crate::auth::mark_expired`]) must not nest, and load/persist callbacks
 /// must not re-acquire the lease.
 ///
@@ -55,10 +53,10 @@ pub fn acquire(store: Store) -> Option<RefreshLease> {
             tracing::debug!("auth lease: opening {} failed: {err}", path.display());
         })
         .ok()?;
-    match Flock::lock(file, FlockArg::LockExclusive) {
-        Ok(flock) => Some(RefreshLease(flock)),
-        Err((_file, errno)) => {
-            tracing::debug!("auth lease: flock failed: {errno}");
+    match file.lock() {
+        Ok(()) => Some(RefreshLease(file)),
+        Err(err) => {
+            tracing::debug!("auth lease: lock failed: {err}");
             None
         }
     }
@@ -70,9 +68,9 @@ mod tests {
     use std::sync::mpsc;
     use std::time::Duration;
 
-    /// Verify `flock` mutual exclusion across distinct fds in the same process.
-    /// Uses a temp path instead of `acquire()` to avoid contending with a live
-    /// `~/.statecraft/auth.lock`.
+    /// Verify exclusive file lock mutual exclusion across distinct handles in
+    /// the same process. Uses a temp path instead of `acquire()` to avoid
+    /// contending with a live `~/.statecraft/auth.lock`.
     #[test]
     fn lease_is_exclusive_across_fds() {
         let dir = tempfile::tempdir().unwrap();
@@ -87,7 +85,8 @@ mod tests {
                 .unwrap()
         };
 
-        let first = Flock::lock(open(), FlockArg::LockExclusive).ok().unwrap();
+        let first = open();
+        first.lock().expect("first lock");
 
         let (tx, rx) = mpsc::channel();
         let path2 = path.clone();
@@ -99,22 +98,22 @@ mod tests {
                 .truncate(false)
                 .open(&path2)
                 .unwrap();
-            let held = Flock::lock(file, FlockArg::LockExclusive).ok().unwrap();
+            file.lock().expect("waiter lock");
             tx.send(()).unwrap();
-            drop(held);
+            drop(file);
         });
 
-        // The second fd must still be blocked while we hold the first.
+        // The second handle must still be blocked while we hold the first.
         assert!(
             rx.recv_timeout(Duration::from_millis(300)).is_err(),
-            "second fd acquired the lease while the first still held it"
+            "second handle acquired the lease while the first still held it"
         );
 
         drop(first);
 
         assert!(
             rx.recv_timeout(Duration::from_secs(5)).is_ok(),
-            "second fd never acquired the lease after the first released"
+            "second handle never acquired the lease after the first released"
         );
         waiter.join().unwrap();
     }
@@ -130,6 +129,6 @@ mod tests {
             .truncate(false)
             .open(&path)
             .unwrap();
-        assert!(Flock::lock(file, FlockArg::LockExclusive).is_ok());
+        assert!(file.lock().is_ok());
     }
 }

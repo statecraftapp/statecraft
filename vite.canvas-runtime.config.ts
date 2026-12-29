@@ -1,5 +1,6 @@
 import { defineConfig, type Plugin } from 'vite';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 // Builds the canvas frame runtime ESM modules served from the canvas origin
 // under `/canvas-runtime/`:
@@ -11,7 +12,7 @@ import path from 'node:path';
 //   - `runtime-error-hints.mjs`: Shared `runtimeErrorHints` + `stackTrace`
 //     helpers imported by both React and Vue srcdoc frames for hint parity.
 
-const __dirname = path.dirname(new URL(import.meta.url).pathname);
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 const REACT_LIVE_ENTRY = 'virtual:statecraft-react-live';
 const HINTS_ENTRY = 'virtual:statecraft-runtime-error-hints';
@@ -165,8 +166,9 @@ export function canvasRuntimeVirtualEntries(): Plugin {
     name: 'statecraft:canvas-runtime-virtual-entries',
     enforce: 'pre',
     resolveId(id) {
-      if (id === REACT_LIVE_ENTRY || id.endsWith('/' + REACT_LIVE_ENTRY)) return RESOLVED_REACT_LIVE;
-      if (id === HINTS_ENTRY || id.endsWith('/' + HINTS_ENTRY)) return RESOLVED_HINTS;
+      const norm = id.replace(/\\/g, '/');
+      if (norm === REACT_LIVE_ENTRY || norm.endsWith('/' + REACT_LIVE_ENTRY)) return RESOLVED_REACT_LIVE;
+      if (norm === HINTS_ENTRY || norm.endsWith('/' + HINTS_ENTRY)) return RESOLVED_HINTS;
       return null;
     },
     load(id) {

@@ -17,9 +17,9 @@ import { Button, Card, FieldLabel, PageHeader, Row, SegmentedControl, Stack, Tex
 import { FolderPath } from '../../ui/FirstUse/FirstUse';
 import { ReadOnlyNote } from '../imports/ReadOnlyNote';
 
-// Basename of a macOS/Unix path, for a friendly folder label.
+// Basename of a POSIX or Windows path, for a friendly folder label.
 function pathBasename(p: string): string {
-  const parts = p.replace(/\/+$/, '').split('/');
+  const parts = p.replace(/[/\\]+$/, '').split(/[/\\]+/);
   return parts[parts.length - 1] || p;
 }
 

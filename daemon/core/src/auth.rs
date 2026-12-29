@@ -94,6 +94,9 @@ fn is_false(b: &bool) -> bool {
 
 /// Absolute path to this build's state directory.
 pub fn state_dir() -> Result<PathBuf> {
+    if let Some(home) = std::env::var_os("STATECRAFT_HOME").filter(|v| !v.is_empty()) {
+        return Ok(PathBuf::from(home).join(STATE_DIR_NAME));
+    }
     let home = directories::BaseDirs::new()
         .context("no home directory")?
         .home_dir()

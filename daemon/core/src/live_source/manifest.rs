@@ -770,13 +770,13 @@ pub fn read_handoff_check(path: &Path) -> Option<HandoffCheckDeclared> {
 /// instead of the manifest's directory (used when the manifest lives outside the repo).
 pub fn load_manifest_with_root(path: &Path, root: Option<&Path>) -> Result<Manifest, ManifestError> {
     let root = match root {
-        Some(r) => Some(r.canonicalize().map_err(|e| ManifestError::Read {
+        Some(r) => Some(dunce::canonicalize(&r).map_err(|e| ManifestError::Read {
             path: r.to_path_buf(),
             source: e,
         })?),
         None => None,
     };
-    let abs = path.canonicalize().map_err(|e| match e.kind() {
+    let abs = dunce::canonicalize(&path).map_err(|e| match e.kind() {
         std::io::ErrorKind::NotFound => ManifestError::NotFound(path.to_path_buf()),
         _ => ManifestError::Read {
             path: path.to_path_buf(),
@@ -872,7 +872,7 @@ pub fn load_manifest_with_root(path: &Path, root: Option<&Path>) -> Result<Manif
         (None, Some(_)) => manifest_dir.to_path_buf(),
         (Some(entry), _) => {
             let entry_resolved = resolve_relative(manifest_dir, entry);
-            match entry_resolved.canonicalize() {
+            match dunce::canonicalize(&entry_resolved) {
                 Ok(p) => p,
                 Err(_) if defer_entry_existence && entry_has_file_shape(entry) => {
                     // Canonicalise the existing prefix so `entry_abs` stays symlink-consistent
@@ -898,8 +898,7 @@ pub fn load_manifest_with_root(path: &Path, root: Option<&Path>) -> Result<Manif
         Some(frame) => {
             let resolved = resolve_relative(manifest_dir, frame);
             let canonical =
-                resolved
-                    .canonicalize()
+                dunce::canonicalize(&resolved)
                     .map_err(|_| ManifestError::FrameMissing {
                         path: abs.clone(),
                         frame: frame.to_string(),
@@ -931,8 +930,7 @@ pub fn load_manifest_with_root(path: &Path, root: Option<&Path>) -> Result<Manif
         Some(frame_install) => {
             let resolved = resolve_relative(manifest_dir, frame_install);
             let canonical =
-                resolved
-                    .canonicalize()
+                dunce::canonicalize(&resolved)
                     .map_err(|_| ManifestError::FrameInstallMissing {
                         path: abs.clone(),
                         frame_install: frame_install.to_string(),
@@ -961,8 +959,7 @@ pub fn load_manifest_with_root(path: &Path, root: Option<&Path>) -> Result<Manif
     let plugins_abs = match build_raw.plugins.as_deref() {
         Some(plugins) => {
             let resolved = resolve_relative(manifest_dir, plugins);
-            let canonical = resolved
-                .canonicalize()
+            let canonical = dunce::canonicalize(&resolved)
                 .map_err(|_| ManifestError::PluginsMissing {
                     path: abs.clone(),
                     plugins: plugins.to_string(),
@@ -1073,8 +1070,7 @@ pub fn load_manifest_with_root(path: &Path, root: Option<&Path>) -> Result<Manif
             for entry in t.globals_css {
                 let resolved = resolve_relative(manifest_dir, &entry);
                 let canonical =
-                    resolved
-                        .canonicalize()
+                    dunce::canonicalize(&resolved)
                         .map_err(|_| ManifestError::TailwindGlobalsMissing {
                             path: abs.clone(),
                             globals_css: entry.clone(),
@@ -1086,8 +1082,7 @@ pub fn load_manifest_with_root(path: &Path, root: Option<&Path>) -> Result<Manif
                 Some(cfg) if !cfg.trim().is_empty() => {
                     let resolved = resolve_relative(manifest_dir, cfg);
                     let canonical =
-                        resolved
-                            .canonicalize()
+                        dunce::canonicalize(&resolved)
                             .map_err(|_| ManifestError::TailwindConfigMissing {
                                 path: abs.clone(),
                                 config: cfg.to_string(),
@@ -1103,7 +1098,7 @@ pub fn load_manifest_with_root(path: &Path, root: Option<&Path>) -> Result<Manif
                 .iter()
                 .map(|pat| {
                     let p = Path::new(pat);
-                    if p.is_absolute() {
+                    if p.is_absolute() || pat.starts_with('/') {
                         pat.clone()
                     } else {
                         manifest_dir
@@ -1208,8 +1203,7 @@ pub fn load_manifest_with_root(path: &Path, root: Option<&Path>) -> Result<Manif
                 // Defer existence past `workspaceBuildCommand` (e.g. Nuxt `#build` -> `.nuxt/`);
                 // the bundler re-checks after that command runs.
                 if !defer_entry_existence {
-                    resolved
-                        .canonicalize()
+                    dunce::canonicalize(&resolved)
                         .map_err(|_| ManifestError::AliasPathMissing {
                             path: abs.clone(),
                             name: name.clone(),
@@ -1238,8 +1232,7 @@ pub fn load_manifest_with_root(path: &Path, root: Option<&Path>) -> Result<Manif
             continue;
         }
         let resolved = resolve_relative(manifest_dir, &trimmed);
-        resolved
-            .canonicalize()
+        dunce::canonicalize(&resolved)
             .map_err(|_| ManifestError::ScssSharedMissing {
                 path: abs.clone(),
                 scss_shared: trimmed.clone(),
@@ -1256,8 +1249,7 @@ pub fn load_manifest_with_root(path: &Path, root: Option<&Path>) -> Result<Manif
         }
         let resolved = resolve_relative(manifest_dir, &trimmed);
         let canonical =
-            resolved
-                .canonicalize()
+            dunce::canonicalize(&resolved)
                 .map_err(|_| ManifestError::ScssLoadPathMissing {
                     path: abs.clone(),
                     load_path: trimmed.clone(),
@@ -1454,7 +1446,7 @@ fn native_build_options(
     }
     let existing = |field: &'static str, value: &str| -> Result<PathBuf, ManifestError> {
         let resolved = resolve_relative(manifest_dir, value);
-        resolved.canonicalize().map_err(|_| ManifestError::BundlerPathMissing {
+        dunce::canonicalize(&resolved).map_err(|_| ManifestError::BundlerPathMissing {
             path: manifest_path.to_path_buf(),
             field,
             value: value.to_string(),
@@ -1571,8 +1563,7 @@ fn parse_install(
             } else {
                 let resolved = resolve_relative(manifest_dir, &trimmed);
                 let canonical =
-                    resolved
-                        .canonicalize()
+                    dunce::canonicalize(&resolved)
                         .map_err(|_| ManifestError::InstallCwdMissing {
                             path: abs.to_path_buf(),
                             install_cwd: trimmed.clone(),
@@ -2052,7 +2043,7 @@ fn canonicalize_existing_prefix(path: &Path) -> PathBuf {
     let mut tail: Vec<std::ffi::OsString> = Vec::new();
     let mut cursor = path.to_path_buf();
     loop {
-        if let Ok(real) = cursor.canonicalize() {
+        if let Ok(real) = dunce::canonicalize(&cursor) {
             let mut out = real;
             for seg in tail.iter().rev() {
                 out.push(seg);
@@ -4062,7 +4053,7 @@ mod tests {
         let tw = m.tailwind_build.expect("tailwind.build parsed");
         assert_eq!(tw.content.len(), 2);
         assert!(tw.content[0].contains("packages/ui/src/**/*.tsx"));
-        assert!(tw.content[0].starts_with('/'));
+        assert!(Path::new(&tw.content[0]).is_absolute(), "{}", tw.content[0]);
         assert_eq!(tw.content[1], "/absolute/path/**/*.tsx");
     }
 
@@ -4256,7 +4247,7 @@ mod tests {
         assert!(m
             .build
             .entry_abs
-            .starts_with(tmp.path().canonicalize().unwrap()));
+            .starts_with(dunce::canonicalize(&tmp.path()).unwrap()));
     }
 
     #[test]
@@ -4747,6 +4738,6 @@ mod tests {
         assert!(load_manifest(&path).is_err(), "the manifest's own folder has no entry");
         let m = load_manifest_with_root(&path, Some(&repo)).unwrap();
         assert!(m.build.entry_abs.ends_with("repo/src/index.tsx"));
-        assert!(m.path.starts_with(elsewhere.canonicalize().unwrap()));
+        assert!(m.path.starts_with(dunce::canonicalize(&elsewhere).unwrap()));
     }
 }

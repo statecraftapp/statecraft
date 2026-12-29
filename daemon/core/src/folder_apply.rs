@@ -386,7 +386,7 @@ pub fn derive_ds_source_tree(root: &Path) -> Option<Vec<String>> {
             return derive_tree_from_entry_source(root, src, &manifest.aliases);
         }
         // `entry_abs` is absolute; the guard compares repo-relative paths.
-        let root_canon = root.canonicalize().ok();
+        let root_canon = dunce::canonicalize(root).ok();
         let rel = root_canon
             .as_deref()
             .and_then(|rc| manifest.build.entry_abs.strip_prefix(rc).ok())

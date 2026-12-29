@@ -31,6 +31,7 @@
   },
   "bundle": {
     "active": true,
+    "createUpdaterArtifacts": false,
     "targets": [
       "app",
       "dmg"
@@ -43,6 +44,7 @@
       "icons/icon.ico"
     ],
     "category": "DeveloperTool",
+    "publisher": "Statecraft",
     "shortDescription": "Statecraft, running on your computer",
     "longDescription": "Statecraft runs on this computer: the editor, the database and the agents, with your projects synced to a local folder you can edit with any editor or coding agent.",
     "resources": {
@@ -78,6 +80,10 @@
           "statecraft"
         ]
       }
+    },
+    "updater": {
+      "pubkey": "",
+      "endpoints": []
     }
   }
 }

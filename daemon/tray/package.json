@@ -13,7 +13,8 @@
     "build:dev": "npm run build:cli:dev && cargo tauri build --features dev --config src-tauri/tauri.dev.conf.json",
     "tauri:dev:dev": "npm run build:cli:dev && cargo tauri dev --features dev --config src-tauri/tauri.dev.conf.json",
     "build:local": "npm --prefix ../.. run build:local && node ../../scripts/local/fetch-node.mjs && npm run build:cli:prod && cargo tauri build",
-    "build:local:linux": "npm --prefix ../.. run build:local && node ../../scripts/local/fetch-node.mjs && npm run build:cli:prod && APPIMAGE_EXTRACT_AND_RUN=1 NO_STRIP=true npx tauri build --bundles deb,appimage"
+    "build:local:linux": "npm --prefix ../.. run build:local && node ../../scripts/local/fetch-node.mjs && npm run build:cli:prod && APPIMAGE_EXTRACT_AND_RUN=1 NO_STRIP=true npx tauri build --bundles deb,appimage",
+    "build:local:windows": "npm --prefix ../.. run build:local && node ../../scripts/local/fetch-node.mjs --platform win32-x64 && npm run build:cli:prod && npx tauri build --config src-tauri/tauri.windows.conf.json --bundles nsis"
   },
   "dependencies": {
     "@tauri-apps/api": "^2.13.0",

@@ -220,7 +220,7 @@ fn login_shell_node_dir_with(shell: &str, timeout: Duration) -> Option<PathBuf> 
     node_path.parent().map(|p| p.to_path_buf())
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 

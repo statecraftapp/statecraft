@@ -14,10 +14,10 @@ import { FirstUseShell } from './FirstUseShell';
 import { Button, Card, Row, Stack, Text } from '../../ui';
 import { FolderPath } from '../../ui/FirstUse/FirstUse';
 
-// Basename of a macOS/Unix path, for a friendly folder label. The real path is
-// never sent to Statecraft — only this label is stored on the run row.
+// Basename of a POSIX or Windows path, for a friendly folder label. The real
+// path is never sent to Statecraft — only this label is stored on the run row.
 function pathBasename(p: string): string {
-  const parts = p.replace(/\/+$/, '').split('/');
+  const parts = p.replace(/[/\\]+$/, '').split(/[/\\]+/);
   return parts[parts.length - 1] || p;
 }
 

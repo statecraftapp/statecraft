@@ -38,33 +38,40 @@ const TARGET_SOFT_LIMIT: u64 = 8192;
 /// still start, though it will fail later in the specific way this exists to
 /// prevent. The outcome is logged either way.
 pub fn raise_open_file_limit() -> io::Result<u64> {
-    use nix::sys::resource::{getrlimit, setrlimit, Resource};
+    #[cfg(unix)]
+    {
+        use nix::sys::resource::{getrlimit, setrlimit, Resource};
 
-    let (soft, hard) = getrlimit(Resource::RLIMIT_NOFILE)
-        .map_err(|e| io::Error::other(format!("getrlimit: {e}")))?;
-    if soft >= TARGET_SOFT_LIMIT {
-        tracing::debug!("[fd-limit] soft limit already {soft}; leaving it alone");
-        return Ok(soft);
+        let (soft, hard) = getrlimit(Resource::RLIMIT_NOFILE)
+            .map_err(|e| io::Error::other(format!("getrlimit: {e}")))?;
+        if soft >= TARGET_SOFT_LIMIT {
+            tracing::debug!("[fd-limit] soft limit already {soft}; leaving it alone");
+            return Ok(soft);
+        }
+        // `hard` is `RLIM_INFINITY` on macOS, which is larger than anything we
+        // would ask for; `min` keeps us honest on a host that caps it.
+        let want = TARGET_SOFT_LIMIT.min(hard);
+        match setrlimit(Resource::RLIMIT_NOFILE, want, hard) {
+            Ok(()) => {
+                tracing::info!("[fd-limit] raised the open-file soft limit {soft} -> {want}");
+                Ok(want)
+            }
+            Err(err) => {
+                tracing::warn!(
+                    "[fd-limit] could not raise the open-file soft limit from {soft}: {err}. \
+                     Spawns and network polls may fail with EMFILE under load."
+                );
+                Ok(soft)
+            }
+        }
     }
-    // `hard` is `RLIM_INFINITY` on macOS, which is larger than anything we
-    // would ask for; `min` keeps us honest on a host that caps it.
-    let want = TARGET_SOFT_LIMIT.min(hard);
-    match setrlimit(Resource::RLIMIT_NOFILE, want, hard) {
-        Ok(()) => {
-            tracing::info!("[fd-limit] raised the open-file soft limit {soft} -> {want}");
-            Ok(want)
-        }
-        Err(err) => {
-            tracing::warn!(
-                "[fd-limit] could not raise the open-file soft limit from {soft}: {err}. \
-                 Spawns and network polls may fail with EMFILE under load."
-            );
-            Ok(soft)
-        }
+    #[cfg(not(unix))]
+    {
+        Ok(TARGET_SOFT_LIMIT)
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 

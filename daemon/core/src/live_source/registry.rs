@@ -10,8 +10,6 @@ use std::fs::{self, File, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use nix::fcntl::{Flock, FlockArg};
-
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
@@ -91,11 +89,11 @@ fn read_file(path: &Path) -> Result<Vec<RegistryEntry>> {
 }
 
 /// Hold the registry's lock file, `live-sources.json.lock`, until the value is
-/// dropped. `flock` is released by the kernel when the process exits, so a
+/// dropped. The lock is released by the OS when the process exits, so a
 /// crash never leaves it held. `None` when the lock cannot be taken, for
-/// example on a filesystem without `flock`: the change then goes ahead
+/// example on a filesystem without file locks: the change then goes ahead
 /// unlocked rather than not at all.
-fn lock(path: &Path) -> Option<Flock<File>> {
+fn lock(path: &Path) -> Option<File> {
     let lock_path = path.with_extension("json.lock");
     let file = OpenOptions::new()
         .read(true)
@@ -105,8 +103,9 @@ fn lock(path: &Path) -> Option<Flock<File>> {
         .open(&lock_path)
         .map_err(|err| tracing::debug!("registry lock: opening {} failed: {err}", lock_path.display()))
         .ok()?;
-    Flock::lock(file, FlockArg::LockExclusive)
-        .map_err(|(_, errno)| tracing::debug!("registry lock: flock failed: {errno}"))
+    file.lock()
+        .map(|()| file)
+        .map_err(|err| tracing::debug!("registry lock: lock failed: {err}"))
         .ok()
 }
 

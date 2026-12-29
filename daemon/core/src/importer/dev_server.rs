@@ -13,7 +13,9 @@ use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Child;
 
+#[cfg(unix)]
 use nix::sys::signal::{kill, killpg, Signal};
+#[cfg(unix)]
 use nix::unistd::Pid;
 
 use super::bundler::{dev_server_repo_write_warning, resolve_install_cwd, LiveBundleSpec, RepoWriteProbe};
@@ -239,17 +241,24 @@ impl DevServer {
     }
 
     async fn stop_in_place(&mut self, grace: Duration) {
-        let Some(pid) = self.child.id() else { return };
-        let input = self.input_path();
-        // The process is this daemon's child and has not been reaped, so its
-        // pid, which is also its group id, cannot belong to anything else yet.
-        let _ = killpg(Pid::from_raw(pid as i32), Signal::SIGTERM);
-        if tokio::time::timeout(grace, self.child.wait()).await.is_err() {
-            let _ = killpg(Pid::from_raw(pid as i32), Signal::SIGKILL);
-            let _ = self.child.wait().await;
+        #[cfg(unix)]
+        {
+            let Some(pid) = self.child.id() else { return };
+            let input = self.input_path();
+            // The process is this daemon's child and has not been reaped, so its
+            // pid, which is also its group id, cannot belong to anything else yet.
+            let _ = killpg(Pid::from_raw(pid as i32), Signal::SIGTERM);
+            if tokio::time::timeout(grace, self.child.wait()).await.is_err() {
+                let _ = killpg(Pid::from_raw(pid as i32), Signal::SIGKILL);
+                let _ = self.child.wait().await;
+            }
+            // A wrapper such as fnm can exit before the node process it started.
+            stop_group_members(pid, &input, grace).await;
         }
-        // A wrapper such as fnm can exit before the node process it started.
-        stop_group_members(pid, &input, grace).await;
+        #[cfg(not(unix))]
+        {
+            crate::process_registry::stop_process_group(&mut self.child, grace).await;
+        }
         remove_server_folder(&self.plan.scratch);
     }
 
@@ -498,10 +507,12 @@ pub async fn start(plan: ServePlan) -> Result<DevServer, DevServerFailure> {
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::from(log))
-        // Its own process group, so stopping it also stops the node process
-        // behind an fnm, Volta or nvm wrapper.
-        .process_group(0)
         .kill_on_drop(true);
+    // Its own process group on Unix, so stopping it also stops the node process
+    // behind an fnm, Volta or nvm wrapper.
+    #[cfg(unix)]
+    cmd.process_group(0);
+    crate::process_registry::configure_no_window(&mut cmd);
     let mut child = cmd
         .spawn()
         .map_err(|e| DevServerFailure::plain("Could not start the dev server", e.to_string()))?;
@@ -538,8 +549,18 @@ pub async fn start(plan: ServePlan) -> Result<DevServer, DevServerFailure> {
             let _ = child.kill().await;
             let _ = child.wait().await;
             if let Some(pid) = pid {
-                let input_str = input_path.to_string_lossy().into_owned();
-                stop_group_members(pid, &input_str, STOP_GRACE).await;
+                #[cfg(unix)]
+                {
+                    let input_str = input_path.to_string_lossy().into_owned();
+                    stop_group_members(pid, &input_str, STOP_GRACE).await;
+                }
+                #[cfg(windows)]
+                {
+                    let _ = tokio::task::spawn_blocking(move || {
+                        crate::process_registry::terminate_process_tree(pid);
+                    })
+                    .await;
+                }
             }
             if let Some(result_line) = last_result_line {
                 if !startup_stdout.contains(&result_line) {
@@ -940,6 +961,7 @@ fn read_record_in(state: &Path, workspace_id: &str, slug: &str) -> Option<Proces
     serde_json::from_slice(&raw).ok()
 }
 
+#[cfg(unix)]
 fn ps(args: &[&str]) -> Option<String> {
     let out = std::process::Command::new("ps")
         .args(args)
@@ -950,19 +972,65 @@ fn ps(args: &[&str]) -> Option<String> {
     out.status.success().then(|| String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
-/// When the process started, as `ps` prints it, or `None` if it is not running.
+/// When the process started, or `None` if it is not running.
+#[cfg(unix)]
 fn process_start_time(pid: u32) -> Option<String> {
     let out = ps(&["-o", "lstart=", "-p", &pid.to_string()])?;
     let t = out.trim();
     (!t.is_empty()).then(|| t.to_string())
 }
 
+/// When the process started (Win32 `FILETIME` creation timestamp), or `None` if
+/// it is not running.
+#[cfg(windows)]
+fn process_start_time(pid: u32) -> Option<String> {
+    use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, STILL_ACTIVE};
+    use windows_sys::Win32::System::Threading::{
+        GetExitCodeProcess, GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+
+    if pid == 0 {
+        return None;
+    }
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle.is_null() {
+            return None;
+        }
+        let mut exit_code: u32 = 0;
+        let alive = GetExitCodeProcess(handle, &mut exit_code) != 0
+            && exit_code == STILL_ACTIVE as u32;
+        if !alive {
+            CloseHandle(handle);
+            return None;
+        }
+        let mut creation: FILETIME = std::mem::zeroed();
+        let mut exit: FILETIME = std::mem::zeroed();
+        let mut kernel: FILETIME = std::mem::zeroed();
+        let mut user: FILETIME = std::mem::zeroed();
+        let ok = GetProcessTimes(handle, &mut creation, &mut exit, &mut kernel, &mut user);
+        CloseHandle(handle);
+        if ok == 0 {
+            return None;
+        }
+        let ticks = ((creation.dwHighDateTime as u64) << 32) | (creation.dwLowDateTime as u64);
+        Some(ticks.to_string())
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+fn process_start_time(_pid: u32) -> Option<String> {
+    None
+}
+
 /// The processes in group `pgid` whose command line holds `input`.
+#[cfg(unix)]
 fn group_members(pgid: u32, input: &str) -> Vec<u32> {
     let Some(out) = ps(&["-A", "-ww", "-o", "pid=,pgid=,command="]) else { return Vec::new() };
     parse_group_members(&out, pgid, input)
 }
 
+#[cfg(any(unix, test))]
 fn parse_group_members(ps_output: &str, pgid: u32, input: &str) -> Vec<u32> {
     ps_output
         .lines()
@@ -982,48 +1050,77 @@ fn live_processes(record: &ProcessRecord) -> Vec<u32> {
     if record.input.is_empty() {
         return Vec::new();
     }
-    // A running leader with another start time is a different process that
-    // was given the same id. The system does not reuse a group's id while
-    // any of its members runs, so nothing of the server is left.
-    if let Some(started) = process_start_time(record.pid) {
-        if started != record.started {
-            return Vec::new();
+    #[cfg(unix)]
+    {
+        // A running leader with another start time is a different process that
+        // was given the same id. The system does not reuse a group's id while
+        // any of its members runs, so nothing of the server is left.
+        if let Some(started) = process_start_time(record.pid) {
+            if started != record.started {
+                return Vec::new();
+            }
+        }
+        group_members(record.pid, &record.input)
+    }
+    #[cfg(not(unix))]
+    {
+        match process_start_time(record.pid) {
+            Some(started) if started == record.started => vec![record.pid],
+            _ => Vec::new(),
         }
     }
-    group_members(record.pid, &record.input)
 }
 
 /// SIGTERM the group's processes whose command line holds `input`, wait up
 /// to `grace` for them to exit, then SIGKILL any left.
+#[cfg(unix)]
 async fn stop_group_members(pgid: u32, input: &str, grace: Duration) {
     let record = ProcessRecord { pid: pgid, started: String::new(), input: input.to_string() };
     stop_matching(&record, grace, |r| group_members(r.pid, &r.input)).await;
 }
 
-/// SIGTERM each process `find` returns, wait up to `grace` for them to exit,
-/// then SIGKILL any left. Each process is signalled by its own id, and only
-/// after `find` matched it again. Returns whether there was anything to stop.
+/// Stop each process `find` returns, waiting up to `grace` on Unix before
+/// SIGKILL. Returns whether there was anything to stop.
 async fn stop_matching(record: &ProcessRecord, grace: Duration, find: impl Fn(&ProcessRecord) -> Vec<u32>) -> bool {
     let first = find(record);
     if first.is_empty() {
         return false;
     }
-    for pid in &first {
-        let _ = kill(Pid::from_raw(*pid as i32), Signal::SIGTERM);
-    }
-    let deadline = std::time::Instant::now() + grace;
-    loop {
-        let left = find(record);
-        if left.is_empty() {
-            return true;
+    #[cfg(unix)]
+    {
+        for pid in &first {
+            let _ = kill(Pid::from_raw(*pid as i32), Signal::SIGTERM);
         }
-        if std::time::Instant::now() >= deadline {
-            for pid in left {
-                let _ = kill(Pid::from_raw(pid as i32), Signal::SIGKILL);
+        let deadline = std::time::Instant::now() + grace;
+        loop {
+            let left = find(record);
+            if left.is_empty() {
+                return true;
             }
-            return true;
+            if std::time::Instant::now() >= deadline {
+                for pid in left {
+                    let _ = kill(Pid::from_raw(pid as i32), Signal::SIGKILL);
+                }
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
         }
-        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    #[cfg(windows)]
+    {
+        let _ = grace;
+        for pid in first {
+            let _ = tokio::task::spawn_blocking(move || {
+                crate::process_registry::terminate_process_tree(pid);
+            })
+            .await;
+        }
+        true
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (first, grace);
+        false
     }
 }
 
@@ -1210,6 +1307,7 @@ mod tests {
 
     /// Start a process in its own group whose command line holds `input`,
     /// like a dev server.
+    #[cfg(unix)]
     fn spawn_fake_server(input: &str) -> std::process::Child {
         use std::os::unix::process::CommandExt;
         std::process::Command::new("sh")
@@ -1219,11 +1317,13 @@ mod tests {
             .unwrap()
     }
 
+    #[cfg(unix)]
     fn record_for(child: &std::process::Child, input: &str) -> ProcessRecord {
         let pid = child.id();
         ProcessRecord { pid, started: process_start_time(pid).unwrap(), input: input.to_string() }
     }
 
+    #[cfg(unix)]
     fn reap_in_background(mut child: std::process::Child) -> std::thread::JoinHandle<()> {
         std::thread::spawn(move || {
             let _ = child.wait();
@@ -1239,6 +1339,7 @@ mod tests {
         assert_eq!(parse_group_members(out, 10, "/tmp/a/serve/statecraft-serve-input.json"), vec![10]);
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_reused_process_id_never_matches() {
         let input = format!("/tmp/statecraft-test-{}/serve/{INPUT_FILE}", std::process::id());
@@ -1259,6 +1360,7 @@ mod tests {
         reap_in_background(child).join().unwrap();
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn without_a_daemon_the_recorded_process_is_stopped() {
         let state = tempfile::tempdir().unwrap();

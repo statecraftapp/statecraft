@@ -276,11 +276,16 @@ struct PersistentValidator {
 impl PersistentValidator {
     fn spawn(bundle_path: &Path, generation: u64) -> Result<Self> {
         let mut cmd = Command::new("node");
+        crate::process_registry::configure_no_window(&mut cmd);
         cmd.arg(bundle_path)
             .arg("--ndjson")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
+            // On Windows, Tokio drains piped ChildStderr on a `spawn_blocking`
+            // thread calling blocking `ReadFile`, which blocks `Runtime::drop`
+            // forever while the static `PersistentValidator` keeps `node.exe`
+            // alive across `#[tokio::test]` runtimes.
+            .stderr(if cfg!(windows) { Stdio::null() } else { Stdio::piped() })
             .kill_on_drop(true);
 
         let mut child = cmd
@@ -295,8 +300,8 @@ impl PersistentValidator {
             .stdout
             .take()
             .ok_or_else(|| anyhow::anyhow!("state-validator child missing stdout pipe"))?;
-        // Drain stderr in the background so diagnostic output can never fill
-        // the OS pipe buffer and deadlock the persistent worker.
+        // Drain stderr in the background on Unix so diagnostic output can never
+        // fill the OS pipe buffer and deadlock the persistent worker.
         if let Some(stderr) = child.stderr.take() {
             tokio::spawn(async move {
                 let mut reader = BufReader::new(stderr);
@@ -379,7 +384,8 @@ impl PersistentValidator {
     }
 
     async fn kill_and_reap(&mut self) {
-        let _ = self.child.kill().await;
+        let _ = self.child.start_kill();
+        let _ = timeout(Duration::from_secs(2), self.child.wait()).await;
     }
 }
 

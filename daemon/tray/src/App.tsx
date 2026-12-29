@@ -541,13 +541,13 @@ function Join({
             >
               {currentServer &&
               normalizeOrigin(currentServer) !== normalizeOrigin(initialAddress)
-                ? `Connecting signs this Mac out of ${hostOf(currentServer) ?? currentServer}. Only connect if you trust ${hostOf(initialAddress) ?? initialAddress}.`
+                ? `Connecting signs ${THIS_MACHINE} out of ${hostOf(currentServer) ?? currentServer}. Only connect if you trust ${hostOf(initialAddress) ?? initialAddress}.`
                 : `Only connect if you trust ${hostOf(initialAddress) ?? initialAddress}.`}
             </Notice>
           ) : null}
           {leavingThisMac ? (
             <Notice tone="accent" title="Local Statecraft pauses while connected.">
-              Projects and databases stored on this Mac remain intact and resume when switching
+              Projects and databases stored on {THIS_MACHINE} remain intact and resume when switching
               back.
             </Notice>
           ) : null}
@@ -856,8 +856,8 @@ function TeamAgentImport({
         heading={isJourney ? 'Import a user journey' : 'Import your components'}
         lede={
           repo
-            ? `Your coding agent fetches the repository to this Mac and imports it into ${info.serverHost ?? 'the team server'}. You review the result in Statecraft. No API key is needed.`
-            : `Choose a ${isJourney ? 'repository' : 'React or Vue repository'} on this Mac. Your coding agent imports it into ${info.serverHost ?? 'the team server'}, and you review the result in Statecraft. No API key is needed.`
+            ? `Your coding agent fetches the repository to ${THIS_MACHINE} and imports it into ${info.serverHost ?? 'the team server'}. You review the result in Statecraft. No API key is needed.`
+            : `Choose a ${isJourney ? 'repository' : 'React or Vue repository'} on ${THIS_MACHINE}. Your coding agent imports it into ${info.serverHost ?? 'the team server'}, and you review the result in Statecraft. No API key is needed.`
         }
         onBack={onBack}
       >
@@ -887,7 +887,7 @@ function TeamAgentImport({
               <GroupedRow
                 lead={mcpClientTile('codex')}
                 title="Checking coding agents…"
-                status="Inspecting installed coding agents on this Mac"
+                status={`Inspecting installed coding agents on ${THIS_MACHINE}`}
                 chevron={false}
               />
             ) : (
@@ -1166,7 +1166,7 @@ function Team({
       <Page>
         <PageHeader
           title={info.serverHost ?? 'Team server'}
-          description="The team editor opens in the default browser. This app syncs workspace files to disk and manages the statecraft CLI on this Mac."
+          description={`The team editor opens in the default browser. This app syncs workspace files to disk and manages the statecraft CLI on ${THIS_MACHINE}.`}
           actions={
             signedIn ? (
               <Row gap={2}>
@@ -1213,7 +1213,7 @@ function Team({
             >
               {waitingForBrowser
                 ? 'Once sign-in finishes, this app connects automatically and the browser opens the team editor.'
-                : 'Sign-in opens in the default browser and hands a dedicated sync session back to this Mac.'}
+                : `Sign-in opens in the default browser and hands a dedicated sync session back to ${THIS_MACHINE}.`}
             </Notice>
           ) : null}
 

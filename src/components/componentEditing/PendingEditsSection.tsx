@@ -49,7 +49,6 @@ import {
 } from '../../ui'
 import { formatRelativeTime } from '../../lib/relativeTime'
 import { desktopAppLink } from '../../lib/desktop'
-import { isMacPlatform } from '../../lib/platformKeys'
 import { runtimeConfig } from '../../lib/runtimeConfig'
 import { RevertToLiveButton } from './ComponentsEditList'
 import { PreviewBuildConfirm, DiscardPreviewConfirm } from './PreviewBuildConfirm'
@@ -346,8 +345,7 @@ export function PendingEditsSection({
                     <Text as="p" size="sm" tone="secondary">
                       To apply {editRows.length === 1 ? 'this edit' : `all ${editRows.length} edits`} directly
                       in a local checkout without an LLM API key, ask your coding agent over{' '}
-                      <code>statecraft mcp</code>
-                      {isMacPlatform() ? ' or open the desktop app' : ''}.
+                      <code>statecraft mcp</code> or open the desktop app.
                     </Text>
                   </Stack>
                   <Disclosure summary="Apply from a terminal coding agent">
@@ -367,13 +365,11 @@ export function PendingEditsSection({
                     </Stack>
                   </Disclosure>
                 </Stack>
-                {isMacPlatform() ? (
-                  <Stack noShrink>
-                    <Button asChild variant="secondary" size="sm">
-                      <a href={desktopAppLink(window.location.pathname)}>Open in the desktop app</a>
-                    </Button>
-                  </Stack>
-                ) : null}
+                <Stack noShrink>
+                  <Button asChild variant="secondary" size="sm">
+                    <a href={desktopAppLink(window.location.pathname)}>Open in the desktop app</a>
+                  </Button>
+                </Stack>
               </Row>
             </>
           )}

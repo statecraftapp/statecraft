@@ -24,7 +24,7 @@
   <a href="https://github.com/statecraftapp/statecraft/blob/main/LICENSE"><img alt="MIT licence" src="https://img.shields.io/badge/licence-MIT-blue.svg"></a>
   <img alt="React 18 & 19 and Vue 3" src="https://img.shields.io/badge/works%20with-React%2018%20%26%2019%20%7C%20Vue%203-4f46e5.svg">
   <img alt="Claude Code, Cursor, Codex, and Claude Desktop via MCP" src="https://img.shields.io/badge/MCP-Claude%20Code%20%7C%20Cursor%20%7C%20Codex-d97757.svg">
-  <img alt="macOS, Linux, and Docker" src="https://img.shields.io/badge/runs%20on-macOS%20%7C%20Linux%20%7C%20Docker-555.svg">
+  <img alt="macOS, Linux, Windows, and Docker" src="https://img.shields.io/badge/runs%20on-macOS%20%7C%20Linux%20%7C%20Windows%20%7C%20Docker-555.svg">
 </p>
 
 <p align="center">
@@ -63,28 +63,41 @@ or local Ollama.
 
 | Run it with | For | Guide |
 | --- | --- | --- |
-| The desktop app | a Mac with Apple silicon | [Install the desktop app](https://statecraftapp.com/docs/desktop-app) |
-| The command line | macOS or Linux (or Windows via WSL2), with the editor in your browser | [Run Statecraft from the command line](https://statecraftapp.com/docs/command-line) |
+| The desktop app | macOS (Apple silicon or Intel), Linux (`.deb` / `.AppImage`), and Windows (`.exe`) | [Install the desktop app](https://statecraftapp.com/docs/desktop-app) |
+| The command line | macOS, Linux, or Windows, with the editor in your browser | [Run Statecraft from the command line](https://statecraftapp.com/docs/command-line) |
 | Docker | a team that shares projects | [Set up a server for your team](https://statecraftapp.com/docs/team-server) |
 
-> **Windows:** Native Windows binaries are not yet shipped. Run the Linux CLI
-> inside **WSL2** (with `editor.localhost:6310` forwarded automatically to the
-> Windows browser) or deploy the Docker image.
+### Desktop app (macOS, Linux, Windows)
 
-### Desktop app (macOS Apple silicon)
+On **macOS** with Homebrew:
 
-Download `Statecraft-macos-arm64.dmg` from the
+```sh
+brew install --cask statecraftapp/tap/statecraft
+```
+
+Or download the installer for your platform from the
+[latest release](https://github.com/statecraftapp/statecraft/releases/latest):
+
+- **macOS (Apple silicon):** `Statecraft-macos-arm64.dmg` — drag `Statecraft.app` to `Applications` and open it.
+- **macOS (Intel):** `Statecraft-macos-x64.dmg` — drag `Statecraft.app` to `Applications` and open it.
+- **Linux (`x86_64`):** `Statecraft-linux-x86_64.deb` (Debian/Ubuntu) or `Statecraft-linux-x86_64.AppImage` (portable).
+- **Windows (`x86_64`):** `Statecraft-windows-x86_64-setup.exe` *(unsigned installer — if Windows SmartScreen prompts, click **More info → Run anyway**; verify integrity against `SHA256SUMS.txt`).*
+
+### Command line (macOS, Linux, Windows)
+
+On **macOS or Linux** with Homebrew:
+
+```sh
+brew install statecraftapp/tap/statecraft
+```
+
+Or download the prebuilt `statecraft` archive for your platform
+(`statecraft-darwin-arm64.tar.gz`, `statecraft-darwin-x64.tar.gz`,
+`statecraft-linux-x86_64.tar.gz`, `statecraft-linux-arm64.tar.gz`, or
+`statecraft-windows-x86_64.zip`) from the
 [latest release](https://github.com/statecraftapp/statecraft/releases/latest),
-drag `Statecraft.app` to `Applications`, and open it.
-
-### Command line (macOS, Linux, WSL2)
-
-1. Download the prebuilt `statecraft` archive for your platform
-   (`statecraft-darwin-arm64.tar.gz`, `statecraft-darwin-x64.tar.gz`,
-   `statecraft-linux-x86_64.tar.gz` or `statecraft-linux-arm64.tar.gz`) from the
-   [latest release](https://github.com/statecraftapp/statecraft/releases/latest),
-   unpack it into an install directory (keeping `statecraft` and its `local/`
-   folder together), and symlink `statecraft` onto `PATH`:
+unpack it into an install directory (keeping `statecraft` and its `local/`
+folder together), and put `statecraft` on your `PATH`:
 
    ```sh
    mkdir -p ~/.local/statecraft ~/.local/bin
@@ -207,7 +220,7 @@ Over MCP, your coding agent can read and edit projects, import design systems
 and journeys from your local repository, explore side-by-side layout
 alternatives, and hand off changes back to code using your existing sign-in.
 
-In local mode and the macOS desktop app, in-app AI features (editor chat,
+In local mode and the desktop app, in-app AI features (editor chat,
 handoffs, component edits, Trace, Figma import, and `statecraft pr-review`) can
 also invoke **Claude Code** or **Codex** directly on your machine with no API
 key.

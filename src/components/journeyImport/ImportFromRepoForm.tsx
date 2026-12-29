@@ -26,9 +26,9 @@ import { OptionCard } from '../../ui/Run/OptionCard';
 import { ReadOnlyNote } from '../imports/ReadOnlyNote';
 import type { DesignSystemAdapter } from '../../types/designSystem';
 
-// Basename of a macOS/Unix path, for a friendly folder label.
+// Basename of a POSIX or Windows path, for a friendly folder label.
 function pathBasename(p: string): string {
-  const parts = p.replace(/\/+$/, '').split('/');
+  const parts = p.replace(/[/\\]+$/, '').split(/[/\\]+/);
   return parts[parts.length - 1] || p;
 }
 

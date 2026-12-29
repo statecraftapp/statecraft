@@ -1,7 +1,6 @@
 import { Link } from '@tanstack/react-router';
 import { desktopAppLink } from '../../lib/desktop';
 import { canManageLocalMachine } from '../../lib/localMachine';
-import { isMacPlatform } from '../../lib/platformKeys';
 import { runtimeConfig } from '../../lib/runtimeConfig';
 import { Button, Card, CopyField, Divider, Row, Stack, Text, TextLink } from '../../ui';
 import { LlmKeyForm } from './LlmKeyForm';
@@ -12,7 +11,7 @@ import { useAnthropicKeyReady } from './useAnthropicKeyReady';
  * when no local coding agent can be launched from this window (`route === 'needsKey'`).
  *
  * Lets the user configure a personal LLM provider in place (unlocking the form
- * immediately), open the same screen in the macOS desktop app to use a local
+ * immediately), open the same screen in the desktop app to use a local
  * coding agent, or copy an optional `statecraft mcp` terminal prompt.
  */
 export function ServerAgentKeyNotice({
@@ -27,7 +26,6 @@ export function ServerAgentKeyNotice({
   const { allowPrivateBaseUrl, loading } = useAnthropicKeyReady();
   const localMachine = canManageLocalMachine();
   const localMode = runtimeConfig().localMode;
-  const mac = isMacPlatform();
   const origin = runtimeConfig().editorOrigin ?? window.location.origin;
   const mcpSetupCmd = localMode
     ? 'statecraft mcp install'
@@ -47,12 +45,12 @@ export function ServerAgentKeyNotice({
         <Text as="p" size="sm" tone="secondary" lineHeight="relaxed">
           {localMachine
             ? `Install Claude Code or Codex CLI on this computer to run ${featureLabel} with your coding agent, or configure an LLM provider below.`
-            : `A web browser cannot launch Claude Code or Codex on your computer, so ${featureLabel} runs on this server and needs an LLM API key. Configure a provider below (keys are stored encrypted)${mac ? ', or open Statecraft in the macOS desktop app to use your local coding agent without a key' : ''}.`}
+            : `A web browser cannot launch Claude Code or Codex on your computer, so ${featureLabel} runs on this server and needs an LLM API key. Configure a provider below (keys are stored encrypted), or open Statecraft in the desktop app to use your local coding agent without a key.`}
         </Text>
 
         {!loading ? <LlmKeyForm allowPrivateBaseUrl={allowPrivateBaseUrl} compact /> : null}
 
-        {!localMachine && mac && desktopPath ? (
+        {!localMachine && desktopPath ? (
           <Row gap={2} wrap>
             <Button size="sm" asChild>
               <a href={desktopAppLink(desktopPath)}>Open in desktop app</a>

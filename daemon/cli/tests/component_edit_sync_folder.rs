@@ -103,6 +103,7 @@ fn a_missing_sync_folder_stops_component_edit_before_it_creates_anything() {
             .args(["component", "edit", "acme/ui", "Button", "--source", "src/Button.tsx", "--repo"])
             .arg(&repo)
             .env("HOME", home.path())
+            .env("STATECRAFT_HOME", home.path())
             .env_remove("STATECRAFT_TOKEN")
             .env_remove("STATECRAFT_SERVER")
             .env_remove("VITE_BACKEND_URL")
