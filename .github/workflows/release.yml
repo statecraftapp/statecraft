@@ -5,7 +5,10 @@ name: release
 #   git tag v1.0.0 && git push origin v1.0.0
 #
 # Attaches to the GitHub Release:
-#   - Statecraft-macos-arm64.dmg        (signed and notarised macOS desktop app)
+#   - Statecraft-macos-arm64.dmg        (signed and notarised macOS Apple Silicon desktop app)
+#   - Statecraft-macos-x64.dmg          (signed and notarised macOS Intel desktop app)
+#   - Statecraft-linux-x86_64.deb       (Linux x86_64 desktop app, Debian/Ubuntu)
+#   - Statecraft-linux-x86_64.AppImage  (Linux x86_64 desktop app, portable AppImage)
 #   - statecraft-darwin-arm64.tar.gz    (signed macOS Apple Silicon CLI + local bundle)
 #   - statecraft-darwin-x64.tar.gz      (signed macOS Intel CLI + local bundle)
 #   - statecraft-linux-x86_64.tar.gz    (Linux x86_64 CLI + local bundle, glibc 2.35+)
@@ -131,8 +134,21 @@ jobs:
           if-no-files-found: error
 
   macos:
-    name: Build macOS CLI + desktop app
-    runs-on: macos-15-intel
+    name: Build macOS (${{ matrix.arch }}) CLI + desktop app
+    runs-on: macos-15
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            rust_target: aarch64-apple-darwin
+            node_platform: darwin-arm64
+            lipo_arch: arm64
+          - arch: x64
+            rust_target: x86_64-apple-darwin
+            node_platform: darwin-x64
+            lipo_arch: x86_64
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -155,17 +171,17 @@ jobs:
           fi
           echo "VERSION=$CARGO_VER" >> "$GITHUB_ENV"
 
-      - name: Install Rust toolchain (Apple Silicon + Intel)
+      - name: Install Rust toolchain (${{ matrix.rust_target }})
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # v1
         with:
           toolchain: '1.94.1'
-          targets: aarch64-apple-darwin,x86_64-apple-darwin
+          targets: ${{ matrix.rust_target }}
 
       - name: Cache Rust build
         uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: daemon -> target
-          key: macos-release
+          key: macos-release-${{ matrix.arch }}
 
       - name: Setup Node.js
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
@@ -180,51 +196,70 @@ jobs:
           npm --prefix daemon/tray ci --no-audit --no-fund
           npm run build:embedded
 
-      - name: Build local stack bundles and fetch bundled Node runtime
+      - name: Build local stack bundle and fetch bundled Node runtime (${{ matrix.arch }})
         env:
           STATECRAFT_VERSION: ${{ env.VERSION }}
+          TARGET_ARCH: ${{ matrix.arch }}
+          NODE_PLATFORM: ${{ matrix.node_platform }}
         run: |
-          # The build machine is Intel, so `build:local` makes the Intel bundle.
-          # The Apple silicon bundle, which the desktop app ships, is built
-          # from it for arm64.
+          set -euo pipefail
+          # Runner is Apple Silicon (macos-15), so `build:local` builds the arm64 bundle.
+          # For Intel (x64), cross-assemble dist-local from the host bundle with `--cpu x64`.
           npm run build:local
-          mv dist-local dist-local-darwin-x64
-          node scripts/local/build.mjs --from dist-local-darwin-x64 --out dist-local --os darwin --cpu arm64
-          node scripts/local/fetch-node.mjs --platform darwin-arm64
+          if [[ "$TARGET_ARCH" == "x64" ]]; then
+            mv dist-local dist-local-host
+            node scripts/local/build.mjs --from dist-local-host --out dist-local --os darwin --cpu x64
+            rm -rf dist-local-host
+          fi
+          node scripts/local/fetch-node.mjs --platform "$NODE_PLATFORM"
 
-      - name: Build macOS CLI binaries
+      - name: Build macOS CLI binary (${{ matrix.rust_target }})
         working-directory: daemon
         env:
           MACOSX_DEPLOYMENT_TARGET: '11.0'
+          RUST_TARGET: ${{ matrix.rust_target }}
         run: |
           set -euo pipefail
-          cargo build -p statecraft --release --locked --target aarch64-apple-darwin
-          cargo build -p statecraft --release --locked --target x86_64-apple-darwin
+          cargo build -p statecraft --release --locked --target "$RUST_TARGET"
 
-          for target in aarch64-apple-darwin x86_64-apple-darwin; do
-            BIN="target/$target/release/statecraft"
-            file "$BIN"
-            if strings "$BIN" | grep -q "statecraft-dev"; then
-              echo "::error::$BIN contains dev variant strings — was --features dev enabled?"
-              exit 1
-            fi
-          done
+          BIN="target/$RUST_TARGET/release/statecraft"
+          file "$BIN"
+          if strings "$BIN" | grep -q "statecraft-dev"; then
+            echo "::error::$BIN contains dev variant strings — was --features dev enabled?"
+            exit 1
+          fi
 
-          # Place the arm64 CLI where tauri.conf.json reads `../../target/release/statecraft`.
+          # Place the target CLI where tauri.conf.json reads `../../target/release/statecraft`.
           mkdir -p target/release
-          cp target/aarch64-apple-darwin/release/statecraft target/release/statecraft
+          cp "$BIN" target/release/statecraft
 
-      - name: Sign CLI binaries and embedded app resources
+      - name: Sign CLI binary and embedded app resources
         env:
+          RUST_TARGET: ${{ matrix.rust_target }}
           APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
           APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
           APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
           KEYCHAIN_PASSWORD: ${{ secrets.KEYCHAIN_PASSWORD }}
         run: |
           set -euo pipefail
           if [[ -z "${APPLE_CERTIFICATE:-}" ]]; then
-            echo "APPLE_CERTIFICATE is unset — skipping Developer ID signing"
+            if [[ "${GITHUB_REF:-}" == refs/tags/v* ]]; then
+              echo "::error::APPLE_CERTIFICATE is required for tagged macOS releases (refusing to publish unsigned DMG)"
+              exit 1
+            fi
+            echo "APPLE_CERTIFICATE is unset — skipping Developer ID signing (dry run)"
             exit 0
+          fi
+          if [[ "${GITHUB_REF:-}" == refs/tags/v* ]]; then
+            for var in APPLE_CERTIFICATE_PASSWORD APPLE_SIGNING_IDENTITY APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID KEYCHAIN_PASSWORD; do
+              if [[ -z "${!var:-}" ]]; then
+                echo "::error::$var is required for tagged macOS releases"
+                exit 1
+              fi
+            done
           fi
           KEYCHAIN_PATH="$RUNNER_TEMP/statecraft-sign.keychain-db"
           CERT_PATH="$RUNNER_TEMP/statecraft-cert.p12"
@@ -278,32 +313,32 @@ jobs:
                   -s "$APPLE_SIGNING_IDENTITY" "$f"
               fi
             fi
-          done < <(find dist-local dist-local-darwin-x64 daemon/tray/node-runtime -type f -print0)
+          done < <(find dist-local daemon/tray/node-runtime -type f -print0)
 
           for bin in \
-            daemon/target/aarch64-apple-darwin/release/statecraft \
-            daemon/target/x86_64-apple-darwin/release/statecraft \
-            daemon/target/release/statecraft; do
+            "daemon/target/$RUST_TARGET/release/statecraft" \
+            "daemon/target/release/statecraft"; do
             codesign --force --options runtime --timestamp -s "$APPLE_SIGNING_IDENTITY" "$bin"
           done
 
-      - name: Package macOS CLI archives
+      - name: Package macOS CLI archive (${{ matrix.arch }})
+        env:
+          TARGET_ARCH: ${{ matrix.arch }}
+          RUST_TARGET: ${{ matrix.rust_target }}
         run: |
           set -euo pipefail
-          mkdir -p release-assets stage/darwin-arm64 stage/darwin-x64
+          mkdir -p release-assets "stage/darwin-$TARGET_ARCH"
 
-          cp daemon/target/aarch64-apple-darwin/release/statecraft stage/darwin-arm64/statecraft
-          cp -R dist-local stage/darwin-arm64/local
-          tar -C stage/darwin-arm64 -czf release-assets/statecraft-darwin-arm64.tar.gz statecraft local
+          cp "daemon/target/$RUST_TARGET/release/statecraft" "stage/darwin-$TARGET_ARCH/statecraft"
+          cp -R dist-local "stage/darwin-$TARGET_ARCH/local"
+          tar -C "stage/darwin-$TARGET_ARCH" -czf "release-assets/statecraft-darwin-$TARGET_ARCH.tar.gz" statecraft local
 
-          cp daemon/target/x86_64-apple-darwin/release/statecraft stage/darwin-x64/statecraft
-          cp -R dist-local-darwin-x64 stage/darwin-x64/local
-          tar -C stage/darwin-x64 -czf release-assets/statecraft-darwin-x64.tar.gz statecraft local
-
-      - name: Build, sign and notarise macOS desktop app
+      - name: Build, sign and notarise macOS desktop app (${{ matrix.arch }})
         working-directory: daemon/tray
         env:
           CI: 'true'
+          MACOSX_DEPLOYMENT_TARGET: '11.0'
+          RUST_TARGET: ${{ matrix.rust_target }}
           APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
           APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
           APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
@@ -314,7 +349,9 @@ jobs:
         run: |
           set -euo pipefail
           for attempt in 1 2 3; do
-            if npx --no-install tauri build --ci --target aarch64-apple-darwin --bundles app,dmg -- --locked; then
+            rm -rf "../target/$RUST_TARGET/release/bundle/dmg"
+            hdiutil detach /Volumes/Statecraft* 2>/dev/null || true
+            if npx --no-install tauri build --ci --target "$RUST_TARGET" --bundles app,dmg -- --locked; then
               exit 0
             fi
             if [ "$attempt" -eq 3 ]; then
@@ -324,19 +361,57 @@ jobs:
             sleep 30
           done
 
-      - name: Stage macOS DMG under stable asset name
+      - name: Verify macOS bundle architectures and signature (${{ matrix.arch }})
+        env:
+          RUST_TARGET: ${{ matrix.rust_target }}
+          LIPO_ARCH: ${{ matrix.lipo_arch }}
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
         run: |
           set -euo pipefail
-          DMG="$(ls daemon/target/aarch64-apple-darwin/release/bundle/dmg/*.dmg | head -n 1)"
-          cp "$DMG" release-assets/Statecraft-macos-arm64.dmg
+          APP="daemon/target/$RUST_TARGET/release/bundle/macos/Statecraft.app"
+          test -d "$APP"
 
-      - name: Upload macOS release artifacts
+          # Every Mach-O binary inside Statecraft.app must include the target slice.
+          # Universal binaries (e.g. fsevents.node with x86_64 + arm64) are allowed;
+          # thin wrong-arch binaries (e.g. an arm64 esbuild in an x64 bundle) fail here.
+          checked=0
+          while IFS= read -r -d '' f; do
+            if file "$f" | grep -q "Mach-O"; then
+              archs="$(lipo -archs "$f")"
+              if ! echo " $archs " | grep -q " $LIPO_ARCH "; then
+                echo "::error::Mach-O binary $f has archs [$archs], missing required slice [$LIPO_ARCH]"
+                exit 1
+              fi
+              checked=$((checked + 1))
+            fi
+          done < <(find "$APP" -type f -print0)
+          echo "Verified $checked Mach-O binaries inside $APP include slice [$LIPO_ARCH]."
+          if [ "$checked" -lt 3 ]; then
+            echo "::error::Expected at least 3 Mach-O binaries in $APP (tray, statecraft, node), found $checked"
+            exit 1
+          fi
+
+          if [[ -n "${APPLE_CERTIFICATE:-}" ]]; then
+            codesign --verify --deep --strict --verbose=2 "$APP"
+            spctl --assess --type exec -vv "$APP"
+          fi
+
+      - name: Stage macOS DMG under stable asset name (${{ matrix.arch }})
+        env:
+          TARGET_ARCH: ${{ matrix.arch }}
+          RUST_TARGET: ${{ matrix.rust_target }}
+        run: |
+          set -euo pipefail
+          DMG="$(ls "daemon/target/$RUST_TARGET/release/bundle/dmg/"*.dmg | head -n 1)"
+          cp "$DMG" "release-assets/Statecraft-macos-$TARGET_ARCH.dmg"
+
+      - name: Upload macOS release artifacts (${{ matrix.arch }})
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: macos-assets
+          name: macos-assets-${{ matrix.arch }}
           path: |
-            release-assets/Statecraft-macos-arm64.dmg
-            release-assets/statecraft-darwin-*.tar.gz
+            release-assets/Statecraft-macos-${{ matrix.arch }}.dmg
+            release-assets/statecraft-darwin-${{ matrix.arch }}.tar.gz
           if-no-files-found: error
 
   desktop-linux:
@@ -474,6 +549,7 @@ jobs:
           cd dist-release
           sha256sum \
             Statecraft-macos-arm64.dmg \
+            Statecraft-macos-x64.dmg \
             Statecraft-linux-x86_64.deb \
             Statecraft-linux-x86_64.AppImage \
             statecraft-darwin-arm64.tar.gz \
@@ -483,12 +559,19 @@ jobs:
             > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
+          PRERELEASE_FLAG=()
+          if [[ "$TAG" == *-* ]]; then
+            PRERELEASE_FLAG+=(--prerelease)
+          fi
+
           gh release create "$TAG" \
             --verify-tag \
             --title "Statecraft $TAG" \
             --notes-file ../.github/release-notes.md \
             --generate-notes \
+            "${PRERELEASE_FLAG[@]}" \
             Statecraft-macos-arm64.dmg \
+            Statecraft-macos-x64.dmg \
             Statecraft-linux-x86_64.deb \
             Statecraft-linux-x86_64.AppImage \
             statecraft-darwin-arm64.tar.gz \

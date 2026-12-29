@@ -7,7 +7,7 @@ processes that compose it, and where to look when making changes.
 
 Statecraft runs the same core stack in two modes:
 
-- **Local mode (`statecraft local start` / macOS desktop app):** single-user,
+- **Local mode (`statecraft local start` / desktop app):** single-user,
   loopback-only (`127.0.0.1`), authenticated with a per-install secret. Projects
   sync bidirectionally to plain files under `~/Statecraft`.
 - **Team server mode (`stack.mjs --server` / Docker):** multi-user, invite-only
@@ -57,7 +57,7 @@ Statecraft runs the same core stack in two modes:
 | Agent Worker | [`services/journey-worker/`](./services/journey-worker) | Executes queued agent runs (imports, handoffs, Trace, Figma import, PR previews), LLM tool loops, and headless render checks |
 | Build Driver | [`services/build-driver/`](./services/build-driver) | Drives a repository's own bundler (`vite`, `webpack`, `rspack`, `rsbuild`, `nextjs`, `nuxt`, `astro`, `rollup`, `tsup`, `tsdown`) and live dev servers |
 | Folder Relay | [`services/relay/`](./services/relay) | WebSocket relay connecting a team-server worker to a local folder served by `statecraft` |
-| Rust CLI, Daemon & Tray | [`daemon/`](./daemon) | Workspace with `core` (`statecraft-sync-core`), `cli` (`statecraft`), and `tray` (macOS Tauri app): bidirectional `~/Statecraft` sync via `yrs`, MCP server, and design-system build orchestration |
+| Rust CLI, Daemon & Tray | [`daemon/`](./daemon) | Workspace with `core` (`statecraft-sync-core`), `cli` (`statecraft`), and `tray` (Tauri desktop app): bidirectional `~/Statecraft` sync via `yrs`, MCP server, and design-system build orchestration |
 | Launcher & Bundler | [`scripts/local/stack.mjs`](./scripts/local/stack.mjs), [`scripts/local/build.mjs`](./scripts/local/build.mjs) | Builds `dist-local/` and supervises backend, worker, relay, static servers, and optional local sync |
 | Browser Extension | [`extension/`](./extension) | Chrome and Firefox extension for capturing web pages into Trace |
 

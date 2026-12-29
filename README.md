@@ -63,7 +63,7 @@ or local Ollama.
 
 | Run it with | For | Guide |
 | --- | --- | --- |
-| The desktop app | a Mac with Apple silicon | [Install the desktop app](https://statecraftapp.com/docs/desktop-app) |
+| The desktop app | macOS (Apple silicon or Intel) and Linux (`.deb` or `.AppImage`) | [Install the desktop app](https://statecraftapp.com/docs/desktop-app) |
 | The command line | macOS or Linux (or Windows via WSL2), with the editor in your browser | [Run Statecraft from the command line](https://statecraftapp.com/docs/command-line) |
 | Docker | a team that shares projects | [Set up a server for your team](https://statecraftapp.com/docs/team-server) |
 
@@ -71,11 +71,14 @@ or local Ollama.
 > inside **WSL2** (with `editor.localhost:6310` forwarded automatically to the
 > Windows browser) or deploy the Docker image.
 
-### Desktop app (macOS Apple silicon)
+### Desktop app (macOS & Linux)
 
-Download `Statecraft-macos-arm64.dmg` from the
-[latest release](https://github.com/statecraftapp/statecraft/releases/latest),
-drag `Statecraft.app` to `Applications`, and open it.
+Download the installer for your platform from the
+[latest release](https://github.com/statecraftapp/statecraft/releases/latest):
+
+- **macOS (Apple silicon):** `Statecraft-macos-arm64.dmg` — drag `Statecraft.app` to `Applications` and open it.
+- **macOS (Intel):** `Statecraft-macos-x64.dmg` — drag `Statecraft.app` to `Applications` and open it.
+- **Linux (`x86_64`):** `Statecraft-linux-x86_64.deb` (Debian/Ubuntu) or `Statecraft-linux-x86_64.AppImage` (portable).
 
 ### Command line (macOS, Linux, WSL2)
 
@@ -207,7 +210,7 @@ Over MCP, your coding agent can read and edit projects, import design systems
 and journeys from your local repository, explore side-by-side layout
 alternatives, and hand off changes back to code using your existing sign-in.
 
-In local mode and the macOS desktop app, in-app AI features (editor chat,
+In local mode and the desktop app, in-app AI features (editor chat,
 handoffs, component edits, Trace, Figma import, and `statecraft pr-review`) can
 also invoke **Claude Code** or **Codex** directly on your machine with no API
 key.

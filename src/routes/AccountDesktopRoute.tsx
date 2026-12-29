@@ -157,7 +157,7 @@ export function AccountDesktopRoute() {
                 where projects sync to disk, the command-line tool, and background file sync.
               </>
             ) : (
-              'What works directly in this browser, what the command-line tool and your coding agent add on your computer, and when an LLM API key or the macOS desktop app is needed.'
+              'What works directly in this browser, what the command-line tool and your coding agent add on your computer, and when an LLM API key or the desktop app is needed.'
             )
           }
         />
@@ -266,7 +266,12 @@ export function AccountDesktopRoute() {
                           'Checking…'
                         ) : cli.installed ? (
                           <>
-                            {desktop ? 'Installed' : 'Available'} ·{' '}
+                            {cli.managedBy === 'homebrew'
+                              ? 'Installed via Homebrew'
+                              : desktop
+                                ? 'Installed'
+                                : 'Available'}{' '}
+                            ·{' '}
                             <Text as="code" mono size="xs" tone="secondary">
                               {cli.targetPath}
                             </Text>
@@ -281,13 +286,23 @@ export function AccountDesktopRoute() {
                   </Row>
                   {desktop ? (
                     cli && cli.installed ? (
-                      <Button
-                        variant="secondary"
-                        disabled={busy === 'cli'}
-                        onClick={() => void toggleCli(false)}
-                      >
-                        {busy === 'cli' ? 'Working…' : 'Uninstall'}
-                      </Button>
+                      cli.managedBy === 'homebrew' ? (
+                        <Button
+                          variant="secondary"
+                          disabled
+                          title="Managed by Homebrew — use `brew uninstall` to remove"
+                        >
+                          Managed by Homebrew
+                        </Button>
+                      ) : (
+                        <Button
+                          variant="secondary"
+                          disabled={busy === 'cli'}
+                          onClick={() => void toggleCli(false)}
+                        >
+                          {busy === 'cli' ? 'Working…' : 'Uninstall'}
+                        </Button>
+                      )
                     ) : (
                       <Button
                         variant="primary"
@@ -406,7 +421,6 @@ function BrowserTeamServerGuide() {
   const origin = runtimeConfig().editorOrigin ?? window.location.origin;
   const connectCmd = `statecraft login ${origin} && statecraft mcp install`;
   const syncCmd = 'statecraft sync ~/Statecraft';
-  const mac = isMacPlatform();
 
   return (
     <Stack>
@@ -519,19 +533,17 @@ function BrowserTeamServerGuide() {
               <Row justify="between" gap={3} wrap>
                 <Stack grow gap={1} minWidth={220}>
                   <Text size="sm" weight="medium">
-                    Use the macOS desktop app
+                    Use the desktop app
                   </Text>
                   <Text size="xs" tone="secondary" lineHeight="normal">
-                    On a Mac with Apple silicon, the Statecraft desktop app joins this server, runs
-                    these features through local Claude Code or Codex with no LLM API key, and
-                    connects local folders without the terminal.
+                    The Statecraft desktop app joins this server, runs these features through local
+                    Claude Code or Codex with no LLM API key, and connects local folders without the
+                    terminal.
                   </Text>
                 </Stack>
-                {mac ? (
-                  <Button asChild size="sm" variant="secondary">
-                    <a href={desktopAppLink('/account/desktop')}>Open in the desktop app</a>
-                  </Button>
-                ) : null}
+                <Button asChild size="sm" variant="secondary">
+                  <a href={desktopAppLink('/account/desktop')}>Open in the desktop app</a>
+                </Button>
               </Row>
             </Stack>
           </Card>

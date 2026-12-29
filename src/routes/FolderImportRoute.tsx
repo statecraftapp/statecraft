@@ -131,7 +131,7 @@ function Folders({ workspaceId }: { workspaceId: Id<'workspaces'> }) {
         <Callout
           tone="error"
           size="sm"
-          title="Update the Statecraft Mac app to version 3 to import project folders."
+          title="Update the Statecraft desktop app to version 3 to import project folders."
         />
       )}
       {failed && !all && !outdatedApp && (
@@ -231,7 +231,7 @@ function Command({ workspaceId }: { workspaceId: Id<'workspaces'> }) {
     <Stack gap={5} maxWidth={680}>
       <Text as="p" tone="secondary" lineHeight="relaxed">
         This server cannot read folders on your computer. Run a command in your terminal, or use
-        the Statecraft Mac app.
+        the Statecraft desktop app.
       </Text>
       <Field label="Design system" hint="It must use the same framework as the project.">
         <Select value={slug} onChange={(e) => setSlug(e.target.value)}>
