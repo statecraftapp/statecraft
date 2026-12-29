@@ -17,6 +17,7 @@ anyhow.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 directories.workspace = true
+dunce.workspace = true
 statecraft-sync-core = { path = "../../core" }
 tauri.workspace = true
 tauri-plugin-deep-link.workspace = true

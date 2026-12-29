@@ -65,8 +65,13 @@ async fn main() -> Result<()> {
     // from `Contents/Resources/statecraft`, so user-installed Node takes
     // precedence and machines without system Node still build design systems.
     if let Some(bin) = statecraft_sync_core::local_stack::bundled_node_bin_dir() {
-        let path = std::env::var("PATH").unwrap_or_default();
-        std::env::set_var("PATH", format!("{path}:{}", bin.display()));
+        let mut paths: Vec<std::path::PathBuf> = std::env::var_os("PATH")
+            .map(|p| std::env::split_paths(&p).collect())
+            .unwrap_or_default();
+        paths.push(bin);
+        if let Ok(joined) = std::env::join_paths(paths) {
+            std::env::set_var("PATH", joined);
+        }
     }
 
     let cli = {

@@ -781,7 +781,22 @@ fn rename_folder(from: &Path, to: &Path) -> bool {
     }
     // Replacing an empty folder fails when it holds OS metadata files.
     for junk in [".DS_Store", "Thumbs.db", "desktop.ini"] {
-        let _ = std::fs::remove_file(to.join(junk));
+        let p = to.join(junk);
+        #[cfg(windows)]
+        if let Ok(meta) = std::fs::symlink_metadata(&p) {
+            let mut perms = meta.permissions();
+            if perms.readonly() {
+                perms.set_readonly(false);
+                let _ = std::fs::set_permissions(&p, perms);
+            }
+        }
+        let _ = std::fs::remove_file(&p);
+    }
+    // On Windows, `std::fs::rename` fails with ERROR_ACCESS_DENIED when the
+    // destination already exists as an empty directory.
+    #[cfg(windows)]
+    if to.exists() {
+        let _ = std::fs::remove_dir(to);
     }
     match std::fs::rename(from, to) {
         Ok(()) => true,

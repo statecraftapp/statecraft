@@ -64,7 +64,7 @@ fn reject_windows_unsafe_component(name: &str, rel: &str) -> Result<()> {
     if name.ends_with('.') || name.ends_with(' ') {
         bail!("`{rel}` has a trailing dot or space");
     }
-    let stem = name.split('.').next().unwrap_or(name);
+    let stem = name.split('.').next().unwrap_or(name).trim_end_matches(' ');
     let upper = stem.to_ascii_uppercase();
     let is_reserved = matches!(
         upper.as_str(),
@@ -560,7 +560,7 @@ mod tests {
 
     #[test]
     fn windows_unsafe_components_are_rejected() {
-        for bad in ["foo:ads", "CON", "nul.txt", "aux.js", "COM1", "lpt9.png", "trailing.", "trailing "] {
+        for bad in ["foo:ads", "CON", "CON .txt", "nul.txt", "aux.js", "COM1", "lpt9.png", "trailing.", "trailing "] {
             assert!(reject_windows_unsafe_component(bad, bad).is_err(), "{bad} should be rejected");
         }
         for ok in ["App.tsx", "console.ts", "nullish.js", "a.b.c"] {

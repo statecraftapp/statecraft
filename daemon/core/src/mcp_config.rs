@@ -212,6 +212,7 @@ pub fn find_agent_cli_binary(client_id: &str, home_override: Option<&Path>) -> O
             if let Some(found) = find_on_path("claude.exe").or_else(|| find_on_path("claude.cmd")) {
                 return Some(found);
             }
+            #[cfg(not(windows))]
             if let Some(found) = find_on_path("claude") {
                 return Some(found);
             }
@@ -242,6 +243,7 @@ pub fn find_agent_cli_binary(client_id: &str, home_override: Option<&Path>) -> O
             if let Some(found) = find_on_path("codex.exe").or_else(|| find_on_path("codex.cmd")) {
                 return Some(found);
             }
+            #[cfg(not(windows))]
             if let Some(found) = find_on_path("codex") {
                 return Some(found);
             }

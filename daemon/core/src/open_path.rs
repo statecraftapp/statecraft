@@ -154,12 +154,23 @@ impl LocalEditorApp {
     }
 
     #[cfg(target_os = "windows")]
-    fn windows_exe_candidates(self) -> &'static [&'static str] {
+    fn windows_local_exe_candidates(self) -> &'static [&'static str] {
         match self {
             Self::Cursor => &["Programs\\cursor\\Cursor.exe"],
             Self::Vscode => &["Programs\\Microsoft VS Code\\Code.exe"],
             Self::Zed => &["Programs\\Zed\\Zed.exe"],
             Self::Windsurf => &["Programs\\Windsurf\\Windsurf.exe"],
+            Self::Default => &[],
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    fn windows_program_files_candidates(self) -> &'static [&'static str] {
+        match self {
+            Self::Cursor => &["cursor\\Cursor.exe"],
+            Self::Vscode => &["Microsoft VS Code\\Code.exe"],
+            Self::Zed => &["Zed\\Zed.exe"],
+            Self::Windsurf => &["Windsurf\\Windsurf.exe"],
             Self::Default => &[],
         }
     }
@@ -217,10 +228,21 @@ fn find_on_path(bin: &str) -> Option<PathBuf> {
 fn find_windows_editor_exe(editor: LocalEditorApp) -> Option<PathBuf> {
     if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") {
         let base = PathBuf::from(local_app_data);
-        for rel in editor.windows_exe_candidates() {
+        for rel in editor.windows_local_exe_candidates() {
             let candidate = base.join(rel);
             if is_executable_file(&candidate) {
                 return Some(candidate);
+            }
+        }
+    }
+    for var in ["ProgramFiles", "ProgramFiles(x86)"] {
+        if let Some(pf) = std::env::var_os(var) {
+            let base = PathBuf::from(pf);
+            for rel in editor.windows_program_files_candidates() {
+                let candidate = base.join(rel);
+                if is_executable_file(&candidate) {
+                    return Some(candidate);
+                }
             }
         }
     }

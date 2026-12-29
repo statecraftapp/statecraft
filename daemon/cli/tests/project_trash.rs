@@ -131,6 +131,7 @@ fn run(home: &Path, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_statecraft"))
         .args(args)
         .env("HOME", home)
+        .env("STATECRAFT_HOME", home)
         .env_remove("STATECRAFT_TOKEN")
         .env_remove("STATECRAFT_SERVER")
         .env_remove("STATECRAFT_BACKEND_URL")

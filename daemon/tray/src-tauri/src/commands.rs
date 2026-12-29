@@ -1482,7 +1482,9 @@ fn resolve_cli_source(app: &AppHandle) -> Option<PathBuf> {
     const BIN_NAME: &str = "statecraft";
     let resource_dir = app.path().resource_dir().ok()?;
     let candidate = resource_dir.join(BIN_NAME);
-    candidate.is_file().then_some(candidate)
+    candidate
+        .is_file()
+        .then(|| dunce::canonicalize(&candidate).unwrap_or(candidate))
 }
 
 #[cfg(not(windows))]
@@ -1502,17 +1504,18 @@ fn normalize_win_path_entry(p: &str) -> String {
 }
 
 #[cfg(windows)]
-fn read_windows_user_path() -> Result<String, String> {
-    use std::os::windows::process::CommandExt;
-    let out = std::process::Command::new("powershell.exe")
-        .args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-Command",
-            "[Environment]::GetEnvironmentVariable('Path', 'User')",
-        ])
-        .creation_flags(statecraft_sync_core::process_registry::CREATE_NO_WINDOW)
+async fn read_windows_user_path() -> Result<String, String> {
+    // Read HKCU\Environment\Path without expanding %VAR% entries so writing it
+    // back preserves unexpanded REG_EXPAND_SZ values.
+    const SCRIPT: &str = "$k = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment', $false); \
+        if ($k) { $v = $k.GetValue('Path', '', [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames); \
+        if ($null -ne $v) { [Console]::Out.Write($v) } }";
+    let mut cmd = tokio::process::Command::new("powershell.exe");
+    cmd.args(["-NoProfile", "-NonInteractive", "-Command", SCRIPT]);
+    statecraft_sync_core::process_registry::configure_no_window(&mut cmd);
+    let out = cmd
         .output()
+        .await
         .map_err(|e| format!("Couldn't read User PATH: {e}"))?;
     if !out.status.success() {
         return Err(format!(
@@ -1524,20 +1527,26 @@ fn read_windows_user_path() -> Result<String, String> {
 }
 
 #[cfg(windows)]
-fn write_windows_user_path(new_path: &str) -> Result<(), String> {
-    use std::os::windows::process::CommandExt;
+async fn write_windows_user_path(new_path: &str) -> Result<(), String> {
     // Pass the new PATH via an environment variable so arbitrary directory
-    // characters cannot break PowerShell quoting.
-    let out = std::process::Command::new("powershell.exe")
-        .args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-Command",
-            "[Environment]::SetEnvironmentVariable('Path', $env:STATECRAFT_NEW_USER_PATH, 'User')",
-        ])
-        .env("STATECRAFT_NEW_USER_PATH", new_path)
-        .creation_flags(statecraft_sync_core::process_registry::CREATE_NO_WINDOW)
+    // characters cannot break PowerShell quoting, preserve REG_EXPAND_SZ, and
+    // broadcast WM_SETTINGCHANGE so Explorer and new terminals pick it up.
+    const SCRIPT: &str = "$k = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey('Environment'); \
+        $k.SetValue('Path', $env:STATECRAFT_NEW_USER_PATH, [Microsoft.Win32.RegistryValueKind]::ExpandString); \
+        $k.Close(); \
+        try { \
+          $sig = '[DllImport(\"user32.dll\", SetLastError=true, CharSet=CharSet.Auto)] public static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint Msg, UIntPtr wParam, string lParam, uint fuFlags, uint uTimeout, out UIntPtr lpdwResult);'; \
+          $w = Add-Type -MemberDefinition $sig -Name 'ScWin32Env' -Namespace 'Statecraft' -PassThru; \
+          $r = [UIntPtr]::Zero; \
+          [void]$w::SendMessageTimeout([IntPtr]0xffff, 0x001A, [UIntPtr]::Zero, 'Environment', 2, 5000, [ref]$r) \
+        } catch {}";
+    let mut cmd = tokio::process::Command::new("powershell.exe");
+    cmd.args(["-NoProfile", "-NonInteractive", "-Command", SCRIPT])
+        .env("STATECRAFT_NEW_USER_PATH", new_path);
+    statecraft_sync_core::process_registry::configure_no_window(&mut cmd);
+    let out = cmd
         .output()
+        .await
         .map_err(|e| format!("Couldn't update User PATH: {e}"))?;
     if !out.status.success() {
         return Err(format!(
@@ -1549,7 +1558,7 @@ fn write_windows_user_path(new_path: &str) -> Result<(), String> {
 }
 
 #[tauri::command]
-pub fn cli_install_status(app: AppHandle) -> Result<CliInstallStatus, String> {
+pub async fn cli_install_status(app: AppHandle) -> Result<CliInstallStatus, String> {
     let source = resolve_cli_source(&app);
     let target = statecraft_sync_core::build_info::cli_install_path();
     let mut installed = false;
@@ -1561,7 +1570,7 @@ pub fn cli_install_status(app: AppHandle) -> Result<CliInstallStatus, String> {
         if let Some(src) = source.as_ref() {
             if let Some(dir) = src.parent() {
                 let want = normalize_win_path_entry(&dir.display().to_string());
-                if let Ok(user_path) = read_windows_user_path() {
+                if let Ok(user_path) = read_windows_user_path().await {
                     installed = user_path
                         .split(';')
                         .any(|entry| normalize_win_path_entry(entry) == want);
@@ -1605,7 +1614,8 @@ pub fn cli_install_status(app: AppHandle) -> Result<CliInstallStatus, String> {
 /// - macOS: symlink at `/usr/local/bin/statecraft` via `osascript` elevation.
 /// - Linux: user-owned symlink in `$XDG_BIN_HOME` / `~/.local/bin`.
 /// - Windows: adds the bundled `statecraft.exe` directory to User `PATH`
-///   (`HKCU\Environment\Path`), which broadcasts `WM_SETTINGCHANGE`.
+///   (`HKCU\Environment\Path`), preserving `REG_EXPAND_SZ` and broadcasting
+///   `WM_SETTINGCHANGE`.
 #[tauri::command]
 pub async fn install_cli(app: AppHandle) -> Result<CliInstallStatus, String> {
     if is_running_from_appimage() {
@@ -1673,7 +1683,7 @@ pub async fn install_cli(app: AppHandle) -> Result<CliInstallStatus, String> {
             .display()
             .to_string();
         let want = normalize_win_path_entry(&dir);
-        let existing = read_windows_user_path()?;
+        let existing = read_windows_user_path().await?;
         let mut entries: Vec<String> = existing
             .split(';')
             .map(str::trim)
@@ -1682,11 +1692,11 @@ pub async fn install_cli(app: AppHandle) -> Result<CliInstallStatus, String> {
             .collect();
         if !entries.iter().any(|e| normalize_win_path_entry(e) == want) {
             entries.push(dir);
-            write_windows_user_path(&entries.join(";"))?;
+            write_windows_user_path(&entries.join(";")).await?;
         }
     }
 
-    cli_install_status(app)
+    cli_install_status(app).await
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]
@@ -2830,16 +2840,16 @@ pub async fn uninstall_cli(app: AppHandle) -> Result<CliInstallStatus, String> {
         if let Some(source) = resolve_cli_source(&app) {
             if let Some(dir) = source.parent() {
                 let want = normalize_win_path_entry(&dir.display().to_string());
-                let existing = read_windows_user_path()?;
+                let existing = read_windows_user_path().await?;
                 let filtered: Vec<&str> = existing
                     .split(';')
                     .map(str::trim)
                     .filter(|s| !s.is_empty() && normalize_win_path_entry(s) != want)
                     .collect();
-                write_windows_user_path(&filtered.join(";"))?;
+                write_windows_user_path(&filtered.join(";")).await?;
             }
         }
-        return cli_install_status(app);
+        return cli_install_status(app).await;
     }
 
     #[cfg(not(windows))]
@@ -2847,10 +2857,10 @@ pub async fn uninstall_cli(app: AppHandle) -> Result<CliInstallStatus, String> {
         let target = statecraft_sync_core::build_info::cli_install_path();
         // Only remove our own symlink, never a regular file or another link.
         let Ok(link) = std::fs::read_link(&target) else {
-            return cli_install_status(app);
+            return cli_install_status(app).await;
         };
         let Some(source) = resolve_cli_source(&app) else {
-            return cli_install_status(app);
+            return cli_install_status(app).await;
         };
         let resolved_link = if link.is_relative() {
             target.parent().map(|p| p.join(&link)).unwrap_or(link.clone())
@@ -2894,6 +2904,6 @@ pub async fn uninstall_cli(app: AppHandle) -> Result<CliInstallStatus, String> {
                 .map_err(|e| format!("Couldn't remove {}: {e}", target.display()))?;
         }
 
-        cli_install_status(app)
+        cli_install_status(app).await
     }
 }

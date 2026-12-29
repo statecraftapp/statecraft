@@ -24,7 +24,9 @@ export function manifestDirname(p: string): string {
   const trimmed = p.replace(/[/\\]+$/, '')
   const idx = Math.max(trimmed.lastIndexOf('/'), trimmed.lastIndexOf('\\'))
   if (idx < 0) return '/'
-  return trimmed.slice(0, idx) || '/'
+  const dir = trimmed.slice(0, idx)
+  if (/^[A-Za-z]:$/.test(dir)) return `${dir}${trimmed[idx]}`
+  return dir || '/'
 }
 
 export interface SelectedManifest {
