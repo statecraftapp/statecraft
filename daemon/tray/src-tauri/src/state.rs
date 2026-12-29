@@ -46,6 +46,11 @@ pub struct AppState {
     agent_runs: Mutex<
         HashMap<String, Arc<statecraft_sync_core::local_agent_run::RunningAgentHandle>>,
     >,
+    /// Current state of the manual tray "Check for updates…" flow.
+    update_status: Mutex<crate::updater::UpdateStatus>,
+    /// Set right before `update.install()` so `RunEvent::ExitRequested` lets
+    /// the installer exit cleanly without re-entering `prevent_exit()`.
+    update_installing: std::sync::atomic::AtomicBool,
 }
 
 /// Where this Mac's Statecraft runs. Read from the `deployment` key of
@@ -599,6 +604,34 @@ impl AppState {
         };
         let _ = team.stop.send(());
         let _ = team.task.await;
+    }
+
+    pub async fn update_status(&self) -> crate::updater::UpdateStatus {
+        self.update_status.lock().await.clone()
+    }
+
+    pub async fn set_update_status(&self, status: crate::updater::UpdateStatus) {
+        *self.update_status.lock().await = status;
+    }
+
+    pub fn is_update_installing(&self) -> bool {
+        self.update_installing
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    #[cfg_attr(feature = "dev", allow(dead_code))]
+    pub fn set_update_installing(&self, installing: bool) {
+        self.update_installing
+            .store(installing, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    #[cfg_attr(feature = "dev", allow(dead_code))]
+    pub async fn has_active_agent_runs(&self) -> bool {
+        let runs = self.agent_runs.lock().await;
+        runs.values().any(|handle| {
+            handle.snapshot().state
+                == statecraft_sync_core::local_agent_run::LocalAgentRunState::Running
+        })
     }
 
     /// Point this Mac at the team server whose editor is at `address`. Stops

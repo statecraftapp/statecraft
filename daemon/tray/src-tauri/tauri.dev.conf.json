@@ -23,6 +23,9 @@
       "desktop": {
         "schemes": ["statecraft-dev"]
       }
+    },
+    "updater": {
+      "endpoints": []
     }
   }
 }

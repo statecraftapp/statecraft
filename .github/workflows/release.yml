@@ -346,12 +346,19 @@ jobs:
           APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
           KEYCHAIN_PASSWORD: ${{ secrets.KEYCHAIN_PASSWORD }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          STATECRAFT_UPDATER_PUBKEY: ${{ vars.STATECRAFT_UPDATER_PUBKEY }}
         run: |
           set -euo pipefail
+          UPDATER_ARGS=()
+          if [[ -n "${TAURI_SIGNING_PRIVATE_KEY:-}" ]]; then
+            UPDATER_ARGS+=(--config src-tauri/tauri.updater.conf.json)
+          fi
           for attempt in 1 2 3; do
             rm -rf "../target/$RUST_TARGET/release/bundle/dmg"
             hdiutil detach /Volumes/Statecraft* 2>/dev/null || true
-            if npx --no-install tauri build --ci --target "$RUST_TARGET" --bundles app,dmg -- --locked; then
+            if npx --no-install tauri build --ci --target "$RUST_TARGET" --bundles app,dmg "${UPDATER_ARGS[@]}" -- --locked; then
               exit 0
             fi
             if [ "$attempt" -eq 3 ]; then
@@ -396,7 +403,7 @@ jobs:
             spctl --assess --type exec -vv "$APP"
           fi
 
-      - name: Stage macOS DMG under stable asset name (${{ matrix.arch }})
+      - name: Stage macOS DMG and updater artifacts under stable asset names (${{ matrix.arch }})
         env:
           TARGET_ARCH: ${{ matrix.arch }}
           RUST_TARGET: ${{ matrix.rust_target }}
@@ -405,12 +412,20 @@ jobs:
           DMG="$(ls "daemon/target/$RUST_TARGET/release/bundle/dmg/"*.dmg | head -n 1)"
           cp "$DMG" "release-assets/Statecraft-macos-$TARGET_ARCH.dmg"
 
+          UPDATER_TAR="daemon/target/$RUST_TARGET/release/bundle/macos/Statecraft.app.tar.gz"
+          if [[ -f "$UPDATER_TAR" && -f "${UPDATER_TAR}.sig" ]]; then
+            cp "$UPDATER_TAR" "release-assets/Statecraft-macos-$TARGET_ARCH.app.tar.gz"
+            cp "${UPDATER_TAR}.sig" "release-assets/Statecraft-macos-$TARGET_ARCH.app.tar.gz.sig"
+          fi
+
       - name: Upload macOS release artifacts (${{ matrix.arch }})
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: macos-assets-${{ matrix.arch }}
           path: |
             release-assets/Statecraft-macos-${{ matrix.arch }}.dmg
+            release-assets/Statecraft-macos-${{ matrix.arch }}.app.tar.gz
+            release-assets/Statecraft-macos-${{ matrix.arch }}.app.tar.gz.sig
             release-assets/statecraft-darwin-${{ matrix.arch }}.tar.gz
           if-no-files-found: error
 
@@ -504,7 +519,16 @@ jobs:
           CI: 'true'
           APPIMAGE_EXTRACT_AND_RUN: '1'
           NO_STRIP: 'true'
-        run: npx --no-install tauri build --ci --bundles deb,appimage -- --locked
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          STATECRAFT_UPDATER_PUBKEY: ${{ vars.STATECRAFT_UPDATER_PUBKEY }}
+        run: |
+          set -euo pipefail
+          UPDATER_ARGS=()
+          if [[ -n "${TAURI_SIGNING_PRIVATE_KEY:-}" ]]; then
+            UPDATER_ARGS+=(--config src-tauri/tauri.updater.conf.json)
+          fi
+          npx --no-install tauri build --ci --bundles deb,appimage "${UPDATER_ARGS[@]}" -- --locked
 
       - name: Stage Linux desktop bundles under stable asset names
         run: |
@@ -514,6 +538,9 @@ jobs:
           APPIMAGE="$(ls daemon/target/release/bundle/appimage/*.AppImage | head -n 1)"
           cp "$DEB" release-assets/Statecraft-linux-x86_64.deb
           cp "$APPIMAGE" release-assets/Statecraft-linux-x86_64.AppImage
+          if [[ -f "${APPIMAGE}.sig" ]]; then
+            cp "${APPIMAGE}.sig" release-assets/Statecraft-linux-x86_64.AppImage.sig
+          fi
 
       - name: Upload Linux desktop artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -522,6 +549,7 @@ jobs:
           path: |
             release-assets/Statecraft-linux-x86_64.deb
             release-assets/Statecraft-linux-x86_64.AppImage
+            release-assets/Statecraft-linux-x86_64.AppImage.sig
           if-no-files-found: error
 
   publish:
@@ -534,29 +562,51 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+
       - name: Download artifacts
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: dist-release
           merge-multiple: true
 
-      - name: Compute SHA-256 checksums and publish release
+      - name: Compute SHA-256 checksums, build latest.json, and publish release atomically
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
         run: |
           set -euo pipefail
+          node scripts/release/build-latest-json.mjs \
+            --tag "$TAG" \
+            --dir dist-release \
+            --out dist-release/latest.json
+
           cd dist-release
-          sha256sum \
-            Statecraft-macos-arm64.dmg \
-            Statecraft-macos-x64.dmg \
-            Statecraft-linux-x86_64.deb \
-            Statecraft-linux-x86_64.AppImage \
-            statecraft-darwin-arm64.tar.gz \
-            statecraft-darwin-x64.tar.gz \
-            statecraft-linux-x86_64.tar.gz \
-            statecraft-linux-arm64.tar.gz \
-            > SHA256SUMS.txt
+          ASSETS=(
+            Statecraft-macos-arm64.dmg
+            Statecraft-macos-x64.dmg
+            Statecraft-linux-x86_64.deb
+            Statecraft-linux-x86_64.AppImage
+            statecraft-darwin-arm64.tar.gz
+            statecraft-darwin-x64.tar.gz
+            statecraft-linux-x86_64.tar.gz
+            statecraft-linux-arm64.tar.gz
+          )
+          for opt in \
+            Statecraft-macos-arm64.app.tar.gz \
+            Statecraft-macos-arm64.app.tar.gz.sig \
+            Statecraft-macos-x64.app.tar.gz \
+            Statecraft-macos-x64.app.tar.gz.sig \
+            Statecraft-linux-x86_64.AppImage.sig; do
+            if [[ -f "$opt" ]]; then
+              ASSETS+=("$opt")
+            fi
+          done
+
+          sha256sum "${ASSETS[@]}" > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
           PRERELEASE_FLAG=()
@@ -564,18 +614,20 @@ jobs:
             PRERELEASE_FLAG+=(--prerelease)
           fi
 
+          # Create as draft first so `latest.json` is never visible before its
+          # referenced updater binaries finish uploading, then publish atomically.
           gh release create "$TAG" \
+            --draft \
             --verify-tag \
             --title "Statecraft $TAG" \
             --notes-file ../.github/release-notes.md \
             --generate-notes \
             "${PRERELEASE_FLAG[@]}" \
-            Statecraft-macos-arm64.dmg \
-            Statecraft-macos-x64.dmg \
-            Statecraft-linux-x86_64.deb \
-            Statecraft-linux-x86_64.AppImage \
-            statecraft-darwin-arm64.tar.gz \
-            statecraft-darwin-x64.tar.gz \
-            statecraft-linux-x86_64.tar.gz \
-            statecraft-linux-arm64.tar.gz \
+            "${ASSETS[@]}" \
             SHA256SUMS.txt
+
+          if [[ -f latest.json ]]; then
+            gh release upload "$TAG" latest.json --clobber
+          fi
+
+          gh release edit "$TAG" --draft=false

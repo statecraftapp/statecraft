@@ -59,6 +59,7 @@ tauri-plugin-dialog = "2"
 tauri-plugin-opener = "2"
 tauri-plugin-shell = "2"
 tauri-plugin-single-instance = { version = "2", features = ["deep-link"] }
+tauri-plugin-updater = "2"
 sha2 = "0.10"
 semver = "1"
 image = { version = "0.25", default-features = false, features = ["png"] }
