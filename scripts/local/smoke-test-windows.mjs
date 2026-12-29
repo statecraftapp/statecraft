@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // End-to-end smoke test for the unsigned Windows release artifacts:
 //   1. Silent NSIS install (`Statecraft-windows-x86_64-setup.exe /S`)
-//   2. Verify installed layout (`Statecraft.exe`, `statecraft.exe`, `local/`, `node/node.exe`)
+//   2. Verify installed layout (`statecraft-tray.exe`, `statecraft.exe`, `local/`, `node/node.exe`)
 //   3. Verify `statecraft.exe --version` and bundled `node.exe --version`
 //   4. Boot the installed local stack with the bundled Node, wait for `ready {...}`,
 //      HTTP-fetch `editorUrl`, and tear down the process tree
@@ -64,7 +64,7 @@ async function run() {
 
   // 2. Verify installed resource layout
   step('Verifying installed files');
-  const appExe = path.join(installDir, 'Statecraft.exe');
+  const appExe = path.join(installDir, 'statecraft-tray.exe');
   const cliExe = path.join(installDir, 'statecraft.exe');
   const bundledNode = path.join(installDir, 'node', 'node.exe');
   const stackEntry = path.join(installDir, 'local', 'stack.mjs');
@@ -190,7 +190,7 @@ async function run() {
   step(`Uninstalling silently via ${uninstaller}`);
   execFileSync(uninstaller, ['/S'], { stdio: 'inherit' });
   // NSIS uninstaller spawns a copy of itself in %TEMP% so it can delete itself;
-  // wait until Statecraft.exe is gone.
+  // wait until statecraft-tray.exe is gone.
   const removed = await waitFor(() => !fs.existsSync(appExe), 30_000, 300);
   if (!removed) {
     throw new Error(`Uninstaller finished but ${appExe} still exists`);

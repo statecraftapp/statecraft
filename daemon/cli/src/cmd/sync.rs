@@ -127,11 +127,10 @@ pub(crate) fn resolve_sync_folder(folder: Option<PathBuf>, local: bool) -> Resul
     if !persist && !folder.exists() {
         return Ok(folder);
     }
-    let folder = folder
-        .canonicalize()
+    let folder = dunce::canonicalize(&folder)
         .or_else(|_| -> std::io::Result<PathBuf> {
             std::fs::create_dir_all(&folder)?;
-            folder.canonicalize()
+            dunce::canonicalize(&folder)
         })
         .with_context(|| format!("resolving {}", folder.display()))?;
     if persist {

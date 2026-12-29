@@ -80,6 +80,10 @@
           "statecraft"
         ]
       }
+    },
+    "updater": {
+      "pubkey": "",
+      "endpoints": []
     }
   }
 }

@@ -1253,7 +1253,7 @@
     fn add_on_a_terminal_writes_a_manifest_with_the_bundler() {
         use statecraft_sync_core::importer::native_build::BundlerChoice;
         let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path().canonicalize().unwrap();
+        let root = dunce::canonicalize(tmp.path()).unwrap();
         std::fs::create_dir_all(root.join("src")).unwrap();
         std::fs::write(root.join("src/index.ts"), "export const Button = 1;\n").unwrap();
         std::fs::write(root.join("vite.config.ts"), "export default {};\n").unwrap();

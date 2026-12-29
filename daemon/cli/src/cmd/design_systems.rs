@@ -120,8 +120,7 @@ pub(crate) async fn cmd_design_system_connect(
 
     match (folder, repo) {
         (Some(path), None) => {
-            let root = path
-                .canonicalize()
+            let root = dunce::canonicalize(&path)
                 .with_context(|| format!("--folder {} could not be read", path.display()))?;
             if !root.is_dir() {
                 bail!("--folder {} is not a directory.", root.display());
@@ -761,8 +760,7 @@ pub(crate) fn check_add_can_run(args: &AddArgs, can_prompt: bool) -> Result<()> 
 
 /// The folder `design-system add` was given, as an absolute path.
 pub(crate) fn add_folder(folder: &Path) -> Result<PathBuf> {
-    let root = folder
-        .canonicalize()
+    let root = dunce::canonicalize(folder)
         .with_context(|| format!("The folder {} does not exist.", folder.display()))?;
     if !root.is_dir() {
         bail!("{} is not a folder.", root.display());

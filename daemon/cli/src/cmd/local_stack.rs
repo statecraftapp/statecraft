@@ -9,7 +9,7 @@ use super::*;
 /// Canonicalize a folder a page chose, and refuse one too broad to be a
 /// project (the same rule as the desktop app's picker).
 pub(crate) fn resolve_servable_folder(folder: &Path) -> Result<PathBuf> {
-    let root = std::fs::canonicalize(folder)
+    let root = dunce::canonicalize(folder)
         .map_err(|_| anyhow::anyhow!("There is no folder at {}", folder.display()))?;
     if !root.is_dir() {
         bail!("{} is a file, not a folder", root.display());
@@ -282,7 +282,7 @@ pub(crate) async fn cmd_local_apply_folder(
         let mailbox =
             statecraft_sync_core::folder_apply::apply_state_dir("apply-mailbox", &run_id)?;
         statecraft_sync_core::folder_serve::prepare_apply_mailbox(&mailbox)?;
-        let canonical = std::fs::canonicalize(&root)
+        let canonical = dunce::canonicalize(&root)
             .with_context(|| format!("resolving folder {}", root.display()))?;
         client
             .record_local_folder(&run_id, "componentApply", &canonical, Some(&mailbox))
@@ -426,8 +426,7 @@ pub(crate) fn cmd_local_machine_status() -> Result<()> {
 pub(crate) fn cmd_local_set_sync_folder(raw: PathBuf) -> Result<()> {
     std::fs::create_dir_all(&raw)
         .with_context(|| format!("creating sync folder {}", raw.display()))?;
-    let canon = raw
-        .canonicalize()
+    let canon = dunce::canonicalize(&raw)
         .with_context(|| format!("resolving sync folder {}", raw.display()))?;
     if !canon.is_dir() {
         bail!("Not a folder: {}", canon.display());

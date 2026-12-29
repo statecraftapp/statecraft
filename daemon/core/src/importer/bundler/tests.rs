@@ -4168,10 +4168,11 @@ mod leave_repo_unchanged_tests {
         let repo = tmp.path();
         write(repo, "package.json", r#"{"name":"x"}"#);
         write(repo, "src/index.ts", "export const A = 1;\n");
+        write(repo, "touch.mjs", "import fs from 'node:fs'; fs.writeFileSync('node_modules/ran', '');\n");
         write(
             repo,
             "statecraft.yaml",
-            "build:\n  entry: src/index.ts\n  framework: react\ninstall:\n  installCommand: \"touch node_modules/ran\"\n",
+            "build:\n  entry: src/index.ts\n  framework: react\ninstall:\n  installCommand: \"node touch.mjs\"\n",
         );
         // Packages from an install that stopped, with no record.
         write(repo, "node_modules/react/package.json", "{}");

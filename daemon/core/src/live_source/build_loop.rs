@@ -522,7 +522,7 @@ fn manifest_load_error(
     // `/private/var/…` for `/var/…` on macOS, so both spellings are removed,
     // the longer first.
     let mut spellings = vec![manifest_abs.display().to_string()];
-    if let Ok(canonical) = manifest_abs.canonicalize() {
+    if let Ok(canonical) = dunce::canonicalize(manifest_abs) {
         spellings.insert(0, canonical.display().to_string());
     }
     let mut detail = err.to_string();

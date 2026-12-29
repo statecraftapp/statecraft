@@ -4151,6 +4151,7 @@ dependencies = [
  "clap",
  "dialoguer",
  "directories",
+ "dunce",
  "rpassword",
  "serde",
  "serde_json",

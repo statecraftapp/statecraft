@@ -294,11 +294,14 @@ impl HandoffCopy {
                 #[cfg(unix)]
                 let _ = std::os::unix::fs::symlink(entry.path(), copy.join(&name));
                 #[cfg(windows)]
-                let _ = if entry.path().is_dir() {
-                    std::os::windows::fs::symlink_dir(entry.path(), copy.join(&name))
-                } else {
-                    std::os::windows::fs::symlink_file(entry.path(), copy.join(&name))
-                };
+                {
+                    let dst = copy.join(&name);
+                    if entry.path().is_dir() {
+                        let _ = junction::create(entry.path(), &dst);
+                    } else if std::os::windows::fs::symlink_file(entry.path(), &dst).is_err() {
+                        let _ = fs::copy(entry.path(), &dst);
+                    }
+                }
             }
             real.push(next);
             copy.push(next);
@@ -361,7 +364,7 @@ impl HandoffCopy {
             #[cfg(unix)]
             let _ = std::os::unix::fs::symlink(&from, &to);
             #[cfg(windows)]
-            let _ = std::os::windows::fs::symlink_dir(&from, &to);
+            let _ = junction::create(&from, &to);
         }
     }
 
@@ -1360,7 +1363,10 @@ mod tests {
         assert_eq!(copy.hashes().get("src/App.tsx").unwrap(), &sha256_hex(b"app v1"));
         // A secret is not copied, and node_modules is a link rather than a copy.
         assert!(!copy.root().join(".env").exists());
+        #[cfg(unix)]
         assert!(fs::symlink_metadata(copy.root().join("node_modules")).unwrap().file_type().is_symlink());
+        #[cfg(windows)]
+        assert!(junction::exists(copy.root().join("node_modules")).unwrap_or(false));
         assert!(!copy.hashes().contains_key("node_modules/react/index.js"));
         assert!(!copy.root().starts_with(&fx.repo));
     }
@@ -1457,7 +1463,10 @@ mod tests {
         let fx = fixture();
         yaml_command(&fx, "mkdir -p node_modules/.vite && echo cached > node_modules/.vite/deps.json");
         let copy = HandoffCopy::create_in(&fx.base, &fx.repo, "agent-bc8").unwrap();
+        #[cfg(unix)]
         assert!(fs::symlink_metadata(copy.root().join("node_modules")).unwrap().file_type().is_symlink());
+        #[cfg(windows)]
+        assert!(junction::exists(copy.root().join("node_modules")).unwrap_or(false));
         let plan = copy.build_check_plan().unwrap();
         let run = ran(&plan).await;
         assert!(!run.passed);
@@ -1619,13 +1628,25 @@ mod tests {
         assert_eq!(read(&copy.root().join("src/index.ts")), b"ui");
         assert!(copy.hashes().contains_key("src/index.ts"));
         assert!(!copy.hashes().keys().any(|k| k.contains("shared")));
-        // The root's entries are links, so the check finds the packages and
-        // the root's config files.
-        for name in ["node_modules", "tsconfig.base.json", "package.json"] {
-            assert!(fs::symlink_metadata(top.join(name)).unwrap().file_type().is_symlink(), "{name}");
+        // The root's entries are links (or copied files on unprivileged Windows),
+        // so the check finds the packages and the root's config files.
+        #[cfg(unix)]
+        {
+            for name in ["node_modules", "tsconfig.base.json", "package.json"] {
+                assert!(fs::symlink_metadata(top.join(name)).unwrap().file_type().is_symlink(), "{name}");
+            }
+            assert!(fs::symlink_metadata(top.join("packages/shared")).unwrap().file_type().is_symlink());
+            assert!(!fs::symlink_metadata(top.join("packages")).unwrap().file_type().is_symlink());
         }
-        assert!(fs::symlink_metadata(top.join("packages/shared")).unwrap().file_type().is_symlink());
-        assert!(!fs::symlink_metadata(top.join("packages")).unwrap().file_type().is_symlink());
+        #[cfg(windows)]
+        {
+            assert!(junction::exists(top.join("node_modules")).unwrap_or(false));
+            assert!(junction::exists(top.join("packages/shared")).unwrap_or(false));
+            assert!(!junction::exists(top.join("packages")).unwrap_or(false));
+            for name in ["tsconfig.base.json", "package.json"] {
+                assert!(top.join(name).is_file(), "{name}");
+            }
+        }
         // Private files and git metadata are not linked.
         assert!(fs::symlink_metadata(top.join(".env")).is_err());
         assert!(fs::symlink_metadata(top.join(".git")).is_err());
