@@ -605,7 +605,9 @@ impl Shareable {
             .parent()
             .map(Path::to_path_buf)
             .unwrap_or_else(|| PathBuf::from("."));
-        let git_top = std::process::Command::new("git")
+        let mut git_cmd = std::process::Command::new("git");
+        crate::process_registry::configure_no_window_std(&mut git_cmd);
+        let git_top = git_cmd
             .arg("-C")
             .arg(&manifest_dir)
             .args(["rev-parse", "--show-toplevel"])

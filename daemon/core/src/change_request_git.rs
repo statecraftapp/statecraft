@@ -33,6 +33,7 @@ const FALLBACK_TITLE: &str = "Implement the Statecraft design";
 /// missing sign-in fails instead of waiting. Paths are taken literally.
 async fn git(folder: &Path, args: &[&str], stdin: Option<&[u8]>) -> Result<String> {
     let mut cmd = Command::new("git");
+    crate::process_registry::configure_no_window(&mut cmd);
     cmd.arg("--literal-pathspecs")
         .arg("-C")
         .arg(folder)

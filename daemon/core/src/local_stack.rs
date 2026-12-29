@@ -163,7 +163,7 @@ fn find_bundle_from(
     }
     for c in &candidates {
         if c.join("stack.mjs").is_file() && c.join("manifest.json").is_file() {
-            return Ok(c.canonicalize().unwrap_or_else(|_| c.clone()));
+            return Ok(dunce::canonicalize(c).unwrap_or_else(|_| c.clone()));
         }
     }
     if explicit.is_some() {
@@ -552,7 +552,7 @@ mod stop_wait_tests {
         std::os::unix::fs::symlink(&real_exe, &symlink_exe).unwrap();
 
         let found = find_bundle_from(None, None, None, Some(&symlink_exe), Some(&unrelated_cwd)).unwrap();
-        assert_eq!(found, bundle_dir.canonicalize().unwrap());
+        assert_eq!(found, dunce::canonicalize(&bundle_dir).unwrap());
     }
 
     #[test]
@@ -575,12 +575,12 @@ mod stop_wait_tests {
         std::fs::write(bundle_dir.join("manifest.json"), b"{}").unwrap();
 
         let found_bundle = find_bundle_from(None, None, None, Some(&tray_exe), None).unwrap();
-        assert_eq!(found_bundle, bundle_dir.canonicalize().unwrap());
+        assert_eq!(found_bundle, dunce::canonicalize(&bundle_dir).unwrap());
 
         let found_node = bundled_node_bin_dir_from(None, &exe_dirs_for(&tray_exe)).unwrap();
-        assert_eq!(found_node.canonicalize().unwrap(), node_bin.canonicalize().unwrap());
+        assert_eq!(dunce::canonicalize(&found_node).unwrap(), dunce::canonicalize(&node_bin).unwrap());
 
         let found_cli = statecraft_bin_from(None, &tray_exe);
-        assert_eq!(found_cli, cli_bin.canonicalize().unwrap());
+        assert_eq!(found_cli, dunce::canonicalize(&cli_bin).unwrap());
     }
 }

@@ -163,7 +163,9 @@ pub(super) async fn run_git_step(
     cancel_rx: &mut watch::Receiver<bool>,
     on_update: Option<&Arc<dyn Fn(&LocalAgentRunSnapshot) + Send + Sync>>,
 ) -> Result<()> {
-    let mut child = Command::new("git")
+    let mut cmd = Command::new("git");
+    crate::process_registry::configure_no_window(&mut cmd);
+    let mut child = cmd
         .args(&args)
         .env("GIT_TERMINAL_PROMPT", "0")
         .stdin(Stdio::null())
@@ -277,7 +279,9 @@ pub(super) async fn fetch_repo(
     // A clone stopped part way, for example by a crash, has a `.git` folder
     // but no commit. Start it again.
     if dir.join(".git").is_dir() {
-        let has_commit = Command::new("git")
+        let mut cmd = Command::new("git");
+        crate::process_registry::configure_no_window(&mut cmd);
+        let has_commit = cmd
             .args(["-C", &dir.display().to_string(), "rev-parse", "--verify", "HEAD"])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -470,7 +474,9 @@ pub(super) async fn working_tree_fingerprint_off_thread(folder: &Path) -> Option
 
 /// The output of `git <args>` in `folder`, trimmed. `None` when it fails.
 pub(super) fn git_text(folder: &Path, args: &[&str]) -> Option<String> {
-    let out = std::process::Command::new("git")
+    let mut cmd = std::process::Command::new("git");
+    crate::process_registry::configure_no_window_std(&mut cmd);
+    let out = cmd
         .arg("-C")
         .arg(folder)
         .args(args)
@@ -494,7 +500,9 @@ pub(super) fn working_tree_fingerprint(folder: &Path) -> Option<TreeFingerprint>
     if let Some(head) = git_text(folder, &["rev-parse", "--verify", "-q", "HEAD"]).filter(|h| !h.is_empty()) {
         commits.insert(head);
     }
-    let out = std::process::Command::new("git")
+    let mut cmd = std::process::Command::new("git");
+    crate::process_registry::configure_no_window_std(&mut cmd);
+    let out = cmd
         .arg("-C")
         .arg(folder)
         .args(["status", "--porcelain=v1", "-z", "--untracked-files=all"])

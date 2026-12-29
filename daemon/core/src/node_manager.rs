@@ -418,7 +418,20 @@ fn wrap_setting(install_cwd: &Path) -> Option<NodeSetting> {
     }
 }
 
+#[cfg(any(windows, test))]
+fn windows_command_name(bin: &str) -> std::borrow::Cow<'_, str> {
+    if matches!(bin, "npm" | "npx" | "pnpm" | "yarn" | "corepack") {
+        std::borrow::Cow::Owned(format!("{bin}.cmd"))
+    } else {
+        std::borrow::Cow::Borrowed(bin)
+    }
+}
+
 fn build_command_inner(bin: &str, install_cwd: &Path) -> Command {
+    #[cfg(windows)]
+    let bin_cow = windows_command_name(bin);
+    #[cfg(windows)]
+    let bin = bin_cow.as_ref();
     let Some(setting) = wrap_setting(install_cwd) else {
         return Command::new(bin);
     };
@@ -625,7 +638,18 @@ mod tests {
         .unwrap();
         // No Node 16 runs here, so a build that read the files would stop.
         assert_eq!(choose_node_for(tmp.path()), Ok(NodeChoice::Running));
-        assert_eq!(build_command("npm", tmp.path()).as_std().get_program(), "npm");
+        let expected_npm = if cfg!(windows) { "npm.cmd" } else { "npm" };
+        assert_eq!(build_command("npm", tmp.path()).as_std().get_program(), expected_npm);
+    }
+
+    #[test]
+    fn windows_command_name_appends_cmd_to_node_shims() {
+        assert_eq!(windows_command_name("npm"), "npm.cmd");
+        assert_eq!(windows_command_name("npx"), "npx.cmd");
+        assert_eq!(windows_command_name("pnpm"), "pnpm.cmd");
+        assert_eq!(windows_command_name("yarn"), "yarn.cmd");
+        assert_eq!(windows_command_name("corepack"), "corepack.cmd");
+        assert_eq!(windows_command_name("node"), "node");
     }
 
     #[test]
@@ -686,7 +710,8 @@ mod tests {
         register_manifest_node(tmp.path(), Some(&block));
         assert_eq!(manifest_node_block(tmp.path()), Some(block));
         assert_eq!(manifest_node(tmp.path()), None);
-        assert_eq!(build_command("npm", tmp.path()).as_std().get_program(), "npm");
+        let expected_npm = if cfg!(windows) { "npm.cmd" } else { "npm" };
+        assert_eq!(build_command("npm", tmp.path()).as_std().get_program(), expected_npm);
         register_manifest_node(tmp.path(), None);
     }
 
@@ -698,11 +723,12 @@ mod tests {
         register_manifest_node(tmp.path(), Some(&setting.into()));
         let cmd = build_command("npm", tmp.path());
         let args: Vec<_> = cmd.as_std().get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        let expected_npm = if cfg!(windows) { "npm.cmd" } else { "npm" };
         assert_eq!(cmd.as_std().get_program(), "fnm");
-        assert_eq!(args, ["exec", "--using", "16.0.0", "--", "npm"]);
+        assert_eq!(args, ["exec", "--using", "16.0.0", "--", expected_npm]);
         register_manifest_node(tmp.path(), None);
         // Without `node:` nothing is wrapped.
-        assert_eq!(build_command("npm", tmp.path()).as_std().get_program(), "npm");
+        assert_eq!(build_command("npm", tmp.path()).as_std().get_program(), expected_npm);
     }
 
     /// Volta's shim answers with the version pinned in the folder it runs in,

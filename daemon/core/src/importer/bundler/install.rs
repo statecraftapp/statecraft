@@ -511,7 +511,9 @@ pub fn resolve_toolchain(install_cwd: &Path, install: &InstallOverrides) -> Resu
 
 /// Probe `node --version` so a missing Node is reported before install or build.
 pub fn probe_node_version() -> Result<String, ImportError> {
-    match std::process::Command::new("node").arg("--version").output() {
+    let mut cmd = std::process::Command::new("node");
+    crate::process_registry::configure_no_window_std(&mut cmd);
+    match cmd.arg("--version").output() {
         Ok(out) if out.status.success() => {
             Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
         }

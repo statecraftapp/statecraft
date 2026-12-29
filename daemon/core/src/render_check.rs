@@ -188,6 +188,7 @@ async fn run_check(
     // ours and built for node18, so routing it through a repo's pinned Node
     // would let that repo break our check rather than its own build.
     let mut cmd = Command::new("node");
+    crate::process_registry::configure_no_window(&mut cmd);
     cmd.arg(&bundle_path)
         .arg("--stdin-json")
         .stdin(Stdio::piped())

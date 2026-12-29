@@ -51,6 +51,20 @@ pub fn configure_no_window(cmd: &mut tokio::process::Command) {
     }
 }
 
+/// Suppress console windows for synchronous `std::process::Command` child
+/// processes on Windows. No-op on Unix.
+pub fn configure_no_window_std(cmd: &mut std::process::Command) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = cmd;
+    }
+}
+
 /// Terminate `pid` and its entire descendant process tree on Windows using
 /// `taskkill /PID <pid> /T /F` (with `CREATE_NO_WINDOW`). Best-effort.
 #[cfg(windows)]

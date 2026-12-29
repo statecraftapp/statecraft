@@ -53,7 +53,9 @@ impl RepoWriteProbe {
 pub(super) const REPO_WALK_MAX_FILES: usize = 200_000;
 
 pub(super) fn git_top_level(dir: &Path) -> Option<PathBuf> {
-    let out = std::process::Command::new("git")
+    let mut cmd = std::process::Command::new("git");
+    crate::process_registry::configure_no_window_std(&mut cmd);
+    let out = cmd
         .arg("-C")
         .arg(dir)
         .args(["rev-parse", "--show-toplevel"])
@@ -112,7 +114,9 @@ pub(super) const REPO_WRITE_REPORT_MAX: usize = 10;
 /// across snapshots. `node_modules` is excluded because installs are expected
 /// to populate it even when unignored.
 pub(super) fn git_dirty_paths(repo_root: &Path) -> Option<std::collections::BTreeSet<String>> {
-    let out = std::process::Command::new("git")
+    let mut cmd = std::process::Command::new("git");
+    crate::process_registry::configure_no_window_std(&mut cmd);
+    let out = cmd
         .arg("-C")
         .arg(repo_root)
         .args(["status", "--porcelain", "-z", "--untracked-files=normal"])

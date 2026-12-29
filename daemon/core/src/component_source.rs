@@ -78,7 +78,9 @@ impl std::error::Error for SourceRefusal {}
 /// inside a git repository.
 pub fn repository_root(folder: &Path) -> Result<PathBuf, SourceRefusal> {
     let not_in_repo = || SourceRefusal::NotInRepository { folder: folder.to_path_buf() };
-    let out = Command::new("git")
+    let mut cmd = Command::new("git");
+    crate::process_registry::configure_no_window_std(&mut cmd);
+    let out = cmd
         .arg("-C")
         .arg(folder)
         .args(["rev-parse", "--show-toplevel"])
@@ -117,7 +119,9 @@ pub fn check_repository_root(root: &Path) -> Result<(), SourceRefusal> {
 /// it. A tracked file is never ignored. Only the name of the file that holds
 /// the rule is given, not its folder.
 fn ignored_by_git(root: &Path, rel: &Path) -> Option<String> {
-    let out = Command::new("git")
+    let mut cmd = Command::new("git");
+    crate::process_registry::configure_no_window_std(&mut cmd);
+    let out = cmd
         .arg("-C")
         .arg(root)
         .args(["check-ignore", "-v", "--"])
@@ -383,7 +387,9 @@ pub fn component_extensions() -> Vec<String> {
 /// is left out by the repository's own ignore rules. `None` when git cannot
 /// list them.
 fn files_git_does_not_ignore(folder: &Path, scope: &str) -> Option<Vec<String>> {
-    let out = Command::new("git")
+    let mut cmd = Command::new("git");
+    crate::process_registry::configure_no_window_std(&mut cmd);
+    let out = cmd
         .arg("-C")
         .arg(folder)
         .args(["ls-files", "-z", "--cached", "--others", "--exclude-standard", "--"])
