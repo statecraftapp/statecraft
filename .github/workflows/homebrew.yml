@@ -8,6 +8,12 @@ name: homebrew
 #   - HOMEBREW_TAP_TOKEN  (fine-grained PAT scoped solely to statecraftapp/homebrew-tap, contents: write)
 
 on:
+  workflow_call:
+    inputs:
+      tag:
+        description: 'Stable release tag to sync (e.g. v3.5.0)'
+        required: true
+        type: string
   release:
     types: [published]
   workflow_dispatch:
@@ -31,7 +37,7 @@ jobs:
   update-tap:
     name: Update statecraftapp/homebrew-tap
     runs-on: ubuntu-latest
-    if: github.event_name == 'workflow_dispatch' || !github.event.release.prerelease
+    if: github.event_name == 'workflow_call' || github.event_name == 'workflow_dispatch' || !github.event.release.prerelease
     environment: homebrew-tap
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

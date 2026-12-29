@@ -1,6 +1,6 @@
 # Statecraft desktop app
 
-The cross-platform desktop app (macOS Apple silicon & Intel, and Linux `.deb` / `.AppImage`). It is a Tauri 2 app with a main window and a system-tray / menu-bar menu. The main window shows a small local page first (`src/App.tsx`, `src/SplashOffline.tsx`), then loads the editor from the local stack or from a team server.
+The cross-platform desktop app (macOS Apple silicon & Intel, Linux `.deb` / `.AppImage`, and Windows `x86_64` NSIS installer). It is a Tauri 2 app with a main window and a system-tray / menu-bar menu. The main window shows a small local page first (`src/App.tsx`, `src/SplashOffline.tsx`), then loads the editor from the local stack or from a team server.
 
 The app does not run folder sync in-process. In Local mode, sync runs in the
 local stack's `statecraft sync --local` process; in team-server mode, the app
@@ -63,6 +63,9 @@ npm run build:local
 # Release (Linux) — builds .deb and .AppImage bundles.
 npm run build:local:linux
 
+# Release (Windows) — builds the unsigned NSIS installer (.exe).
+npm run build:local:windows
+
 # Development — bundles as Statecraft Dev.app (app.statecraft.sync.dev).
 # Uses the `npm run dev` editor and canvas ports; state under
 # ~/.statecraft-dev/. Safe to install alongside the release build.
@@ -86,6 +89,8 @@ Produces (release):
 - **Linux (`x86_64`):**
   - `daemon/target/release/bundle/deb/Statecraft_<version>_amd64.deb`
   - `daemon/target/release/bundle/appimage/Statecraft_<version>_amd64.AppImage`
+- **Windows (`x86_64`):**
+  - `daemon/target/release/bundle/nsis/Statecraft_<version>_x64-setup.exe`
 
 Produces (dev, macOS):
 - `daemon/target/release/bundle/macos/Statecraft Dev.app`
@@ -109,6 +114,9 @@ Apple silicon and Intel macOS builds for each release.
   `$XDG_BIN_HOME/statecraft` (or `~/.local/bin/statecraft`) without root.
   *(AppImage runs from an ephemeral FUSE mount, so use the `.deb` or standalone
   CLI archive for a persistent `statecraft` command on `PATH`.)*
+- **Windows (NSIS):** The per-user installer places `statecraft.exe`, `local/`,
+  and `node/` under `%LOCALAPPDATA%\Statecraft\`; **Account → Desktop** adds
+  that directory to your User `PATH`.
 
 ## Auth + settings storage
 

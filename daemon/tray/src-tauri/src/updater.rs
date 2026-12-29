@@ -92,6 +92,17 @@ fn is_macos_path_auto_updatable(exe_path: &Path) -> bool {
     true
 }
 
+/// Homebrew Cask moves `Statecraft.app` into `/Applications/Statecraft.app`
+/// rather than running it from Caskroom, so check the Caskroom receipt
+/// directories to avoid overwriting a Homebrew-managed bundle in place.
+#[cfg(any(target_os = "macos", test))]
+fn is_macos_homebrew_cask_install(app_root: &Path, caskroom_dirs: &[&Path]) -> bool {
+    if app_root != Path::new("/Applications/Statecraft.app") {
+        return false;
+    }
+    caskroom_dirs.iter().any(|dir| dir.is_dir())
+}
+
 #[cfg(all(not(feature = "dev"), any(target_os = "macos", target_os = "linux")))]
 fn probe_dir_writable(dir: &Path) -> bool {
     let probe = dir.join(format!(
@@ -140,6 +151,15 @@ pub fn can_auto_install() -> bool {
         let Some(app_root) = macos_app_bundle_root(&exe) else {
             return false;
         };
+        if is_macos_homebrew_cask_install(
+            &app_root,
+            &[
+                Path::new("/opt/homebrew/Caskroom/statecraft"),
+                Path::new("/usr/local/Caskroom/statecraft"),
+            ],
+        ) {
+            return false;
+        }
         let Some(parent) = app_root.parent() else {
             return false;
         };
@@ -339,6 +359,20 @@ async fn check_with_tauri_updater(app: &AppHandle, pubkey: &str) -> anyhow::Resu
     Ok(update.map(|u| u.version))
 }
 
+#[cfg(not(feature = "dev"))]
+static INSTALL_IN_FLIGHT: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(not(feature = "dev"))]
+struct InstallInFlightGuard;
+
+#[cfg(not(feature = "dev"))]
+impl Drop for InstallInFlightGuard {
+    fn drop(&mut self) {
+        INSTALL_IN_FLIGHT.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 /// Triggered manually when the user clicks "Install update (vX.Y.Z) & Restart".
 pub async fn install_update(app: AppHandle, state: Arc<AppState>) {
     #[cfg(feature = "dev")]
@@ -349,7 +383,20 @@ pub async fn install_update(app: AppHandle, state: Arc<AppState>) {
 
     #[cfg(not(feature = "dev"))]
     {
+        use std::sync::atomic::Ordering;
         use tauri_plugin_updater::UpdaterExt;
+
+        if INSTALL_IN_FLIGHT.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let _in_flight = InstallInFlightGuard;
+
+        if matches!(
+            state.update_status().await,
+            UpdateStatus::Checking | UpdateStatus::Installing { .. }
+        ) {
+            return;
+        }
 
         let Some(pubkey) = updater_pubkey() else {
             open_releases_page(&app);
@@ -558,6 +605,33 @@ mod tests {
         assert!(!is_macos_path_auto_updatable(Path::new(
             "/private/var/folders/xx/AppTranslocation/ABC/d/Statecraft.app/Contents/MacOS/statecraft-tray"
         )));
+    }
+
+    #[test]
+    fn macos_homebrew_cask_detection_checks_caskroom_receipt() {
+        let dir = std::env::temp_dir().join(format!(
+            "statecraft-updater-cask-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cask_dir = dir.join("Caskroom/statecraft");
+        let missing_dir = dir.join("Caskroom/missing");
+        std::fs::create_dir_all(&cask_dir).unwrap();
+
+        assert!(is_macos_homebrew_cask_install(
+            Path::new("/Applications/Statecraft.app"),
+            &[missing_dir.as_path(), cask_dir.as_path()],
+        ));
+        assert!(!is_macos_homebrew_cask_install(
+            Path::new("/Applications/Statecraft.app"),
+            &[missing_dir.as_path()],
+        ));
+        assert!(!is_macos_homebrew_cask_install(
+            Path::new("/Users/alice/Applications/Statecraft.app"),
+            &[cask_dir.as_path()],
+        ));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

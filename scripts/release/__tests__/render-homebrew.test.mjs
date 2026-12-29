@@ -65,6 +65,12 @@ test('refuses to downgrade an existing tap directory', () => {
       () => updateTapDirectory({ version: '3.5.0', checksumsText: BASE_CHECKSUMS, tapDir: dir }),
       /Refusing to downgrade tap from 3\.6\.0 to 3\.5\.0/,
     );
+    // Also refuses downgrade when only Formula/statecraft.rb is ahead.
+    fs.rmSync(path.join(dir, 'Casks', 'statecraft.rb'));
+    assert.throws(
+      () => updateTapDirectory({ version: '3.5.0', checksumsText: BASE_CHECKSUMS, tapDir: dir }),
+      /Refusing to downgrade tap from 3\.6\.0 to 3\.5\.0/,
+    );
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

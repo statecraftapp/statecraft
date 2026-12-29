@@ -224,12 +224,15 @@ export function updateTapDirectory({ version, checksumsText, tapDir, allowDowngr
   const caskPath = path.join(tapDir, 'Casks', 'statecraft.rb');
   const formulaPath = path.join(tapDir, 'Formula', 'statecraft.rb');
 
-  if (!allowDowngrade && fs.existsSync(caskPath)) {
-    const current = extractExistingVersion(fs.readFileSync(caskPath, 'utf8'));
-    if (current && compareSemver(next, current) < 0) {
-      throw new Error(
-        `Refusing to downgrade tap from ${current.version} to ${next.version} (pass --allow-downgrade to override).`,
-      );
+  if (!allowDowngrade) {
+    for (const existingPath of [caskPath, formulaPath]) {
+      if (!fs.existsSync(existingPath)) continue;
+      const current = extractExistingVersion(fs.readFileSync(existingPath, 'utf8'));
+      if (current && compareSemver(next, current) < 0) {
+        throw new Error(
+          `Refusing to downgrade tap from ${current.version} to ${next.version} (pass --allow-downgrade to override).`,
+        );
+      }
     }
   }
 
