@@ -360,7 +360,7 @@ jobs:
           for attempt in 1 2 3; do
             rm -rf "../target/$RUST_TARGET/release/bundle/dmg"
             hdiutil detach /Volumes/Statecraft* 2>/dev/null || true
-            if npx --no-install tauri build --ci --target "$RUST_TARGET" --bundles app,dmg "${UPDATER_ARGS[@]}" -- --locked; then
+            if npx --no-install tauri build --ci --target "$RUST_TARGET" --bundles app,dmg ${UPDATER_ARGS[@]+"${UPDATER_ARGS[@]}"} -- --locked; then
               exit 0
             fi
             if [ "$attempt" -eq 3 ]; then
@@ -530,7 +530,7 @@ jobs:
           if [[ -n "${TAURI_SIGNING_PRIVATE_KEY:-}" ]]; then
             UPDATER_ARGS+=(--config src-tauri/tauri.updater.conf.json)
           fi
-          npx --no-install tauri build --ci --bundles deb,appimage "${UPDATER_ARGS[@]}" -- --locked
+          npx --no-install tauri build --ci --bundles deb,appimage ${UPDATER_ARGS[@]+"${UPDATER_ARGS[@]}"} -- --locked
 
       - name: Stage Linux desktop bundles under stable asset names
         run: |
@@ -648,7 +648,7 @@ jobs:
           if [[ -n "${TAURI_SIGNING_PRIVATE_KEY:-}" ]]; then
             UPDATER_ARGS+=(--config src-tauri/tauri.updater.conf.json)
           fi
-          npx --no-install tauri build --ci --config src-tauri/tauri.windows.conf.json "${UPDATER_ARGS[@]}" --bundles nsis -- --locked
+          npx --no-install tauri build --ci --config src-tauri/tauri.windows.conf.json ${UPDATER_ARGS[@]+"${UPDATER_ARGS[@]}"} --bundles nsis -- --locked
 
       - name: Stage Windows installer under stable asset name
         shell: bash
