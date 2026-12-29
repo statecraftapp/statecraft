@@ -10,7 +10,7 @@ governed by [`CODE_OF_CONDUCT.md`](./CODE_OF_CONDUCT.md).
 - Rust (stable), for the `statecraft` CLI, the sync daemon and the desktop app.
   **Not required** for frontend-only or backend-only changes (see
   [Work on the editor without Rust](#work-on-the-editor-without-rust) below).
-- macOS or Linux. The desktop app builds on macOS only. On Windows, develop
+- macOS or Linux. The desktop app builds on both macOS and Linux. On Windows, develop
   inside WSL2 (Ubuntu 24.04 recommended).
 
 ## Run from source
@@ -120,7 +120,7 @@ npx tsc --noEmit -p services/relay/tsconfig.json            # folder relay
 npx tsc --noEmit -p daemon/tray/tsconfig.json               # desktop app UI
 npm test                                                    # Node test runner (tsx --test)
 npm run lint                                                # ESLint
-npm run check-rust                                          # cargo test (core, CLI, and tray on macOS)
+npm run check-rust                                          # cargo test (core, CLI, and tray)
 ```
 
 ## Pull requests

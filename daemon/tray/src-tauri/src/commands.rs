@@ -1466,6 +1466,10 @@ pub struct CliInstallStatus {
     pub installed: bool,
     /// Populated when `target_path` is a symlink pointing elsewhere.
     pub other_target: Option<String>,
+    /// Set to `"homebrew"` when the CLI symlink is managed by Homebrew (Cask
+    /// or Formula) so the UI avoids clobbering or removing it out from under `brew`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub managed_by: Option<String>,
 }
 
 fn resolve_cli_source(app: &AppHandle) -> Option<PathBuf> {
@@ -1557,16 +1561,125 @@ async fn write_windows_user_path(new_path: &str) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(not(windows))]
+fn homebrew_cli_candidates() -> Vec<PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        vec![
+            PathBuf::from("/opt/homebrew/bin/statecraft"),
+            PathBuf::from("/opt/homebrew/opt/statecraft/bin/statecraft"),
+            PathBuf::from("/usr/local/opt/statecraft/bin/statecraft"),
+        ]
+    }
+    #[cfg(target_os = "linux")]
+    {
+        vec![
+            PathBuf::from("/home/linuxbrew/.linuxbrew/bin/statecraft"),
+            PathBuf::from("/home/linuxbrew/.linuxbrew/opt/statecraft/bin/statecraft"),
+        ]
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        Vec::new()
+    }
+}
+
+#[cfg(not(windows))]
+fn is_homebrew_managed_link(link_path: &std::path::Path, raw_target: &std::path::Path) -> bool {
+    let link_str = link_path.to_string_lossy();
+    let target_str = raw_target.to_string_lossy();
+    if link_str.starts_with("/opt/homebrew/")
+        || link_str.starts_with("/home/linuxbrew/.linuxbrew/")
+        || link_str.starts_with("/usr/local/opt/statecraft/")
+    {
+        return true;
+    }
+    if target_str.contains("/Cellar/") || target_str.contains("/Caskroom/") {
+        return true;
+    }
+    // On Intel macOS, Homebrew Cask's `binary` stanza symlinks `/usr/local/bin/statecraft`
+    // directly to `/Applications/Statecraft.app/Contents/Resources/statecraft`.
+    #[cfg(target_os = "macos")]
+    if link_path == std::path::Path::new("/usr/local/bin/statecraft")
+        && std::path::Path::new("/usr/local/Caskroom/statecraft").is_dir()
+    {
+        return true;
+    }
+    false
+}
+
+#[cfg(not(windows))]
+fn inspect_cli_install_status(
+    source: Option<&std::path::Path>,
+    default_target: &std::path::Path,
+    homebrew_candidates: &[PathBuf],
+) -> CliInstallStatus {
+    let mut installed = false;
+    let mut other_target: Option<String> = None;
+    let mut target_path = default_target.to_path_buf();
+    let mut managed_by: Option<String> = None;
+
+    if let Ok(link) = std::fs::read_link(default_target) {
+        let resolved_link = if link.is_relative() {
+            default_target
+                .parent()
+                .map(|p| p.join(&link))
+                .unwrap_or(link.clone())
+        } else {
+            link.clone()
+        };
+        match source {
+            Some(src) if paths_match_canonical(&resolved_link, src) => {
+                installed = true;
+                if is_homebrew_managed_link(default_target, &link) {
+                    managed_by = Some("homebrew".to_string());
+                }
+            }
+            _ => other_target = Some(link.display().to_string()),
+        }
+    }
+
+    if !installed {
+        if let Some(src) = source {
+            for candidate in homebrew_candidates {
+                if let Ok(link) = std::fs::read_link(candidate) {
+                    let resolved_link = if link.is_relative() {
+                        candidate
+                            .parent()
+                            .map(|p| p.join(&link))
+                            .unwrap_or(link.clone())
+                    } else {
+                        link.clone()
+                    };
+                    if paths_match_canonical(&resolved_link, src) {
+                        installed = true;
+                        other_target = None;
+                        target_path = candidate.clone();
+                        managed_by = Some("homebrew".to_string());
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    CliInstallStatus {
+        target_path: target_path.display().to_string(),
+        source_path: source.map(|p| p.display().to_string()),
+        installed,
+        other_target,
+        managed_by,
+    }
+}
+
 #[tauri::command]
 pub async fn cli_install_status(app: AppHandle) -> Result<CliInstallStatus, String> {
     let source = resolve_cli_source(&app);
     let target = statecraft_sync_core::build_info::cli_install_path();
-    let mut installed = false;
-    #[allow(unused_mut)]
-    let mut other_target: Option<String> = None;
 
     #[cfg(windows)]
     {
+        let mut installed = false;
         if let Some(src) = source.as_ref() {
             if let Some(dir) = src.parent() {
                 let want = normalize_win_path_entry(&dir.display().to_string());
@@ -1584,29 +1697,18 @@ pub async fn cli_install_status(app: AppHandle) -> Result<CliInstallStatus, Stri
                 .unwrap_or_else(|| target.display().to_string()),
             source_path: source.map(|p| p.display().to_string()),
             installed,
-            other_target,
+            other_target: None,
+            managed_by: None,
         });
     }
 
     #[cfg(not(windows))]
     {
-        if let Ok(link) = std::fs::read_link(&target) {
-            let resolved_link = if link.is_relative() {
-                target.parent().map(|p| p.join(&link)).unwrap_or(link.clone())
-            } else {
-                link.clone()
-            };
-            match source.as_ref() {
-                Some(src) if paths_match_canonical(&resolved_link, src) => installed = true,
-                _ => other_target = Some(link.display().to_string()),
-            }
-        }
-        Ok(CliInstallStatus {
-            target_path: target.display().to_string(),
-            source_path: source.map(|p| p.display().to_string()),
-            installed,
-            other_target,
-        })
+        Ok(inspect_cli_install_status(
+            source.as_deref(),
+            &target,
+            &homebrew_cli_candidates(),
+        ))
     }
 }
 
@@ -1624,6 +1726,10 @@ pub async fn install_cli(app: AppHandle) -> Result<CliInstallStatus, String> {
              .deb package or the standalone Linux CLI archive instead."
                 .to_string(),
         );
+    }
+    let current = cli_install_status(app.clone()).await?;
+    if current.installed && current.managed_by.as_deref() == Some("homebrew") {
+        return Ok(current);
     }
     let source = resolve_cli_source(&app).ok_or_else(|| {
         "Bundled CLI not found — run `cargo tauri build` to produce a bundle that includes it."
@@ -2854,6 +2960,14 @@ pub async fn uninstall_cli(app: AppHandle) -> Result<CliInstallStatus, String> {
 
     #[cfg(not(windows))]
     {
+        let current = cli_install_status(app.clone()).await?;
+        if current.managed_by.as_deref() == Some("homebrew") {
+            return Err(
+                "The Statecraft CLI is managed by Homebrew. Run `brew uninstall --cask statecraft` \
+                 (or `brew uninstall statecraft`) to remove it."
+                    .to_string(),
+            );
+        }
         let target = statecraft_sync_core::build_info::cli_install_path();
         // Only remove our own symlink, never a regular file or another link.
         let Ok(link) = std::fs::read_link(&target) else {
@@ -2905,5 +3019,60 @@ pub async fn uninstall_cli(app: AppHandle) -> Result<CliInstallStatus, String> {
         }
 
         cli_install_status(app).await
+    }
+}
+
+#[cfg(all(test, unix))]
+mod cli_install_tests {
+    use super::*;
+
+    fn unique_test_dir(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "statecraft-cli-test-{label}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create test dir");
+        dir
+    }
+
+    #[test]
+    fn detects_homebrew_candidate_symlink_when_default_missing() {
+        let root = unique_test_dir("brew-candidate");
+        let src = root.join("Statecraft.app/Contents/Resources/statecraft");
+        std::fs::create_dir_all(src.parent().unwrap()).unwrap();
+        std::fs::write(&src, "#!/bin/sh\n").unwrap();
+
+        let default_target = root.join("usr/local/bin/statecraft");
+        let brew_link = root.join("opt/homebrew/bin/statecraft");
+        std::fs::create_dir_all(brew_link.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&src, &brew_link).unwrap();
+
+        let status = inspect_cli_install_status(
+            Some(&src),
+            &default_target,
+            std::slice::from_ref(&brew_link),
+        );
+        assert!(status.installed);
+        assert_eq!(status.managed_by.as_deref(), Some("homebrew"));
+        assert_eq!(status.target_path, brew_link.display().to_string());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn detects_homebrew_cellar_link_at_default_target() {
+        let root = unique_test_dir("brew-cellar");
+        let src = root.join("Cellar/statecraft/3.5.0/libexec/statecraft");
+        std::fs::create_dir_all(src.parent().unwrap()).unwrap();
+        std::fs::write(&src, "#!/bin/sh\n").unwrap();
+
+        let default_target = root.join("usr/local/bin/statecraft");
+        std::fs::create_dir_all(default_target.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&src, &default_target).unwrap();
+
+        let status = inspect_cli_install_status(Some(&src), &default_target, &[]);
+        assert!(status.installed);
+        assert_eq!(status.managed_by.as_deref(), Some("homebrew"));
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -6,6 +6,7 @@ mod nav_guard;
 mod state;
 mod sync_process;
 mod tray;
+mod updater;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -128,7 +129,7 @@ fn main() {
         statecraft_sync_core::build_info::STATE_DIR_NAME,
     );
 
-    tauri::Builder::default()
+    let builder = tauri::Builder::default()
         // Must be registered first: on Linux/Windows, clicking a deep link or
         // re-launching from the app menu starts a second process; this plugin
         // forwards deep links to `on_open_url` and wakes the existing instance.
@@ -148,7 +149,11 @@ fn main() {
         .plugin(tauri_plugin_deep_link::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
-        .plugin(tauri_plugin_shell::init())
+        .plugin(tauri_plugin_shell::init());
+    #[cfg(not(feature = "dev"))]
+    let builder = builder.plugin(tauri_plugin_updater::Builder::new().build());
+
+    builder
         // Keep the main window pinned to the editor (+ canvas) origin; route
         // any other top-level/frame navigation to the system browser.
         .plugin(nav_guard::init())
@@ -330,6 +335,23 @@ fn main() {
                             }
                         });
                     }
+                    "check_updates" => {
+                        let st = app.state::<Arc<state::AppState>>().inner().clone();
+                        let handle = app.clone();
+                        tauri::async_runtime::spawn(async move {
+                            updater::check_for_updates(handle, st).await;
+                        });
+                    }
+                    "install_update" => {
+                        let st = app.state::<Arc<state::AppState>>().inner().clone();
+                        let handle = app.clone();
+                        tauri::async_runtime::spawn(async move {
+                            updater::install_update(handle, st).await;
+                        });
+                    }
+                    "open_releases" => {
+                        updater::open_releases_page(app);
+                    }
                     other => {
                         tracing::debug!("unhandled tray menu id: {other}");
                     }
@@ -427,9 +449,11 @@ fn main() {
                 // `node_modules/` handles. `shutdown_started` guards against recursion
                 // because `AppHandle::exit(0)` re-emits `RunEvent::ExitRequested`.
                 if let RunEvent::ExitRequested { api, .. } = &event {
-                    if !shutdown_started.swap(true, Ordering::SeqCst) {
+                    let st = app.state::<Arc<state::AppState>>().inner().clone();
+                    if !st.is_update_installing()
+                        && !shutdown_started.swap(true, Ordering::SeqCst)
+                    {
                         api.prevent_exit();
-                        let st = app.state::<Arc<state::AppState>>().inner().clone();
                         let handle = app.clone();
                         tauri::async_runtime::spawn(async move {
                             // Stopping the stack stops its sync child, which
@@ -439,8 +463,8 @@ fn main() {
                             handle.exit(0);
                         });
                     }
-                    // Second pass: flag was already true. Don't call
-                    // prevent_exit; let the runtime tear the app down.
+                    // Second pass (or updater already stopped children): let the
+                    // runtime tear the app down cleanly.
                 }
                 let _ = (app, event);
             }

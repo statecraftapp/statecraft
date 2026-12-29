@@ -221,12 +221,10 @@ export function CodingAgentImportPanel({
         </Stack>
       </Card>
 
-      {isMacPlatform() ? (
-        <Text as="p" size="sm" tone="secondary">
-          Using Statecraft Desktop on this Mac?{' '}
-          <TextLink href={desktopLink}>Import with Statecraft Desktop</TextLink>
-        </Text>
-      ) : null}
+      <Text as="p" size="sm" tone="secondary">
+        Using Statecraft Desktop on {isMacPlatform() ? 'this Mac' : 'this computer'}?{' '}
+        <TextLink href={desktopLink}>Import with Statecraft Desktop</TextLink>
+      </Text>
     </Stack>
   );
 }

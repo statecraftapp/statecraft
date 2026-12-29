@@ -1,0 +1,98 @@
+name: homebrew
+
+# Automatically updates Casks/statecraft.rb and Formula/statecraft.rb in
+# statecraftapp/homebrew-tap whenever a stable GitHub Release is published.
+# Can also be triggered manually via workflow_dispatch for clean retries.
+#
+# Required secrets in the `homebrew-tap` GitHub Environment:
+#   - HOMEBREW_TAP_TOKEN  (fine-grained PAT scoped solely to statecraftapp/homebrew-tap, contents: write)
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Stable release tag to sync (e.g. v3.5.0)'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: 'true'
+
+concurrency:
+  group: homebrew-tap
+  cancel-in-progress: false
+
+jobs:
+  update-tap:
+    name: Update statecraftapp/homebrew-tap
+    runs-on: ubuntu-latest
+    if: github.event_name == 'workflow_dispatch' || !github.event.release.prerelease
+    environment: homebrew-tap
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Resolve and validate release tag
+        env:
+          EVENT_TAG: ${{ github.event.release.tag_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          TAG="${INPUT_TAG:-$EVENT_TAG}"
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Refusing to update Homebrew tap for non-stable tag: $TAG"
+            exit 1
+          fi
+          echo "RELEASE_TAG=$TAG" >> "$GITHUB_ENV"
+          echo "RELEASE_VERSION=${TAG#v}" >> "$GITHUB_ENV"
+
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+
+      - name: Download SHA256SUMS.txt from published GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ env.RELEASE_TAG }}
+        run: |
+          set -euo pipefail
+          gh release download "$TAG" -p SHA256SUMS.txt -O SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Check out statecraftapp/homebrew-tap
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: statecraftapp/homebrew-tap
+          token: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          path: homebrew-tap
+
+      - name: Render updated Cask and Formula
+        env:
+          VERSION: ${{ env.RELEASE_VERSION }}
+        run: |
+          set -euo pipefail
+          node scripts/release/render-homebrew.mjs \
+            --version "$VERSION" \
+            --checksums SHA256SUMS.txt \
+            --tap-dir homebrew-tap
+
+      - name: Commit and push tap update
+        working-directory: homebrew-tap
+        env:
+          VERSION: ${{ env.RELEASE_VERSION }}
+        run: |
+          set -euo pipefail
+          git config user.name "statecraft-release[bot]"
+          git config user.email "statecraft-release[bot]@users.noreply.github.com"
+          git add Casks/statecraft.rb Formula/statecraft.rb
+          if git diff --cached --quiet; then
+            echo "Homebrew tap is already up to date for v$VERSION."
+            exit 0
+          fi
+          git commit -m "chore: update statecraft to v$VERSION"
+          git push origin main

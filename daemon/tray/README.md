@@ -1,9 +1,6 @@
 # Statecraft desktop app
 
-The macOS desktop app. It is a Tauri 2 app with a Dock icon, a main window and
-a menu-bar menu. The main window shows a small local page first
-(`src/App.tsx`, `src/SplashOffline.tsx`), then loads the editor from the local
-stack or from a team server.
+The cross-platform desktop app (macOS Apple silicon & Intel, and Linux `.deb` / `.AppImage`). It is a Tauri 2 app with a main window and a system-tray / menu-bar menu. The main window shows a small local page first (`src/App.tsx`, `src/SplashOffline.tsx`), then loads the editor from the local stack or from a team server.
 
 The app does not run folder sync in-process. In Local mode, sync runs in the
 local stack's `statecraft sync --local` process; in team-server mode, the app
@@ -46,8 +43,8 @@ npm install
 TAURI_CONFIG='{"bundle":{"resources":[]}}' npx tauri dev
 ```
 
-On first launch the app opens its main window and adds a menu-bar icon.
-Closing the window hides it. Sync keeps running until you quit.
+On first launch the app opens its main window and adds a menu-bar / system-tray icon.
+Closing the window hides it (when a system tray host is available). Sync keeps running until you quit.
 
 `npx tauri dev` (or `cargo tauri dev`) hot-reloads both the Rust backend
 (restart on file save) and the React frontend (HMR via Vite).
@@ -59,9 +56,12 @@ Two build variants, cleanly isolated from each other:
 ```
 cd daemon/tray
 
-# Release — bundles as Statecraft.app (app.statecraft.sync) with the
+# Release (macOS) — bundles as Statecraft.app (app.statecraft.sync) with the
 # one-machine stack inside it. State under ~/.statecraft/.
 npm run build:local
+
+# Release (Linux) — builds .deb and .AppImage bundles.
+npm run build:local:linux
 
 # Development — bundles as Statecraft Dev.app (app.statecraft.sync.dev).
 # Uses the `npm run dev` editor and canvas ports; state under
@@ -76,37 +76,39 @@ and runs `cargo tauri build` with `src-tauri/tauri.dev.conf.json` for its
 product name and bundle identifier.
 
 Produces (release):
-- `daemon/target/release/bundle/macos/Statecraft.app`
-  - `Contents/MacOS/statecraft-tray` — the tray binary
-  - `Contents/Resources/statecraft` — the bundled CLI
-  - `Contents/Resources/local/` — the bundled local stack (`dist-local/`)
-  - `Contents/Resources/node/` — the bundled Node.js runtime (`node-runtime/`)
-- `daemon/target/release/bundle/dmg/Statecraft_<version>_aarch64.dmg`
+- **macOS (`aarch64` or `x64`):**
+  - `daemon/target/<target>/release/bundle/macos/Statecraft.app`
+    - `Contents/MacOS/statecraft-tray` — the tray binary
+    - `Contents/Resources/statecraft` — the bundled CLI
+    - `Contents/Resources/local/` — the bundled local stack (`dist-local/`)
+    - `Contents/Resources/node/` — the bundled Node.js runtime (`node-runtime/`)
+  - `daemon/target/<target>/release/bundle/dmg/Statecraft_<version>_<arch>.dmg`
+- **Linux (`x86_64`):**
+  - `daemon/target/release/bundle/deb/Statecraft_<version>_amd64.deb`
+  - `daemon/target/release/bundle/appimage/Statecraft_<version>_amd64.AppImage`
 
-Produces (dev):
+Produces (dev, macOS):
 - `daemon/target/release/bundle/macos/Statecraft Dev.app`
-- `daemon/target/release/bundle/dmg/Statecraft Dev_<version>_aarch64.dmg`
+- `daemon/target/release/bundle/dmg/Statecraft Dev_<version>_<arch>.dmg`
 
 For hot-reload development, `npm run tauri:dev:dev` is the
 `cargo tauri dev` equivalent.
 
-Local builds are not signed or notarised, so macOS blocks them on another
-person's Mac. `.github/workflows/release.yml` signs and notarises the app for
-each release.
+Local macOS builds are not signed or notarised, so Gatekeeper blocks them on
+another person's Mac. `.github/workflows/release.yml` signs and notarises both
+Apple silicon and Intel macOS builds for each release.
 
 ### CLI inside the bundle
 
-After installing the `.app`, the CLI is reachable at:
-
-```
-/Applications/Statecraft.app/Contents/Resources/statecraft
-```
-
-To run it as `statecraft`, link it into a folder on your `PATH`:
-
-```sh
-ln -s /Applications/Statecraft.app/Contents/Resources/statecraft /usr/local/bin/statecraft
-```
+- **macOS:** After installing `Statecraft.app`, the bundled CLI lives at
+  `/Applications/Statecraft.app/Contents/Resources/statecraft` and can be linked
+  into `/usr/local/bin/statecraft` from **Account → Desktop** (or manually via
+  `ln -s /Applications/Statecraft.app/Contents/Resources/statecraft /usr/local/bin/statecraft`).
+- **Linux (`.deb`):** Installing the `.deb` places the bundled CLI under the
+  package resource directory; **Account → Desktop** links it into
+  `$XDG_BIN_HOME/statecraft` (or `~/.local/bin/statecraft`) without root.
+  *(AppImage runs from an ephemeral FUSE mount, so use the `.deb` or standalone
+  CLI archive for a persistent `statecraft` command on `PATH`.)*
 
 ## Auth + settings storage
 

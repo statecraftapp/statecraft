@@ -41,7 +41,6 @@ import { useErrorState } from '../hooks/useErrorState';
 import { desktopAppLink } from '../lib/desktop';
 import { canManageLocalMachine, localMachineShelfTitle } from '../lib/localMachine';
 import { runtimeConfig } from '../lib/runtimeConfig';
-import { isMacPlatform } from '../lib/platformKeys';
 import {
   bindDesignSystemFolder,
   canImportFolder,
@@ -232,14 +231,11 @@ function RunDetail({
             icon="laptop"
             title="Publish this import from the computer that has the folder"
             action={
-              // The desktop app is macOS only, so other browsers get no link.
-              isMacPlatform() ? (
-                <Button asChild size="sm">
-                  <a href={desktopAppLink(`/w/${workspaceId}/design-system-import/${run._id}`)}>
-                    Open in the desktop app
-                  </a>
-                </Button>
-              ) : undefined
+              <Button asChild size="sm">
+                <a href={desktopAppLink(`/w/${workspaceId}/design-system-import/${run._id}`)}>
+                  Open in the desktop app
+                </a>
+              </Button>
             }
           >
             {`This import reads ${run.repoSource.label ? `the folder “${run.repoSource.label}”` : 'a folder'} on the computer that has it. A browser cannot read that folder. To publish or refine the import, use the Statecraft desktop app on that computer, or run the CLI there.`}
