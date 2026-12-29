@@ -684,16 +684,24 @@ pub(crate) fn shared_toolchain_root() -> Result<PathBuf, ImportError> {
 /// npm binary used to install Statecraft's own build tools (Vite, plugins,
 /// `build.extraPackages`): bundled desktop npm if present, else `npm` on PATH.
 pub(crate) fn statecraft_npm() -> PathBuf {
+    #[cfg(windows)]
+    let name = "npm.cmd";
+    #[cfg(not(windows))]
+    let name = "npm";
     match crate::local_stack::bundled_node_bin_dir() {
-        Some(bin) if bin.join("npm").is_file() => bin.join("npm"),
-        _ => PathBuf::from("npm"),
+        Some(bin) if bin.join(name).is_file() => bin.join(name),
+        _ => PathBuf::from(name),
     }
 }
 
 /// Bundled desktop Corepack binary, if present.
 pub(super) fn statecraft_corepack() -> Option<PathBuf> {
+    #[cfg(windows)]
+    let name = "corepack.cmd";
+    #[cfg(not(windows))]
+    let name = "corepack";
     crate::local_stack::bundled_node_bin_dir()
-        .map(|bin| bin.join("corepack"))
+        .map(|bin| bin.join(name))
         .filter(|p| p.is_file())
 }
 
@@ -1033,11 +1041,11 @@ pub(super) async fn run_scratch_pnpm_install(
         c.arg("pnpm");
         c
     } else if corepack_available() {
-        let mut c = Command::new("corepack");
+        let mut c = Command::new(if cfg!(windows) { "corepack.cmd" } else { "corepack" });
         c.arg("pnpm");
         c
     } else {
-        Command::new("pnpm")
+        Command::new(if cfg!(windows) { "pnpm.cmd" } else { "pnpm" })
     };
     cmd.args(["install", "--prefer-offline", "--ignore-scripts"])
         .current_dir(scratch)

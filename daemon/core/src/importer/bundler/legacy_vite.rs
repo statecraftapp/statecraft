@@ -108,7 +108,9 @@ where
     I: IntoIterator<Item = (&'a str, &'a str)>,
 {
     for (pkg, range) in pins {
-        let output = std::process::Command::new(statecraft_npm())
+        let mut cmd = std::process::Command::new(statecraft_npm());
+        crate::process_registry::configure_no_window_std(&mut cmd);
+        let output = cmd
             .args(["view", &format!("{pkg}@{range}"), "version"])
             .output()
             .map_err(|e| {
