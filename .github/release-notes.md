@@ -1,7 +1,11 @@
-## Highlights in v3.5.0
+## Highlights in v3.6.0
 
-### Linux Desktop App (`.deb` and `.AppImage`)
-- Added native Linux x86_64 desktop app releases (`Statecraft-linux-x86_64.deb` and `Statecraft-linux-x86_64.AppImage`) built on Ubuntu 22.04 (glibc 2.35+) with bundled local stack, Node runtime, and `statecraft` CLI.
-- Added Linux single-instance & `statecraft://` deep-link forwarding, in-place `exec` restart with PATH re-enrichment, high-contrast tray icon, and graceful quit-on-close when no StatusNotifierWatcher tray host is running.
-- Added non-recursive `inotify` watching for live design-system repositories on Linux (skipping `node_modules/`, `.git/`, `target/`, and other build caches, dynamically watching newly created subdirectories, and surfacing actionable `fs.inotify.max_user_watches` diagnostics).
-- Added rootless user-owned CLI symlink install/uninstall in `$XDG_BIN_HOME` / `~/.local/bin`, AppImage ephemeral FUSE mount guards for CLI and MCP setup, actionable `*.localhost` DNS diagnostics, and platform-neutral copy across the desktop shell and editor.
+### Windows Desktop App & CLI (`x86_64`)
+- Added native Windows `x86_64` desktop app installer (`Statecraft-windows-x86_64-setup.exe`, unsigned per-user NSIS) and standalone CLI archive (`statecraft-windows-x86_64.zip`) with bundled local stack, Node.js runtime, and `statecraft.exe`.
+- Added cross-platform file locking with Windows `.holder` companion files, handle-anchored `cap-std` filesystem confinement, unprivileged NTFS directory junctions, Windows Job Object / `taskkill` process-tree cleanup, `ShellExecuteW` deep links and editor launching, and Windows User `PATH` & MCP (`%APPDATA%\Claude\claude_desktop_config.json`) setup.
+- Resolved `.cmd` shims (`npm.cmd`, `corepack.cmd`, `pnpm.cmd`) across the live design-system builder and stripped `\\?\` verbatim paths across CLI, sync, and UI surfaces.
+
+### Intel Mac DMG, Homebrew Tap & In-App Updater
+- Added signed and notarised Intel Mac (`x64`) desktop DMG (`Statecraft-macos-x64.dmg`) alongside Apple Silicon.
+- Added manual-only in-app update checking (`Check for updates…` in the system tray) backed by atomic `latest.json` publishing.
+- Added automated Homebrew tap publishing (`statecraftapp/homebrew-tap`) for macOS and Linux formulas/casks.
