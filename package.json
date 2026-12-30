@@ -50,7 +50,7 @@
     "check-test-registry": "npx tsx scripts/check-test-registry.ts"
   },
   "dependencies": {
-    "@babel/parser": "^7.29.17",
+    "@babel/parser": "^8.1.9",
     "@codemirror/autocomplete": "^6.20.4",
     "@codemirror/commands": "^6.11.2",
     "@codemirror/lang-javascript": "^6.2.5",
