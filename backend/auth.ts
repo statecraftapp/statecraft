@@ -279,6 +279,12 @@ export const { auth, signIn, signOut, store, isAuthenticated } = backendAuth({
         return userId;
       }
 
+      if (localSingleUserEnabled() && provider.id !== 'local-user') {
+        throwAppError('PRECONDITION', {
+          hint: 'sign-up-not-allowed',
+          message: 'This Statecraft instance is running in local single-user mode.',
+        });
+      }
       const signUpToken = typeof profile.signUpToken === 'string' ? profile.signUpToken : undefined;
       if (provider.id !== 'local-user' && !(await signUpPermitted(ctx, email, signUpToken, isEmailVerified || emailConfigured()))) {
         throwAppError('PRECONDITION', {

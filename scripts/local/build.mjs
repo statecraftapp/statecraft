@@ -125,8 +125,18 @@ async function buildWorker({ os: workerOs = targetOs, cpu: workerCpu = targetCpu
     const from = path.join(repo, rel);
     const to = path.join(root, rel);
     fs.mkdirSync(path.dirname(to), { recursive: true });
-    if (fs.statSync(from).isDirectory()) copyDir(from, to);
-    else fs.copyFileSync(from, to);
+    if (fs.statSync(from).isDirectory()) {
+      fs.cpSync(from, to, {
+        recursive: true,
+        dereference: false,
+        filter: (src) => {
+          const base = path.basename(src);
+          return base !== '__tests__' && !base.includes('.test.') && base !== '__loc_check.ts';
+        },
+      });
+    } else {
+      fs.copyFileSync(from, to);
+    }
   }
   // Pre-bundle child-process entrypoints so `buildTasks/index.ts` and
   // `buildHost/runnerServer.ts` can spawn plain `node` without `tsx` (avoiding

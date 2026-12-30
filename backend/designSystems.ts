@@ -24,6 +24,7 @@ import { gitRepoSourceFields } from './repoSourceFields';
 import { deleteShotsFor } from './designSystemShots';
 import {
   deleteDesignSystemBody,
+  deleteDesignSystemBundleBlobs,
   readDesignSystemBodies,
   readDesignSystemBody,
   writeDesignSystemBody,
@@ -1255,11 +1256,11 @@ export const remove = mutation({
     // includes-trash: Trash still uses these.
     const projects = await ctx.db
       .query('projects')
-      .withIndex('by_workspace', (q) => q.eq('workspaceId', row.workspaceId))
+      .withIndex('by_design_system', (q) => q.eq('designSystemId', designSystemId))
       .collect();
     // Exclude component-import projects; they are pending edits and cascade-delete below.
     const referencing = projects.filter(
-      (p) => p.designSystemId === designSystemId && p.source !== 'component-import',
+      (p) => p.source !== 'component-import',
     );
     if (referencing.length > 0) {
       const names = referencing
@@ -1275,7 +1276,7 @@ export const remove = mutation({
     }
 
     const componentProjects = projects.filter(
-      (p) => p.designSystemId === designSystemId && p.source === 'component-import',
+      (p) => p.source === 'component-import',
     );
     for (const p of componentProjects) {
       await deleteProjectCascade(ctx, p._id);
@@ -1288,7 +1289,7 @@ export const remove = mutation({
     await deleteMemberBuildFailures(ctx, designSystemId);
     await ctx.db.delete(designSystemId);
 
-    await deleteStorageBlobs(ctx, [row.bundleStorageId, row.bundleCssStorageId]);
+    await deleteDesignSystemBundleBlobs(ctx, row);
   },
 });
 

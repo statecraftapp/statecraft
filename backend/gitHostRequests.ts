@@ -12,7 +12,7 @@ import { peekWorkerToken, requireWorkerToken } from './serviceTokens';
 import { throwAppError } from './lib/appErrors';
 import { decryptConnectionToken } from './lib/gitConnectionSecrets';
 import type { GitHostJob, GitHostJobResult } from './lib/gitHostProbes';
-import { GIT_HOST_WAIT_MS, leaseExpired } from './lib/gitHostLease';
+import { GIT_HOST_JOB_DEADLINE_MS, leaseExpired } from './lib/gitHostLease';
 import { gitHostOptions } from './lib/ssrfGuard';
 import { executeGitHostJob } from '../server/runtime/guardedGitFetch';
 
@@ -25,8 +25,6 @@ const KIND = v.union(
 );
 const SCHEME = v.union(v.literal('x-access-token'), v.literal('oauth2'), v.literal('basic'), v.literal('bearer'));
 
-/** How long an action waits for the worker. See `backend/lib/gitHostLease.ts`. */
-const WAIT_MS = GIT_HOST_WAIT_MS;
 /** Rows older than this are left over from an action that died. */
 const STALE_MS = 10 * 60_000;
 
@@ -176,7 +174,7 @@ export async function runOnWorker(_ctx: ActionCtx, job: GitHostJob): Promise<Git
   return executeGitHostJob(
     job,
     { ssrf: gitHostOptions(process.env) },
-    WAIT_MS,
+    GIT_HOST_JOB_DEADLINE_MS,
   );
 }
 

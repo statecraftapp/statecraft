@@ -7,7 +7,11 @@ import { localSingleUserEnabled } from './localUser';
 import { resolveImageUrl } from './users';
 import { sendUpgradeNotice } from './upgradeNotice';
 import { deleteProjectCascade } from './projects';
-import { deleteDesignSystemBody } from './lib/designSystemBodies';
+import {
+  deleteDesignSystemBody,
+  deleteDesignSystemBundleBlobs,
+} from './lib/designSystemBodies';
+import { deleteShotsFor } from './designSystemShots';
 import { deleteMemberBuildFailures } from './lib/memberBuildFailures';
 import type { Doc, Id } from './_generated/dataModel';
 import type { MutationCtx, QueryCtx } from './_generated/server';
@@ -689,7 +693,9 @@ export async function cascadeDeleteWorkspace(
     .withIndex('by_workspace', (q) => q.eq('workspaceId', workspaceId))
     .collect();
   for (const ds of designSystems) {
+    await deleteShotsFor(ctx, ds._id);
     await deleteDesignSystemBody(ctx, ds._id);
+    await deleteDesignSystemBundleBlobs(ctx, ds);
     await deleteMemberBuildFailures(ctx, ds._id);
     for (const p of await ctx.db
       .query('personalDevServers')
@@ -698,6 +704,20 @@ export async function cascadeDeleteWorkspace(
       await ctx.db.delete(p._id);
     }
     await ctx.db.delete(ds._id);
+  }
+
+  for (const token of await ctx.db
+    .query('workspaceApiTokens')
+    .withIndex('by_workspace', (q) => q.eq('workspaceId', workspaceId))
+    .collect()) {
+    await ctx.db.delete(token._id);
+  }
+
+  for (const att of await ctx.db
+    .query('workspaceAttendance')
+    .withIndex('by_workspace', (q) => q.eq('workspaceId', workspaceId))
+    .collect()) {
+    await ctx.db.delete(att._id);
   }
 
   const invites = await ctx.db

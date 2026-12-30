@@ -768,6 +768,7 @@ export class StatecraftSqliteEngine {
 
     // Open dedicated read-only WAL handle AFTER WAL mode and DDL exist.
     this.readerDb = new DatabaseSync(this.dbPath, { readOnly: true });
+    this.readerDb.exec(`PRAGMA busy_timeout = 5000;`);
     this.readerDb.exec(`PRAGMA cache_size = -32000;`);
 
     this.seedMonotonicClock();
@@ -809,7 +810,7 @@ export class StatecraftSqliteEngine {
 
   private acquireProcessLock(lockPath: string): void {
     const payload = JSON.stringify({ pid: process.pid, startedAt: Date.now() });
-    for (let attempt = 0; attempt < 2; attempt++) {
+    for (let attempt = 0; attempt < 3; attempt++) {
       try {
         fs.writeFileSync(lockPath, payload, { flag: 'wx' });
         return;
@@ -851,6 +852,9 @@ export class StatecraftSqliteEngine {
         }
       }
     }
+    throw new Error(
+      `Failed to acquire SQLite process lock "${lockPath}" after 3 attempts.`,
+    );
   }
 
   private initBlobSidecarSchema(): void {
@@ -1443,15 +1447,13 @@ export class StatecraftSqliteEngine {
         blobMap.set(Number(r.slot), r.data);
       }
     }
-    const parsed = decodeValueFromSql(
-      JSON.parse(raw.docJson),
-      blobMap,
-    ) as Record<string, unknown>;
-    return {
-      ...parsed,
-      _id: raw._id,
-      _creationTime: raw._creationTime,
-    };
+    const rawParsed = JSON.parse(raw.docJson) as Record<string, unknown>;
+    const parsed = raw.docJson.includes('"$')
+      ? (decodeValueFromSql(rawParsed, blobMap) as Record<string, unknown>)
+      : rawParsed;
+    parsed._id = raw._id;
+    parsed._creationTime = raw._creationTime;
+    return parsed;
   }
 
   private hydrateSystemRow(
@@ -1576,7 +1578,7 @@ export class StatecraftSqliteEngine {
   ): any {
     const targetDb = info.isEphemeral ? this.ephemeralDb : db;
     const waitForCommittedEphemeral = async () => {
-      if (info.isEphemeral && db === this.readerDb && this.ephemeralDirtyPromise) {
+      while (info.isEphemeral && db === this.readerDb && this.ephemeralDirtyPromise) {
         await this.ephemeralDirtyPromise;
       }
     };
@@ -2078,7 +2080,9 @@ export class StatecraftSqliteEngine {
           const tag = extractIdTableTag(rawId);
           const tName = tag ? this.tableNameByTag.get(tag) : undefined;
           if (tName && this.ephemeralTableNames.has(tName)) {
-            await this.ephemeralDirtyPromise;
+            while (this.ephemeralDirtyPromise) {
+              await this.ephemeralDirtyPromise;
+            }
           }
         }
         return this.getByIdSync(db, explicitTable, rawId, systemOnly, readSet) as any;

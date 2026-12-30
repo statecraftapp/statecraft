@@ -87,6 +87,9 @@ type FlushResult =
   | { status: 'missing' }
   | { status: 'stale' };
 
+const MAX_FLUSH_RETRIES = 8;
+const MAX_FLUSH_BACKOFF_MS = 30_000;
+
 interface ActiveProjectRoom {
   readonly projectId: string;
   /** Unique per room instance; tags this room's own flushed rows. */
@@ -103,6 +106,7 @@ interface ActiveProjectRoom {
   pendingUpdates: Uint8Array[];
   flushTimer: ReturnType<typeof setTimeout> | null;
   flushPromise: Promise<void> | null;
+  flushFailures: number;
   idleEvictTimer: ReturnType<typeof setTimeout> | null;
   selfWritingCount: number;
   /** Commits that touched the project row during this room's current save. */
@@ -188,7 +192,12 @@ export class YDocRoomManager {
     const pathname = (req.url ?? '/').split('?')[0] ?? '/';
     const prefix = '/api/yjs/';
     if (!pathname.startsWith(prefix)) return false;
-    const projectId = decodeURIComponent(pathname.slice(prefix.length)).trim();
+    let projectId: string;
+    try {
+      projectId = decodeURIComponent(pathname.slice(prefix.length)).trim();
+    } catch {
+      return false;
+    }
     if (!projectId || projectId.includes('/')) return false;
 
     this.wss.handleUpgrade(req, socket, head, (ws) => {
@@ -257,6 +266,7 @@ export class YDocRoomManager {
       pendingUpdates: [],
       flushTimer: null,
       flushPromise: null,
+      flushFailures: 0,
       idleEvictTimer: null,
       selfWritingCount: 0,
       projectCommitsWhileSaving: 0,
@@ -343,12 +353,12 @@ export class YDocRoomManager {
     }
   }
 
-  private scheduleFlush(room: ActiveProjectRoom): void {
+  private scheduleFlush(room: ActiveProjectRoom, delayMs = this.flushDebounceMs): void {
     if (this.closed || room.closed || room.flushTimer) return;
     room.flushTimer = setTimeout(() => {
       room.flushTimer = null;
       void this.flushRoom(room);
-    }, this.flushDebounceMs);
+    }, delayMs);
     room.flushTimer.unref?.();
   }
 
@@ -388,9 +398,20 @@ export class YDocRoomManager {
           { allowInternal: true },
         );
       } catch (err) {
-        // Re-queue at the front so no in-memory edit is lost on a transient error.
+        // Re-queue at the front so no in-memory edit is lost on a transient error,
+        // and schedule a retry with capped exponential backoff so persistent
+        // failures cannot spin forever or pin idle rooms in memory.
         room.pendingUpdates.unshift(merged);
+        room.flushFailures++;
         this.onError?.('ydocRoomFlush', err);
+        if (room.flushFailures <= MAX_FLUSH_RETRIES) {
+          const baseMs = Math.max(1000, this.flushDebounceMs);
+          const delayMs = Math.min(
+            MAX_FLUSH_BACKOFF_MS,
+            baseMs * 2 ** (room.flushFailures - 1),
+          );
+          this.scheduleFlush(room, delayMs);
+        }
         return;
       } finally {
         room.selfWritingCount = Math.max(0, room.selfWritingCount - 1);
@@ -399,6 +420,7 @@ export class YDocRoomManager {
       }
 
       if (result.status === 'ok') {
+        room.flushFailures = 0;
         room.appliedDbIds.add(result.updateId);
         if (room.generation === null) room.generation = result.updateId;
         return;
@@ -752,18 +774,26 @@ export class YDocRoomManager {
       room.peers.delete(peer);
       if (room.peers.size === 0 && !room.closed) {
         void this.flushRoom(room);
-        if (!room.idleEvictTimer && !this.closed) {
+        const scheduleIdleEvict = () => {
+          if (room.idleEvictTimer || this.closed || room.closed) return;
           room.idleEvictTimer = setTimeout(() => {
             room.idleEvictTimer = null;
-            if (room.peers.size === 0 && room.pendingUpdates.length === 0 && !room.flushPromise) {
+            if (room.closed || this.closed || room.peers.size > 0) return;
+            const hasRetryablePending =
+              room.pendingUpdates.length > 0 && room.flushFailures <= MAX_FLUSH_RETRIES;
+            if (!hasRetryablePending && !room.flushPromise) {
               room.closed = true;
               room.detachObserver();
               room.doc.destroy();
               if (this.rooms.get(projectId) === room) this.rooms.delete(projectId);
+            } else {
+              // Flush is still in flight or retrying; re-check once idle.
+              scheduleIdleEvict();
             }
           }, this.idleEvictMs);
           room.idleEvictTimer.unref?.();
-        }
+        };
+        scheduleIdleEvict();
       }
     };
 
@@ -909,6 +939,13 @@ export class YDocRoomManager {
     if (typeof peerGeneration === 'string' && peerGeneration !== room.generation) {
       this.sendJson(peer.ws, { type: 'reset', generation: room.generation, reqId });
       this.detachPeer(peer, YJS_WS_CLOSE_RESET, 'reset');
+      return;
+    }
+
+    // Peer may have disconnected while JWT verification, access checks, or room
+    // hydration were in flight. Adding it now would leak it in `room.peers`
+    // forever because `onDisconnect` already fired.
+    if (!this.allPeers.has(peer) || peer.ws.readyState !== WebSocket.OPEN) {
       return;
     }
 

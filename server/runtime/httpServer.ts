@@ -257,9 +257,16 @@ export class StatecraftHttpBackend {
       return true;
     }
     if (pathname.startsWith('/api/storage/')) {
-      const storageId = decodeURIComponent(
-        pathname.slice('/api/storage/'.length),
-      );
+      let storageId: string;
+      try {
+        storageId = decodeURIComponent(
+          pathname.slice('/api/storage/'.length),
+        );
+      } catch {
+        res.writeHead(400, { 'Content-Type': 'text/plain; charset=utf-8' });
+        res.end('Bad Request');
+        return true;
+      }
       this.engine.storage.handleDownloadHttp(
         req,
         res,
@@ -452,7 +459,21 @@ export class StatecraftHttpBackend {
         if (value && value.byteLength > 0) {
           const canContinue = res.write(value);
           if (!canContinue) {
-            await new Promise<void>((resolve) => res.once('drain', resolve));
+            await new Promise<void>((resolve) => {
+              const done = () => {
+                res.off('drain', done);
+                res.off('close', done);
+                res.off('error', done);
+                resolve();
+              };
+              res.once('drain', done);
+              res.once('close', done);
+              res.once('error', done);
+            });
+            if (res.destroyed || res.writableEnded) {
+              await reader.cancel().catch(() => {});
+              return;
+            }
           }
         }
       }
@@ -1078,15 +1099,30 @@ export class StatecraftHttpBackend {
   /** Attach directly to a standalone `http.Server` (for tests or dedicated port mode). */
   attachToServer(server: http.Server, publicOrigin?: string): void {
     server.on('request', (req, res) => {
-      void this.tryHandleHttp(req, res, publicOrigin).then((handled) => {
-        if (!handled && !res.headersSent) {
-          res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
-          res.end('Not found');
-        }
-      });
+      void this.tryHandleHttp(req, res, publicOrigin)
+        .then((handled) => {
+          if (!handled && !res.headersSent) {
+            res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+            res.end('Not found');
+          }
+        })
+        .catch((err) => {
+          this.onError?.('httpRequest', err);
+          if (!res.headersSent) {
+            res.writeHead(500, { 'Content-Type': 'text/plain; charset=utf-8' });
+            res.end('Internal server error');
+          } else if (!res.destroyed) {
+            res.destroy();
+          }
+        });
     });
     server.on('upgrade', (req, socket, head) => {
-      if (!this.tryHandleUpgrade(req, socket, head)) {
+      try {
+        if (!this.tryHandleUpgrade(req, socket, head)) {
+          socket.destroy();
+        }
+      } catch (err) {
+        this.onError?.('wsUpgrade', err);
         socket.destroy();
       }
     });

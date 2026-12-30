@@ -294,24 +294,29 @@ export async function serveWithVite(input: ServeInput, preloaded?: PreloadedVite
           if (size <= MAX_FRAME_BYTES) chunks.push(c);
         });
         req.on('end', async () => {
-          if (size > MAX_FRAME_BYTES) {
-            res.statusCode = 413;
+          try {
+            if (size > MAX_FRAME_BYTES) {
+              res.statusCode = 413;
+              res.end();
+              return;
+            }
+            const file = path.join(liveFolder, `${id}.jsx`);
+            const code = Buffer.concat(chunks).toString('utf8');
+            const previous = existsSync(file) ? readFileSync(file, 'utf8') : null;
+            if (previous !== code) {
+              writeFileSync(file, code);
+              if (previous === null) pruneLiveFrames(liveFolder);
+              await unocss?.extract(file, code);
+              await reloadStylesheets();
+            } else if (url.searchParams.has('force')) {
+              await reloadStylesheets();
+            }
+            res.statusCode = 204;
             res.end();
-            return;
+          } catch {
+            if (!res.headersSent) res.statusCode = 500;
+            res.end();
           }
-          const file = path.join(liveFolder, `${id}.jsx`);
-          const code = Buffer.concat(chunks).toString('utf8');
-          const previous = existsSync(file) ? readFileSync(file, 'utf8') : null;
-          if (previous !== code) {
-            writeFileSync(file, code);
-            if (previous === null) pruneLiveFrames(liveFolder);
-            await unocss?.extract(file, code);
-            await reloadStylesheets();
-          } else if (url.searchParams.has('force')) {
-            await reloadStylesheets();
-          }
-          res.statusCode = 204;
-          res.end();
         });
       });
     },

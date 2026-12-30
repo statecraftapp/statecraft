@@ -156,6 +156,7 @@ export default defineSchema({
     .index('by_workspace_trashed', ['workspaceId', 'trashedAt'])
     .index('by_workspace_slug', ['workspaceId', 'slug'])
     .index('by_share_slug', ['shareSlug'])
+    .index('by_design_system', ['designSystemId'])
     // Enforces one project per component and backs the Edit-vs-Open lookup.
     .index('by_component', ['componentContext.designSystemId', 'componentContext.componentName']),
 
@@ -532,6 +533,7 @@ export default defineSchema({
     .index('by_workspace_slug', ['workspaceId', 'slug'])
     .index('by_workspace_builtin', ['workspaceId', 'builtinKey'])
     .index('by_pr_review_run', ['prReviewRunId'])
+    .index('by_preview_of', ['previewOfDesignSystemId'])
     .index('by_is_ephemeral', ['isEphemeral']),
 
   /**
@@ -657,7 +659,8 @@ export default defineSchema({
   })
     .index('by_workspace', ['workspaceId'])
     .index('by_session', ['sessionId'])
-    .index('by_workspace_session', ['workspaceId', 'sessionId']),
+    .index('by_workspace_session', ['workspaceId', 'sessionId'])
+    .index('by_user', ['userId']),
 
   emailPreferences: defineTable({
     userId: v.id('users'),
@@ -732,7 +735,8 @@ export default defineSchema({
     consumedAt: v.optional(v.number()),
   })
     .index('by_ticket', ['ticketId'])
-    .index('by_expires_at', ['expiresAt']),
+    .index('by_expires_at', ['expiresAt'])
+    .index('by_user', ['userId']),
 
   // Render/parse error status per `(projectId, stateId)`, written by browsers,
   // the daemon, or the worker render harness and merged into `_status.md`.
@@ -805,6 +809,7 @@ export default defineSchema({
   // `designSystemId`); rows without it index under `undefined`.
   runs: defineTable(runsTableValidator)
     .index('by_workspace', ['workspaceId'])
+    .index('by_kind', ['kind'])
     .index('by_workspace_kind', ['workspaceId', 'kind'])
     .index('by_status_kind', ['status', 'kind'])
     .index('by_project', ['projectId', 'kind'])
@@ -1005,6 +1010,7 @@ export default defineSchema({
     createdAt: v.number(),
   })
     .index('by_project', ['projectId', 'createdAt'])
+    .index('by_project_thread', ['projectId', 'threadId', 'createdAt'])
     .index('by_thread', ['threadId', 'createdAt']),
 
   // BYO LLM provider config & optional API key, AES-GCM encrypted (see backend/agentKeys.ts).

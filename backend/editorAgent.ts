@@ -232,14 +232,15 @@ export const listThreads = query({
       .order('desc')
       .collect();
 
-    // Per-project message volume is small; collect + count null-threadId rows.
-    const messageRows = await ctx.db
+    // Count legacy (threadId === undefined) messages via index so appending
+    // messages to a thread does not re-scan every message in the project.
+    const legacyRows = await ctx.db
       .query('editorAgentMessages')
-      .withIndex('by_project', (q) => q.eq('projectId', projectId))
+      .withIndex('by_project_thread', (q) =>
+        q.eq('projectId', projectId).eq('threadId', undefined),
+      )
       .collect();
-    const legacyCount = messageRows.filter(
-      (r) => r.threadId === undefined,
-    ).length;
+    const legacyCount = legacyRows.length;
 
     return {
       threads: threadRows.map((t) => ({

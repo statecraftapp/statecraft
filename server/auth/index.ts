@@ -1071,7 +1071,10 @@ export function backendAuth(config: BackendAuthConfig) {
             firstUsedTime: now,
             replacementToken,
           });
-          await ctx.db.patch(session._id, { lastActiveTime: now });
+          // Intentionally omit patching `authSessions.lastActiveTime` here:
+          // `lastActiveTime` is never read, and patching `authSessions` adds
+          // `authSessions:<sid>` to `writeSet.docs`, invalidating every active
+          // WebSocket subscription for this user on every token refresh.
 
           const token = signSessionJwt(
             session.userId,

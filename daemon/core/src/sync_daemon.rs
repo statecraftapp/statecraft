@@ -192,6 +192,8 @@ struct Inner {
     /// Epoch-millis timestamp of the most recent successful sync (`reconcile_projects`
     /// or `sync_now`). `None` before the first reconcile.
     last_sync_at_ms: Option<f64>,
+    /// Folder + timestamp of the most recent `AGENTS.md` sync-root refresh.
+    agents_md_fetched_at: Option<(PathBuf, Instant)>,
     /// Number of times the supervisor has restarted the root watcher this session.
     watcher_restarts: u64,
     /// Last watcher health reported to `on_health_change` (emits on transitions only).
@@ -1006,14 +1008,31 @@ impl SyncDaemon {
         };
 
         // AGENTS.md is fetched from the Backend deployment so prompt edits
-        // land on the next reconcile without a tray rebuild; falls back to
-        // embedded on any fetch failure.
-        let sync_root_md = fetch_sync_root_agents_md(&client).await;
-        if let Err(err) = write_if_changed(&folder.join("AGENTS.md"), &sync_root_md) {
-            tracing::warn!("writing sync-root AGENTS.md failed: {err:#}");
-        }
-        if let Err(err) = write_if_changed(&folder.join("CLAUDE.md"), &claude_md_pointer()) {
-            tracing::warn!("writing sync-root CLAUDE.md failed: {err:#}");
+        // land without a tray rebuild; falls back to embedded on any fetch
+        // failure. Refresh at most once every 5 minutes per sync folder rather
+        // than issuing an uncached HTTP GET on every 5s discovery tick.
+        const AGENTS_MD_TTL: Duration = Duration::from_secs(300);
+        let needs_agents_md = {
+            let guard = self.inner.lock().await;
+            match &guard.agents_md_fetched_at {
+                Some((cached_folder, at))
+                    if cached_folder == &folder && at.elapsed() < AGENTS_MD_TTL =>
+                {
+                    false
+                }
+                _ => true,
+            }
+        };
+        if needs_agents_md {
+            let sync_root_md = fetch_sync_root_agents_md(&client).await;
+            if let Err(err) = write_if_changed(&folder.join("AGENTS.md"), &sync_root_md) {
+                tracing::warn!("writing sync-root AGENTS.md failed: {err:#}");
+            }
+            if let Err(err) = write_if_changed(&folder.join("CLAUDE.md"), &claude_md_pointer()) {
+                tracing::warn!("writing sync-root CLAUDE.md failed: {err:#}");
+            }
+            self.inner.lock().await.agents_md_fetched_at =
+                Some((folder.clone(), Instant::now()));
         }
 
         // The workspace list from `list_my_workspaces` is authoritative. We

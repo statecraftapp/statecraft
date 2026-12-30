@@ -373,9 +373,17 @@ export function createServerEditorRoute({ editorRoot, config, headers = {}, back
     headers,
   });
 
+  const maxUploadBytes = resolveMaxStorageUploadBytes();
   return {
     handle(req, res) {
-      const url = new URL(req.url ?? '/', 'http://local');
+      let url;
+      try {
+        url = new URL(req.url ?? '/', 'http://local');
+      } catch {
+        res.writeHead(400);
+        res.end('Bad Request');
+        return;
+      }
       if (url.pathname === '/relay/healthz' && (req.method === 'GET' || req.method === 'HEAD')) {
         proxy(req, res, relayUrl, { targetPath: '/healthz' });
         return;
@@ -385,13 +393,19 @@ export function createServerEditorRoute({ editorRoot, config, headers = {}, back
         return;
       }
       if (url.pathname === '/version' || url.pathname.startsWith('/api/')) {
-        proxy(req, res, backendUrl, { maxUploadBytes: resolveMaxStorageUploadBytes() });
+        proxy(req, res, backendUrl, { maxUploadBytes });
         return;
       }
       staticEditor(req, res);
     },
     upgrade(req, socket, head) {
-      const url = new URL(req.url ?? '/', 'http://local');
+      let url;
+      try {
+        url = new URL(req.url ?? '/', 'http://local');
+      } catch {
+        socket.end('HTTP/1.1 400 Bad Request\r\n\r\n');
+        return;
+      }
       if (url.pathname === '/relay' || url.pathname.startsWith('/relay/')) {
         proxyUpgrade(req, socket, head, relayUrl);
         return;

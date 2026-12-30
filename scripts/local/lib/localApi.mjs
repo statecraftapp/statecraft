@@ -481,7 +481,17 @@ export function createLocalApi({
   const startServe = (runId, kind, folder) =>
     new Promise((resolve, reject) => {
       serving.get(runId)?.kill('SIGTERM');
-      const logFd = fs.openSync(path.join(logsDir, 'folder-serve.log'), 'a');
+      let logFd = fs.openSync(path.join(logsDir, 'folder-serve.log'), 'a');
+      const closeLogFd = () => {
+        if (logFd !== null) {
+          try {
+            fs.closeSync(logFd);
+          } catch {
+            // already closed
+          }
+          logFd = null;
+        }
+      };
       const child = runBin(
         ['local', 'serve-folder', '--run', runId, '--kind', kind, '--folder', folder, '--exit-with-parent'],
         { STATECRAFT_LOCAL_SIGNIN_SECRET: signInSecret, STATECRAFT_BACKEND_URL: backendUrl },
@@ -500,21 +510,23 @@ export function createLocalApi({
         settle(() => reject(new ApiError(504, 'The folder serve did not start in time')));
       }, SERVE_START_TIMEOUT_MS);
       child.stdout.on('data', (c) => {
-        fs.writeSync(logFd, c);
+        if (logFd !== null) fs.writeSync(logFd, c);
         if (String(c).split('\n').includes('serving')) {
           log(`Serving ${folder} to run ${runId}.`);
           settle(resolve);
         }
       });
       child.stderr.on('data', (c) => {
-        fs.writeSync(logFd, c);
+        if (logFd !== null) fs.writeSync(logFd, c);
         stderr += c;
       });
       child.on('error', (e) => {
+        closeLogFd();
+        if (serving.get(runId) === child) serving.delete(runId);
         settle(() => reject(new ApiError(500, `Could not run ${bin}: ${e.message}`)));
       });
       child.on('exit', (code, signal) => {
-        fs.closeSync(logFd);
+        closeLogFd();
         if (serving.get(runId) === child) serving.delete(runId);
         settle(() => reject(new ApiError(502, rustError(stderr) || `serve exited (${signal ?? code})`)));
       });
@@ -524,7 +536,17 @@ export function createLocalApi({
     new Promise((resolve, reject) => {
       serving.get(runId)?.kill('SIGTERM');
       pendingApplies.delete(runId);
-      const logFd = fs.openSync(path.join(logsDir, 'folder-serve.log'), 'a');
+      let logFd = fs.openSync(path.join(logsDir, 'folder-serve.log'), 'a');
+      const closeLogFd = () => {
+        if (logFd !== null) {
+          try {
+            fs.closeSync(logFd);
+          } catch {
+            // already closed
+          }
+          logFd = null;
+        }
+      };
       const child = runBin(
         ['local', 'apply-folder', '--run', runId, '--folder', folder, '--exit-with-parent'],
         { STATECRAFT_LOCAL_SIGNIN_SECRET: signInSecret, STATECRAFT_BACKEND_URL: backendUrl },
@@ -545,7 +567,7 @@ export function createLocalApi({
         settle(() => reject(new ApiError(504, 'The folder serve did not start in time')));
       }, SERVE_START_TIMEOUT_MS);
       child.stdout.on('data', (c) => {
-        fs.writeSync(logFd, c);
+        if (logFd !== null) fs.writeSync(logFd, c);
         stdoutBuf += String(c);
         const lines = stdoutBuf.split('\n');
         stdoutBuf = lines.pop() ?? '';
@@ -574,14 +596,17 @@ export function createLocalApi({
         }
       });
       child.stderr.on('data', (c) => {
-        fs.writeSync(logFd, c);
+        if (logFd !== null) fs.writeSync(logFd, c);
         stderr += c;
       });
       child.on('error', (e) => {
+        closeLogFd();
+        if (serving.get(runId) === child) serving.delete(runId);
+        pendingApplies.delete(runId);
         settle(() => reject(new ApiError(500, `Could not run ${bin}: ${e.message}`)));
       });
       child.on('exit', (code, signal) => {
-        fs.closeSync(logFd);
+        closeLogFd();
         if (serving.get(runId) === child) serving.delete(runId);
         pendingApplies.delete(runId);
         settle(() => reject(new ApiError(502, rustError(stderr) || `serve exited (${signal ?? code})`)));

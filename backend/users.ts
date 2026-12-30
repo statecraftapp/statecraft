@@ -362,6 +362,49 @@ export async function deleteUserAndData(ctx: MutationCtx, user: Doc<'users'>): P
     await ctx.db.delete(s._id);
   }
 
+  for (const row of await ctx.db
+    .query('userAnthropicKeys')
+    .withIndex('by_user', (q) => q.eq('userId', userId))
+    .collect()) {
+    await ctx.db.delete(row._id);
+  }
+  for (const row of await ctx.db
+    .query('integrationCredentials')
+    .withIndex('by_user', (q) => q.eq('userId', userId))
+    .collect()) {
+    await ctx.db.delete(row._id);
+  }
+  for (const row of await ctx.db
+    .query('gitConnections')
+    .withIndex('by_user', (q) => q.eq('userId', userId))
+    .collect()) {
+    await ctx.db.delete(row._id);
+  }
+  for (const row of await ctx.db
+    .query('workspaceAttendance')
+    .withIndex('by_user', (q) => q.eq('userId', userId))
+    .collect()) {
+    await ctx.db.delete(row._id);
+  }
+  for (const row of await ctx.db
+    .query('desktopAuthTickets')
+    .withIndex('by_user', (q) => q.eq('userId', userId))
+    .collect()) {
+    await ctx.db.delete(row._id);
+  }
+  for (const row of await ctx.db
+    .query('personalDevServers')
+    .withIndex('by_user', (q) => q.eq('userId', userId))
+    .collect()) {
+    await ctx.db.delete(row._id);
+  }
+  for (const row of await ctx.db
+    .query('memberBuildFailures')
+    .withIndex('by_user', (q) => q.eq('userId', userId))
+    .collect()) {
+    await ctx.db.delete(row._id);
+  }
+
   // Delete auth accounts, verification codes, sessions, refresh tokens, and verifiers.
   const accounts = await ctx.db
     .query('authAccounts')

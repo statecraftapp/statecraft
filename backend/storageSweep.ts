@@ -66,7 +66,10 @@ export async function collectBulkReferences(ctx: MutationCtx): Promise<Set<strin
       for (const asset of ds.bundleAssets) refs.add(asset.storageId);
     }
   }
-  const runs = await ctx.db.query('runs').collect();
+  const runs = await ctx.db
+    .query('runs')
+    .withIndex('by_kind', (q) => q.eq('kind', 'dsImport'))
+    .collect();
   for (const run of runs) {
     if (run.kind === 'dsImport' && run.stagedBundle) {
       collectStagedBundleStorageIds(run.stagedBundle, refs);

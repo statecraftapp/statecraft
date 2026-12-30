@@ -49,4 +49,13 @@ crons.interval(
   {},
 );
 
+// Reaps expired or consumed PKCE desktop auth tickets so `desktopAuthTickets`
+// stays bounded.
+crons.interval(
+  'desktop auth ticket sweep',
+  { minutes: 30 },
+  internal.desktopAuth.sweepExpired,
+  {},
+);
+
 export default crons;

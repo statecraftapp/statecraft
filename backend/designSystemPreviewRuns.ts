@@ -405,7 +405,7 @@ export const mintPreviewPublishTokenForRun = mutation({
 
     const existing = await ctx.db
       .query('designSystems')
-      .filter((q) => q.eq(q.field('previewOfDesignSystemId'), run.designSystemId))
+      .withIndex('by_preview_of', (q) => q.eq('previewOfDesignSystemId', run.designSystemId))
       .first();
 
     const now = Date.now();

@@ -139,3 +139,29 @@ export async function deleteDesignSystemBody(
     .unique();
   if (existing) await ctx.db.delete(existing._id);
 }
+
+/**
+ * Delete every `_storage` blob referenced by a `designSystems` row
+ * (`bundleStorageId`, `bundleCssStorageId`, and `bundleAssets[].storageId`).
+ * Best-effort and deduplicated so callers never leak multi-asset bundles.
+ */
+export async function deleteDesignSystemBundleBlobs(
+  ctx: MutationCtx,
+  row: Pick<Doc<'designSystems'>, 'bundleStorageId' | 'bundleCssStorageId' | 'bundleAssets'>,
+): Promise<void> {
+  const seen = new Set<Id<'_storage'>>();
+  const ids: Array<Id<'_storage'> | undefined> = [
+    row.bundleStorageId,
+    row.bundleCssStorageId,
+    ...(row.bundleAssets ?? []).map((a) => a.storageId),
+  ];
+  for (const id of ids) {
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    try {
+      await ctx.storage.delete(id);
+    } catch {
+      // Already gone, ignore.
+    }
+  }
+}

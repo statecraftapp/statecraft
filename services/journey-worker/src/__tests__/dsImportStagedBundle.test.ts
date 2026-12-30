@@ -320,32 +320,42 @@ test('storageSweep collectBulkReferences preserves dsImport stagedBundle storage
   const fakeCtx = {
     db: {
       query(table: string) {
-        return {
-          async collect() {
-            if (table === 'designSystems') {
-              return [{ bundleStorageId: 'ds_live_js' }];
-            }
-            if (table === 'runs') {
-              return [
-                {
-                  kind: 'dsImport',
-                  stagedBundle: {
-                    jsStorageId: 'staged_js_1',
-                    cssStorageId: 'staged_css_1',
-                    assets: [
-                      { path: 'bundle.js', storageId: 'staged_js_1', contentType: 'application/javascript', size: 10 },
-                      { path: 'assets/w.js', storageId: 'staged_chunk_1', contentType: 'application/javascript', size: 20 },
-                    ],
-                  },
+        const allRows = () => {
+          if (table === 'designSystems') {
+            return [{ bundleStorageId: 'ds_live_js' }];
+          }
+          if (table === 'runs') {
+            return [
+              {
+                kind: 'dsImport',
+                stagedBundle: {
+                  jsStorageId: 'staged_js_1',
+                  cssStorageId: 'staged_css_1',
+                  assets: [
+                    { path: 'bundle.js', storageId: 'staged_js_1', contentType: 'application/javascript', size: 10 },
+                    { path: 'assets/w.js', storageId: 'staged_chunk_1', contentType: 'application/javascript', size: 20 },
+                  ],
                 },
-                { kind: 'dsImport' }, // no stagedBundle
-                { kind: 'journeyImport' }, // unrelated run kind
-              ];
-            }
-            if (table === 'users') {
-              return [{ image: 'avatar_blob_1' }];
-            }
-            return [];
+              },
+              { kind: 'dsImport' }, // no stagedBundle
+              { kind: 'journeyImport' }, // unrelated run kind
+            ];
+          }
+          if (table === 'users') {
+            return [{ image: 'avatar_blob_1' }];
+          }
+          return [];
+        };
+        return {
+          withIndex(_name: string, _fn?: unknown) {
+            return {
+              async collect() {
+                return allRows();
+              },
+            };
+          },
+          async collect() {
+            return allRows();
           },
         };
       },
