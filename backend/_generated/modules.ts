@@ -65,6 +65,9 @@ import * as lib_hostingPlan from "../lib/hostingPlan.js";
 import * as lib_journeyPick from "../lib/journeyPick.js";
 import * as lib_liveProject from "../lib/liveProject.js";
 import * as lib_liveSource from "../lib/liveSource.js";
+import * as lib_llmFetch from "../lib/llmFetch.js";
+import * as lib_llmProvider from "../lib/llmProvider.js";
+import * as lib_llmTranslation from "../lib/llmTranslation.js";
 import * as lib_localAgentTask from "../lib/localAgentTask.js";
 import * as lib_memberBuildFailures from "../lib/memberBuildFailures.js";
 import * as lib_oauthState from "../lib/oauthState.js";
@@ -122,7 +125,6 @@ import * as serverPeople from "../serverPeople.js";
 import * as serverSetup from "../serverSetup.js";
 import * as serviceTokens from "../serviceTokens.js";
 import * as signInOptions from "../signInOptions.js";
-import * as smtp from "../smtp.js";
 import * as stateRenderStatus from "../stateRenderStatus.js";
 import * as storageSweep from "../storageSweep.js";
 import * as sync from "../sync.js";
@@ -205,6 +207,9 @@ export const backendModules: Record<string, Record<string, unknown>> = {
   "lib/journeyPick": lib_journeyPick,
   "lib/liveProject": lib_liveProject,
   "lib/liveSource": lib_liveSource,
+  "lib/llmFetch": lib_llmFetch,
+  "lib/llmProvider": lib_llmProvider,
+  "lib/llmTranslation": lib_llmTranslation,
   "lib/localAgentTask": lib_localAgentTask,
   "lib/memberBuildFailures": lib_memberBuildFailures,
   "lib/oauthState": lib_oauthState,
@@ -262,7 +267,6 @@ export const backendModules: Record<string, Record<string, unknown>> = {
   "serverSetup": serverSetup,
   "serviceTokens": serviceTokens,
   "signInOptions": signInOptions,
-  "smtp": smtp,
   "stateRenderStatus": stateRenderStatus,
   "storageSweep": storageSweep,
   "sync": sync,

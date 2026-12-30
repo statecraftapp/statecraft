@@ -85,7 +85,6 @@ export default defineConfig(({ mode }) => {
       include: [
         'react-simple-code-editor',
         'prismjs',
-        'prismjs/components/prism-jsx',
         'prismjs/components/prism-yaml',
         '@codemirror/state',
         '@codemirror/view',

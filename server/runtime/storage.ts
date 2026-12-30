@@ -370,23 +370,55 @@ export class LocalStorageManager {
       return;
     }
 
-    const chunks: Buffer[] = [];
+    const id = mintDocumentId('_storage');
+    const shard = id.slice(6, 8);
+    const relPath = `${shard}/${id}`;
+    const fullPath = this.diskPathForRel(relPath);
+    fs.mkdirSync(path.dirname(fullPath), { recursive: true });
+    const tmpPath = `${fullPath}.tmp-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+
+    const hash = createHash('sha256');
+    const ws = fs.createWriteStream(tmpPath);
     let total = 0;
     try {
       await new Promise<void>((resolve, reject) => {
+        let settled = false;
+        const fail = (err: Error) => {
+          if (settled) return;
+          settled = true;
+          ws.destroy();
+          reject(err);
+        };
+        ws.on('error', fail);
+        ws.on('finish', () => {
+          if (!settled) {
+            settled = true;
+            resolve();
+          }
+        });
         req.on('data', (chunk: Buffer) => {
           total += chunk.byteLength;
           if (total > this.maxUploadBytes) {
-            reject(Object.assign(new Error('Upload exceeds maximum size'), { statusCode: 413 }));
             req.destroy();
+            fail(Object.assign(new Error('Upload exceeds maximum size'), { statusCode: 413 }));
             return;
           }
-          chunks.push(chunk);
+          hash.update(chunk);
+          if (!ws.write(chunk)) {
+            req.pause();
+            ws.once('drain', () => req.resume());
+          }
         });
-        req.on('end', () => resolve());
-        req.on('error', reject);
+        req.on('end', () => ws.end());
+        req.on('error', fail);
+        req.on('aborted', () => fail(new Error('Upload aborted')));
       });
     } catch (err) {
+      try {
+        fs.unlinkSync(tmpPath);
+      } catch {
+        // best effort
+      }
       const code = (err as { statusCode?: number })?.statusCode ?? 400;
       if (!res.headersSent) {
         res.writeHead(code, { 'Content-Type': 'application/json; charset=utf-8' });
@@ -395,16 +427,33 @@ export class LocalStorageManager {
       return;
     }
 
-    const body = Buffer.concat(chunks);
+    const sha256 = hash.digest('base64');
     const contentType =
-      typeof req.headers['content-type'] === 'string'
-        ? req.headers['content-type']
+      typeof req.headers['content-type'] === 'string' && req.headers['content-type'].trim()
+        ? req.headers['content-type'].trim()
         : null;
-    const storageId = await runExclusiveWrite((writerDb, _unlinks, writeSet) =>
-      this.storeBuffer(writerDb, body, contentType, undefined, writeSet),
-    );
+    try {
+      await runExclusiveWrite((writerDb, _unlinks, writeSet) => {
+        fs.renameSync(tmpPath, fullPath);
+        const creationTime = this.nextCreationTime();
+        writerDb
+          .prepare(
+            `INSERT INTO "_storage" (_id, _creationTime, sha256, size, contentType, relPath) VALUES (?, ?, ?, ?, ?, ?)`,
+          )
+          .run(id, creationTime, sha256, total, contentType, relPath);
+        recordStorageWrite(writeSet, id);
+        return id;
+      });
+    } catch (err) {
+      try {
+        fs.unlinkSync(tmpPath);
+      } catch {
+        // best effort
+      }
+      throw err;
+    }
     res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-    res.end(JSON.stringify({ storageId }));
+    res.end(JSON.stringify({ storageId: id }));
   }
 
   handleDownloadHttp(

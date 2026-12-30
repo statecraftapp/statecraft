@@ -317,6 +317,11 @@ impl App {
             map_string_opt(&tx, &meta, "framework").unwrap_or_else(|| "react".to_string());
         let mut project: Entry =
             PROJECT_TEXTS.iter().map(|k| (k.to_string(), json!(map_string(&tx, &meta, k)))).collect();
+        if map_string_opt(&tx, &meta, "description").is_none() {
+            if let Some(legacy) = map_string_opt(&tx, &meta, "constraints") {
+                project.insert("description".into(), json!(legacy));
+            }
+        }
         project.insert("version".into(), json!(map_number(&tx, &meta, "version", 1.0)));
 
         let maps = |list: &yrs::ArrayRef| -> Vec<MapRef> {

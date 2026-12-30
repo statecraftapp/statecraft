@@ -90,12 +90,21 @@ pub fn live_status() -> Option<LiveStatus> {
 pub async fn watch(app: AppHandle) {
     let mut live_seen: Option<SystemTime> = None;
     let mut health_seen: Option<(bool, bool, Option<String>)> = None;
+    let mut tick: u8 = 0;
     loop {
         tokio::time::sleep(Duration::from_millis(500)).await;
         let live = live_status::modified();
-        if live != live_seen {
+        let live_changed = live != live_seen;
+        if live_changed {
             live_seen = live;
             let _ = app.emit("live-sources-changed", ());
+        }
+        // `daemon-status.json` is written every 5-8s; avoid reading and parsing
+        // both status and settings JSON twice per second while idle.
+        let check_health = live_changed || health_seen.is_none() || tick % 4 == 0;
+        tick = tick.wrapping_add(1);
+        if !check_health {
+            continue;
         }
         let state = app.state::<Arc<AppState>>().inner().clone();
         let snap = state.snapshot().await;

@@ -35,6 +35,7 @@ export function useCanvasProject(): Project | null {
         return
       }
       activeDoc = doc
+      let pending = false
       const refresh = () => {
         try {
           setProject((prev) => yDocToProject(doc, prev ?? undefined))
@@ -43,8 +44,17 @@ export function useCanvasProject(): Project | null {
           setProject(null)
         }
       }
-      updateHandler = refresh
-      doc.on('update', refresh)
+      const scheduleRefresh = () => {
+        if (pending) return
+        pending = true
+        queueMicrotask(() => {
+          pending = false
+          if (activeDoc !== doc) return
+          refresh()
+        })
+      }
+      updateHandler = scheduleRefresh
+      doc.on('update', scheduleRefresh)
       refresh()
     })
 

@@ -122,9 +122,11 @@ export function usePresence({ cursorRef }: UsePresenceOptions) {
     }
   }, [activeStateId, selectedElementIds, enteredContainerId, editingElementId])
 
+  const myUserId = me?._id ?? null
+
   // Attendance heartbeat — runs whenever a project is open.
   useEffect(() => {
-    if (!projectIdForQuery || !me) return
+    if (!projectIdForQuery || !myUserId) return
     const sessionId = sessionIdRef.current
 
     const doPing = () => {
@@ -146,13 +148,13 @@ export function usePresence({ cursorRef }: UsePresenceOptions) {
       window.removeEventListener('beforeunload', onUnload)
       attendanceLeave({ sessionId }).catch(() => {})
     }
-  }, [projectIdForQuery, me, attendancePing, attendanceLeave])
+  }, [projectIdForQuery, myUserId, attendancePing, attendanceLeave])
 
   // Rich presence heartbeat — runs only when collaborators are present.
   useEffect(() => {
-    if (!projectIdForQuery || !me || !hasCollaborators) return
+    if (!projectIdForQuery || !myUserId || !hasCollaborators) return
 
-    const color = colorForUser(me._id)
+    const color = colorForUser(myUserId)
     const sessionId = sessionIdRef.current
     let lastSent: PresenceData | null = null
     let lastSendTime = 0
@@ -189,7 +191,7 @@ export function usePresence({ cursorRef }: UsePresenceOptions) {
       window.clearInterval(intervalId)
       leave({ sessionId }).catch(() => {})
     }
-  }, [projectIdForQuery, me, hasCollaborators, heartbeat, leave, cursorRef])
+  }, [projectIdForQuery, myUserId, hasCollaborators, heartbeat, leave, cursorRef])
 
   const peers = useMemo(
     () =>

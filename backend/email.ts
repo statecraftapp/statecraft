@@ -1,3 +1,4 @@
+import nodemailer from 'nodemailer';
 import { v } from '../server/runtime/values';
 import { internal } from './_generated/api';
 import { internalAction, internalQuery, type ActionCtx } from './_generated/server';
@@ -7,7 +8,7 @@ import { getRunOfKind } from './lib/runs';
 import { getLiveProject } from './lib/liveProject';
 
 function siteUrl(): string {
-  const url = process.env.SITE_URL;
+  const url = process.env.SITE_URL || process.env.APP_URL || process.env.BACKEND_SITE_URL;
   if (!url) throwAppError('PRECONDITION', { hint: 'site-url-missing' });
   return url.replace(/\/$/, '');
 }
@@ -40,7 +41,7 @@ type MailParams = { to: string; subject: string; html: string; text: string };
 
 // Sends through SMTP when SMTP_URL is set, otherwise through MailerSend.
 // `emailConfigured()` in lib/signInConfig.ts decides whether email is on.
-export async function sendMail(ctx: Pick<ActionCtx, 'runAction'>, params: MailParams): Promise<void> {
+export async function sendMail(_ctx: Pick<ActionCtx, 'runAction'>, params: MailParams): Promise<void> {
   const fromRaw = fromAddress();
   const smtpUrl = process.env.SMTP_URL?.trim();
   const apiKey = process.env.MAILERSEND_API_KEY;
@@ -49,9 +50,19 @@ export async function sendMail(ctx: Pick<ActionCtx, 'runAction'>, params: MailPa
     return;
   }
   if (smtpUrl) {
-    const result = await ctx.runAction(internal.smtp.send, { from: fromRaw, ...params });
-    if (!result.ok) {
+    const transport = nodemailer.createTransport(smtpUrl);
+    try {
+      await transport.sendMail({
+        from: fromRaw,
+        ...params,
+        disableFileAccess: true,
+        disableUrlAccess: true,
+      });
+    } catch (err) {
+      console.error(`[email] SMTP send failed: ${err instanceof Error ? err.message : String(err)}`);
       throwAppError('EXTERNAL_SERVICE', { hint: 'email', message: 'SMTP send failed. The server log has the reason.' });
+    } finally {
+      transport.close();
     }
     return;
   }

@@ -55,9 +55,14 @@ async function fetchBytesChunked(
   backend: ReturnType<typeof useBackend>,
   ids: Id<'yjsUpdates'>[],
 ): Promise<YjsBytesRow[]> {
+  const slices = chunk(ids, YJS_BYTES_CHUNK_SIZE)
+  const batches = await Promise.all(
+    slices.map((slice) =>
+      backend.query(api.yjsUpdates.getBytes, { ids: slice, syncVersion: SYNC_VERSION }),
+    ),
+  )
   const out: YjsBytesRow[] = []
-  for (const slice of chunk(ids, YJS_BYTES_CHUNK_SIZE)) {
-    const rows = await backend.query(api.yjsUpdates.getBytes, { ids: slice, syncVersion: SYNC_VERSION })
+  for (const rows of batches) {
     for (const r of rows) out.push(r as YjsBytesRow)
   }
   return out
@@ -718,9 +723,11 @@ export function useProjectYDoc({ projectId, seedProject }: Options): Y.Doc | nul
 
     function attachToPorts(p: CanvasBridgePorts) {
       ports = p
+      let justPushedInitial = false
       // 1. Inbound from canvas.
       portUnsub = onPortMessage<DocPortMessage>(p.docPort, (msg) => {
         if (msg.kind === 'update') {
+          justPushedInitial = false
           const origin = msg.addsFrame ? ORIGIN_ADD_FRAME_FROM_CANVAS : ORIGIN_FROM_CANVAS
           try {
             Y.applyUpdate(doc, msg.bytes, origin)
@@ -728,8 +735,16 @@ export function useProjectYDoc({ projectId, seedProject }: Options): Y.Doc | nul
             console.error('[bridge] failed to apply canvas update', err)
           }
         } else if (msg.kind === 'sync-request') {
+          // Canvas sends an initial `sync-request` on connect, right after we
+          // already pushed the full doc synchronously on port attach. Skip that
+          // single duplicate push while still honoring any later re-syncs.
+          if (justPushedInitial) {
+            justPushedInitial = false
+            return
+          }
           pushFullStateToCanvas()
         } else if (msg.kind === 'sync-response') {
+          justPushedInitial = false
           // The canvas's blank doc should not be telling us anything we
           // don't already know. Apply defensively in case the protocol
           // grows two-way initial-sync later.
@@ -745,6 +760,7 @@ export function useProjectYDoc({ projectId, seedProject }: Options): Y.Doc | nul
       docUpdateHandler = (bytes, origin) => {
         if (!ports) return
         if (origin === ORIGIN_FROM_CANVAS || origin === ORIGIN_ADD_FRAME_FROM_CANVAS) return // don't echo
+        justPushedInitial = false
         const tag: 'parent' | 'remote' =
           origin === ORIGIN_REMOTE || origin === ORIGIN_SEED ? 'remote' : 'parent'
         postOnPort<DocPortMessage>(ports.docPort, {
@@ -759,6 +775,7 @@ export function useProjectYDoc({ projectId, seedProject }: Options): Y.Doc | nul
       // the full current state. Cheaper than waiting for an explicit
       // sync-request and avoids a window where the canvas renders nothing.
       pushFullStateToCanvas()
+      justPushedInitial = true
     }
 
     const subUnsub = subscribeCanvasPorts((p) => {
