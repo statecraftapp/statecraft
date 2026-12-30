@@ -87,6 +87,9 @@ type FlushResult =
   | { status: 'missing' }
   | { status: 'stale' };
 
+const MAX_FLUSH_RETRIES = 8;
+const MAX_FLUSH_BACKOFF_MS = 30_000;
+
 interface ActiveProjectRoom {
   readonly projectId: string;
   /** Unique per room instance; tags this room's own flushed rows. */
@@ -103,6 +106,7 @@ interface ActiveProjectRoom {
   pendingUpdates: Uint8Array[];
   flushTimer: ReturnType<typeof setTimeout> | null;
   flushPromise: Promise<void> | null;
+  flushFailures: number;
   idleEvictTimer: ReturnType<typeof setTimeout> | null;
   selfWritingCount: number;
   /** Commits that touched the project row during this room's current save. */
@@ -262,6 +266,7 @@ export class YDocRoomManager {
       pendingUpdates: [],
       flushTimer: null,
       flushPromise: null,
+      flushFailures: 0,
       idleEvictTimer: null,
       selfWritingCount: 0,
       projectCommitsWhileSaving: 0,
@@ -394,10 +399,19 @@ export class YDocRoomManager {
         );
       } catch (err) {
         // Re-queue at the front so no in-memory edit is lost on a transient error,
-        // and schedule a retry so it is not stranded if no further edits arrive.
+        // and schedule a retry with capped exponential backoff so persistent
+        // failures cannot spin forever or pin idle rooms in memory.
         room.pendingUpdates.unshift(merged);
+        room.flushFailures++;
         this.onError?.('ydocRoomFlush', err);
-        this.scheduleFlush(room, Math.max(1000, this.flushDebounceMs));
+        if (room.flushFailures <= MAX_FLUSH_RETRIES) {
+          const baseMs = Math.max(1000, this.flushDebounceMs);
+          const delayMs = Math.min(
+            MAX_FLUSH_BACKOFF_MS,
+            baseMs * 2 ** (room.flushFailures - 1),
+          );
+          this.scheduleFlush(room, delayMs);
+        }
         return;
       } finally {
         room.selfWritingCount = Math.max(0, room.selfWritingCount - 1);
@@ -406,6 +420,7 @@ export class YDocRoomManager {
       }
 
       if (result.status === 'ok') {
+        room.flushFailures = 0;
         room.appliedDbIds.add(result.updateId);
         if (room.generation === null) room.generation = result.updateId;
         return;
@@ -764,7 +779,9 @@ export class YDocRoomManager {
           room.idleEvictTimer = setTimeout(() => {
             room.idleEvictTimer = null;
             if (room.closed || this.closed || room.peers.size > 0) return;
-            if (room.pendingUpdates.length === 0 && !room.flushPromise) {
+            const hasRetryablePending =
+              room.pendingUpdates.length > 0 && room.flushFailures <= MAX_FLUSH_RETRIES;
+            if (!hasRetryablePending && !room.flushPromise) {
               room.closed = true;
               room.detachObserver();
               room.doc.destroy();

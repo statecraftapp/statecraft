@@ -65,11 +65,10 @@ export default defineConfig(({ mode }) => {
     ],
     optimizeDeps: {
       // Pre-bundle the code-editor stack at server start. `prismjs` language
-      // components (prism-jsx / prism-yaml) are side-effect CJS modules that
-      // register onto the global Prism; when Vite discovers one on demand mid-
-      // session it can serve a half-optimized chunk with an empty MIME type
-      // (CodePanel pulls prism-jsx into the editor boot path via the dock).
-      // Listing them here makes the optimize pass deterministic.
+      // components (prism-yaml) are side-effect CJS modules that register onto
+      // the global Prism; when Vite discovers one on demand mid-session it can
+      // serve a half-optimized chunk with an empty MIME type. Listing them here
+      // makes the optimize pass deterministic.
       //
       // The `@tauri-apps/*` deps have the same failure mode with a sharper
       // edge: `desktopBridge.ts` reaches them ONLY through `await import()`, so

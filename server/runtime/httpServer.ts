@@ -470,6 +470,10 @@ export class StatecraftHttpBackend {
               res.once('close', done);
               res.once('error', done);
             });
+            if (res.destroyed || res.writableEnded) {
+              await reader.cancel().catch(() => {});
+              return;
+            }
           }
         }
       }

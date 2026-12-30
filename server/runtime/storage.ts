@@ -397,6 +397,7 @@ export class LocalStorageManager {
           }
         });
         req.on('data', (chunk: Buffer) => {
+          if (settled) return;
           total += chunk.byteLength;
           if (total > this.maxUploadBytes) {
             req.destroy();
@@ -406,12 +407,19 @@ export class LocalStorageManager {
           hash.update(chunk);
           if (!ws.write(chunk)) {
             req.pause();
-            ws.once('drain', () => req.resume());
+            ws.once('drain', () => {
+              if (!settled) req.resume();
+            });
           }
         });
-        req.on('end', () => ws.end());
+        req.on('end', () => {
+          if (!settled) ws.end();
+        });
         req.on('error', fail);
         req.on('aborted', () => fail(new Error('Upload aborted')));
+        req.on('close', () => {
+          if (!req.complete) fail(new Error('Upload aborted'));
+        });
       });
     } catch (err) {
       try {
@@ -432,9 +440,11 @@ export class LocalStorageManager {
       typeof req.headers['content-type'] === 'string' && req.headers['content-type'].trim()
         ? req.headers['content-type'].trim()
         : null;
+    let renamed = false;
     try {
       await runExclusiveWrite((writerDb, _unlinks, writeSet) => {
         fs.renameSync(tmpPath, fullPath);
+        renamed = true;
         const creationTime = this.nextCreationTime();
         writerDb
           .prepare(
@@ -446,7 +456,7 @@ export class LocalStorageManager {
       });
     } catch (err) {
       try {
-        fs.unlinkSync(tmpPath);
+        fs.unlinkSync(renamed ? fullPath : tmpPath);
       } catch {
         // best effort
       }
