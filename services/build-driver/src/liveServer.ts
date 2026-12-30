@@ -296,7 +296,15 @@ export function createLiveServer(opts: LiveServerOptions): LiveServer {
         res.end();
         return;
       }
-      const file = path.resolve(outDir, decodeURIComponent(rel));
+      let decodedRel: string;
+      try {
+        decodedRel = decodeURIComponent(rel);
+      } catch {
+        res.statusCode = 400;
+        res.end();
+        return;
+      }
+      const file = path.resolve(outDir, decodedRel);
       if (!file.startsWith(`${outDir}${path.sep}`) || !existsSync(file) || !statSync(file).isFile()) {
         res.statusCode = 404;
         res.end();

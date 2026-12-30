@@ -430,11 +430,9 @@ export class BackendClient {
     };
   }
 
-  peekCachedQuery(
-    fnRef: FunctionReference<'query', any> | string,
-    args?: Record<string, unknown>,
+  peekCachedQueryByKey(
+    key: string,
   ): { hasValue: boolean; value: any; error: Error | null } {
-    const { key } = BackendClient.canonicalQueryKey(fnRef, args);
     const group = this.subByKey.get(key);
     if (!group) return { hasValue: false, value: undefined, error: null };
     return {
@@ -442,6 +440,14 @@ export class BackendClient {
       value: group.latestValue,
       error: group.latestError,
     };
+  }
+
+  peekCachedQuery(
+    fnRef: FunctionReference<'query', any> | string,
+    args?: Record<string, unknown>,
+  ): { hasValue: boolean; value: any; error: Error | null } {
+    const { key } = BackendClient.canonicalQueryKey(fnRef, args);
+    return this.peekCachedQueryByKey(key);
   }
 
   onUpdate<Query extends FunctionReference<'query', any>>(

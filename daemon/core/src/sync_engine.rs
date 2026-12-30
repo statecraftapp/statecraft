@@ -470,11 +470,28 @@ impl SyncEngine {
         let disk_engine = Arc::clone(&engine);
         let validate_tx_for_disk = validate_tx.clone();
         tokio::spawn(async move {
+            let stop_notify = Arc::clone(&disk_engine.stop_notify);
             loop {
-                match disk_rx.recv().await {
+                if *lock_recover(&disk_engine.stopped) {
+                    break;
+                }
+                let stop_fut = stop_notify.notified();
+                tokio::pin!(stop_fut);
+                stop_fut.as_mut().enable();
+                if *lock_recover(&disk_engine.stopped) {
+                    break;
+                }
+                let msg = tokio::select! {
+                    _ = &mut stop_fut => break,
+                    msg = disk_rx.recv() => msg,
+                };
+                match msg {
                     Some(_) => {
                         sleep(Duration::from_millis(DISK_DEBOUNCE_MS)).await;
                         while disk_rx.try_recv().is_ok() {}
+                        if *lock_recover(&disk_engine.stopped) {
+                            break;
+                        }
                         match disk_engine.sync_files_inner().await {
                             Ok(true) => {
                                 let _ = validate_tx_for_disk.try_send(());
@@ -496,8 +513,22 @@ impl SyncEngine {
         // Trigger deferred cold-start validation.
         let _ = validate_tx.try_send(());
         tokio::spawn(async move {
+            let stop_notify = Arc::clone(&validate_engine.stop_notify);
             loop {
-                match validate_rx.recv().await {
+                if *lock_recover(&validate_engine.stopped) {
+                    break;
+                }
+                let stop_fut = stop_notify.notified();
+                tokio::pin!(stop_fut);
+                stop_fut.as_mut().enable();
+                if *lock_recover(&validate_engine.stopped) {
+                    break;
+                }
+                let msg = tokio::select! {
+                    _ = &mut stop_fut => break,
+                    msg = validate_rx.recv() => msg,
+                };
+                match msg {
                     Some(_) => {
                         sleep(Duration::from_millis(VALIDATE_DEBOUNCE_MS)).await;
                         while validate_rx.try_recv().is_ok() {}

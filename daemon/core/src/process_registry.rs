@@ -393,9 +393,17 @@ pub async fn output_grouped_with_timeout(
             Some(d) => match tokio::time::timeout(d, wait_fut).await {
                 Ok(result) => result,
                 Err(_) => {
-                    // Wall-clock budget exhausted. SIGTERM the whole
-                    // group; grandchildren die with the leader.
+                    // Wall-clock budget exhausted. SIGTERM the whole group,
+                    // wait briefly, then escalate to SIGKILL so processes that
+                    // ignore SIGTERM do not outlive the timeout.
                     let _ = killpg(pid, Signal::SIGTERM);
+                    let grace_deadline = tokio::time::Instant::now() + Duration::from_millis(500);
+                    while group_alive(pid) && tokio::time::Instant::now() < grace_deadline {
+                        tokio::time::sleep(STOP_POLL).await;
+                    }
+                    if group_alive(pid) {
+                        let _ = killpg(pid, Signal::SIGKILL);
+                    }
                     Err(std::io::Error::new(
                         std::io::ErrorKind::TimedOut,
                         format!("process group {pid} did not exit within {d:?}"),

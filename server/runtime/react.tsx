@@ -572,24 +572,35 @@ export function useQuery<Query extends FunctionReference<'query', 'public'>>(
   const subKey = canonical?.key ?? null;
 
   const [, forceRender] = useState(0);
+  const cached = subKey ? client.inner.peekCachedQueryByKey(subKey) : null;
 
   useEffect(() => {
     if (!subKey) return;
+    let initialSync = true;
+    const renderedHasValue = cached?.hasValue ?? false;
+    const renderedValue = cached?.value;
+    const renderedError = cached?.error ?? null;
     const unsubscribe = client.inner.onUpdate(
       query,
       queryArgs as any,
-      () => {
+      (val) => {
+        if (initialSync && renderedHasValue && Object.is(val, renderedValue)) {
+          return;
+        }
         forceRender((c) => c + 1);
       },
-      () => {
+      (err) => {
+        if (initialSync && renderedError && Object.is(err, renderedError)) {
+          return;
+        }
         forceRender((c) => c + 1);
       },
     );
+    initialSync = false;
     return unsubscribe;
   }, [client, subKey]);
 
-  if (!subKey) return undefined;
-  const cached = client.inner.peekCachedQuery(query, queryArgs);
+  if (!cached) return undefined;
   if (cached.error) {
     throw cached.error;
   }

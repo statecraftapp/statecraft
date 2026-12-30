@@ -224,6 +224,7 @@ export class JobScheduler {
 
   notifyCommitted(): void {
     if (this.stopped) return;
+    this.dirty = true;
     if (this.timer) {
       clearTimeout(this.timer);
       this.timer = null;

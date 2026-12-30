@@ -36,6 +36,7 @@ import { prReviewProviderKey } from './lib/prReviewKey';
 import type { RepoCredential, RepoRef } from './lib/repoCredential';
 import {
   deleteDesignSystemBody,
+  deleteDesignSystemBundleBlobs,
   readDesignSystemBody,
   writeDesignSystemBody,
 } from './lib/designSystemBodies';
@@ -1639,15 +1640,10 @@ export const _cleanupEphemeralDsSweep = internalMutation({
         }
       }
       // includes-trash: a restored project needs its design system.
-      const wsProjects = await ctx.db
+      const stillReferencing = await ctx.db
         .query('projects')
-        .withIndex('by_workspace', (q) =>
-          q.eq('workspaceId', dsRow.workspaceId),
-        )
+        .withIndex('by_design_system', (q) => q.eq('designSystemId', dsRow._id))
         .collect();
-      const stillReferencing = wsProjects.filter(
-        (p) => p.designSystemId === dsRow._id,
-      );
       for (const proj of stillReferencing) {
         const fallback = parent?.designSystemId;
         if (!fallback) continue;
@@ -1657,20 +1653,7 @@ export const _cleanupEphemeralDsSweep = internalMutation({
         });
         reassigned++;
       }
-      if (dsRow.bundleStorageId) {
-        try {
-          await ctx.storage.delete(dsRow.bundleStorageId);
-        } catch {
-          // best-effort
-        }
-      }
-      if (dsRow.bundleCssStorageId) {
-        try {
-          await ctx.storage.delete(dsRow.bundleCssStorageId);
-        } catch {
-          // best-effort
-        }
-      }
+      await deleteDesignSystemBundleBlobs(ctx, dsRow);
       await deleteDesignSystemBody(ctx, dsRow._id);
       await ctx.db.delete(dsRow._id);
       if (parent && parent.dsRowOverrideId === dsRow._id) {

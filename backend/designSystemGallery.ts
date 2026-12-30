@@ -76,11 +76,10 @@ export const uninstallGalleryEntry = mutation({
     }
 
     // includes-trash: Trash still uses these.
-    const projects = await ctx.db
+    const referencing = await ctx.db
       .query('projects')
-      .withIndex('by_workspace', (q) => q.eq('workspaceId', row.workspaceId))
+      .withIndex('by_design_system', (q) => q.eq('designSystemId', designSystemId))
       .collect();
-    const referencing = projects.filter((p) => p.designSystemId === designSystemId);
     if (referencing.length > 0) {
       const names = referencing
         .slice(0, 3)

@@ -429,7 +429,7 @@ fn maybe_inject_panic(path: &Path) {
 fn handle_path(engine: &SyncEngine, path: &Path) -> Result<()> {
     maybe_inject_panic(path);
     if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
-        if name.starts_with('.') || name.ends_with(".tmp") {
+        if name.starts_with('.') || name.ends_with(".tmp") || name == "_status.md" {
             return Ok(());
         }
     }

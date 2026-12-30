@@ -167,6 +167,10 @@ export async function runDsHealthChecks(deps: DsHealthDeps): Promise<void> {
       );
       nextAt = Date.now() + HEALTH_INTERVAL_MS;
     }
-    await new Promise((r) => setTimeout(r, 1000));
+    const waitMs = Math.min(30_000, Math.max(1_000, nextAt - Date.now()));
+    await new Promise<void>((r) => {
+      const t = setTimeout(r, waitMs);
+      t.unref?.();
+    });
   }
 }

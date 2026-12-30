@@ -13,7 +13,10 @@
 
 import type { MutationCtx, QueryCtx } from '../_generated/server';
 import type { Doc, Id } from '../_generated/dataModel';
-import { deleteDesignSystemBody } from './designSystemBodies';
+import {
+  deleteDesignSystemBody,
+  deleteDesignSystemBundleBlobs,
+} from './designSystemBodies';
 import { getLiveProject, liveProjectsIn } from './liveProject';
 
 /**
@@ -115,10 +118,11 @@ export async function deletePreviewRowsFor(
 ): Promise<number> {
   const previews = await ctx.db
     .query('designSystems')
-    .filter((q) => q.eq(q.field('previewOfDesignSystemId'), designSystemId))
+    .withIndex('by_preview_of', (q) => q.eq('previewOfDesignSystemId', designSystemId))
     .collect();
   for (const p of previews) {
     await deleteDesignSystemBody(ctx, p._id);
+    await deleteDesignSystemBundleBlobs(ctx, p);
     await ctx.db.delete(p._id);
   }
   return previews.length;

@@ -71,11 +71,15 @@ export const heartbeat = mutation({
 export const leave = mutation({
   args: { sessionId: v.string() },
   handler: async (ctx, { sessionId }) => {
+    const userId = await auth.getUserId(ctx);
+    if (!userId) return;
     const rows = await ctx.db
       .query('presence')
       .withIndex('by_session', (q) => q.eq('sessionId', sessionId))
       .collect();
-    for (const row of rows) await ctx.db.delete(row._id);
+    for (const row of rows) {
+      if (row.userId === userId) await ctx.db.delete(row._id);
+    }
   },
 });
 

@@ -17,7 +17,6 @@ import {
   COMPACT_TARGET_ROWS,
   COMPACT_TRIGGER_ROWS,
   MAX_ROW_BYTES,
-  readYjsBodyById,
   readYjsBodyRow,
   readYjsMetasForProject,
   yjsRowCountAtLeast,
@@ -84,11 +83,13 @@ export const compactProject = internalMutation({
       }
       const slice = metas.slice(win.start, win.end);
       const updates: Uint8Array[] = [];
+      const bodyIds: Array<Id<'yjsUpdateBodies'>> = [];
       for (const m of slice) {
-        const bytes = await readYjsBodyById(ctx, m._id);
+        const body = await readYjsBodyRow(ctx, m._id);
         // Abort this window if a body is missing so we don't drop its content.
-        if (!bytes) return { merged, rows: metas.length, saturated: false, done: false };
-        updates.push(new Uint8Array(bytes));
+        if (!body) return { merged, rows: metas.length, saturated: false, done: false };
+        bodyIds.push(body._id);
+        updates.push(new Uint8Array(body.bytes));
       }
 
       const mergedBytes = Y.mergeUpdates(updates);
@@ -102,10 +103,9 @@ export const compactProject = internalMutation({
       ) as ArrayBuffer;
 
       const keep = slice[0];
-      const keepBody = await readYjsBodyRow(ctx, keep._id);
-      if (!keepBody) return { merged, rows: metas.length, saturated: false, done: false };
+      const keepBodyId = bodyIds[0];
 
-      await ctx.db.patch(keepBody._id, { bytes: buffer });
+      await ctx.db.patch(keepBodyId, { bytes: buffer });
       await ctx.db.patch(keep._id, {
         byteLength: buffer.byteLength,
         kind: 'snapshot',
@@ -113,10 +113,9 @@ export const compactProject = internalMutation({
         clientId: COMPACTED,
       });
 
-      for (const m of slice.slice(1)) {
-        const body = await readYjsBodyRow(ctx, m._id);
-        if (body) await ctx.db.delete(body._id);
-        await ctx.db.delete(m._id);
+      for (let i = 1; i < slice.length; i++) {
+        await ctx.db.delete(bodyIds[i]);
+        await ctx.db.delete(slice[i]._id);
       }
 
       metas = [

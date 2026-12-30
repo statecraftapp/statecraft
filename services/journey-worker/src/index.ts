@@ -435,7 +435,8 @@ async function main() {
   }
   await closeQueueSubscription().catch(() => {});
 
-  const drainDeadline = Date.now() + 30_000;
+  const drainMs = Math.max(1_000, Number(process.env.WORKER_DRAIN_MS ?? 6_000));
+  const drainDeadline = Date.now() + drainMs;
   while (inFlight.size > 0 && Date.now() < drainDeadline) {
     log.info('draining', { inFlightCount: inFlight.size });
     await sleep(1000);

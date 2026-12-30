@@ -376,7 +376,13 @@ http.route({
     const expectedRelaySecret = process.env.FOLDER_RELAY_VERIFY_SECRET;
     if (expectedRelaySecret) {
       const presented = (req.headers.get('authorization') ?? '').replace(/^Bearer\s+/i, '');
-      if (presented !== expectedRelaySecret) {
+      const enc = new TextEncoder();
+      const a = enc.encode(presented);
+      const b = enc.encode(expectedRelaySecret);
+      let diff = a.length ^ b.length;
+      const len = Math.min(a.length, b.length);
+      for (let i = 0; i < len; i++) diff |= a[i] ^ b[i];
+      if (diff !== 0) {
         return jsonResponse(401, { error: 'Unauthorized' });
       }
     }

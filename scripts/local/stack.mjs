@@ -243,7 +243,9 @@ const state = { pid: process.pid, startedAt: Date.now(), children: {} };
 
 function writeState() {
   if (!stateFile || shuttingDown) return;
-  fs.writeFileSync(stateFile, JSON.stringify(state, null, 2), { mode: 0o600 });
+  const tmp = `${stateFile}.${process.pid}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(state, null, 2), { mode: 0o600 });
+  fs.renameSync(tmp, stateFile);
 }
 
 const LOG_MAX_BYTES = 20 * 1024 * 1024;
@@ -614,7 +616,7 @@ function memoryLimitBytes() {
 
 function defaultParallelRuns() {
   const gb = memoryLimitBytes() / 2 ** 30;
-  return Math.max(2, Math.min(4, Math.floor(gb / 2)));
+  return Math.max(1, Math.min(4, Math.floor(gb / 2)));
 }
 
 function applyBackendEnv(vars) {
@@ -886,7 +888,7 @@ async function main() {
       restart: true,
       secret: minted.token,
       identity: server ? workerIdentity() : {},
-      match: `${exitWithParent} --import tsx src/boot.ts`,
+      match: `${exitWithParentImport} --import tsx src/boot.ts`,
     });
 
     // 6. Folder sync, on one machine only.
