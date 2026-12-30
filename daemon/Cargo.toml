@@ -60,7 +60,7 @@ tauri-plugin-opener = "2"
 tauri-plugin-shell = "2"
 tauri-plugin-single-instance = { version = "2", features = ["deep-link"] }
 tauri-plugin-updater = "2"
-sha2 = "0.10"
+sha2 = "0.11"
 semver = "1"
 image = { version = "0.25", default-features = false, features = ["png"] }
 command-group = { version = "5", features = ["with-tokio"] }
